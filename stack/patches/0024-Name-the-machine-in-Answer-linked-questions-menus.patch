@@ -1,0 +1,649 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: chomamateusz-agent <chomamateusz-agent@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 22:22:55 +0100
+Subject: =?UTF-8?q?=F0=9F=8F=B7=EF=B8=8F=20Name=20the=20machine=20in=20Ans?=
+ =?UTF-8?q?wer=20linked=20questions=20menus?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Behaviours:
+- The "Answer linked questions" menus no longer say "this machine". A
+  default that comes from a machine names it by the environment label the
+  sidebar shows: "Default (on, from thinkcentre-m700)". A machine the client
+  has no label for reads "unknown machine". "Default (on|off, from the
+  project)" is unchanged.
+- This covers the web thread header and sidebar thread menus, the web
+  sidebar project folder menu, the project settings page row and the mobile
+  thread row (which takes the label of the saved connection).
+- A project folder whose checkouts sit on more than one machine lists each
+  machine's value in its Default row, "Default (thinkcentre-m700: on ·
+  MacBook Pro (Mateusz): off)", and its explicit rows read "On for all
+  machines" and "Off for all machines", because they write every checkout.
+  With one machine the rows stay "On" and "Off", and several checkouts on
+  the same machine with the same value show that machine once.
+- When the checkouts' own project values differ, no row carries the check
+  mark and the Default row shows each machine's current value, marking the
+  ones set for the project: "Default (thinkcentre-m700: on (project) ·
+  MacBook Pro (Mateusz): off)". The project settings row then shows that
+  label in its closed select.
+- What the rows write does not change: project On, Off and Default still
+  write every checkout of the folder; thread rows write the thread.
+---
+ .../features/threads/thread-list-v2-items.tsx |  13 +-
+ .../settings/ProjectSettingsPanel.tsx         |   5 +-
+ .../components/threadActionMenu.logic.test.ts | 206 ++++++++++++++----
+ .../src/components/threadActionMenu.logic.ts  | 126 +++++++++--
+ apps/web/src/hooks/useProjectGroupUpdate.ts   |  14 +-
+ apps/web/src/hooks/useThreadActions.ts        |  20 +-
+ 6 files changed, 298 insertions(+), 86 deletions(-)
+
+diff --git a/apps/mobile/src/features/threads/thread-list-v2-items.tsx b/apps/mobile/src/features/threads/thread-list-v2-items.tsx
+index 786e7417279a4ebd851d086e94395a71e0a076b7..889e2da199258d0de1e58dfdf369e55c48916fbc 100644
+--- a/apps/mobile/src/features/threads/thread-list-v2-items.tsx
++++ b/apps/mobile/src/features/threads/thread-list-v2-items.tsx
+@@ -62,6 +62,7 @@ import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
+ import { copyThreadReference } from "../../lib/copyThreadReference";
+ import { useUniwindTheme } from "../../lib/useUniwindTheme";
+ import { useEnvironmentServerConfig, useProject } from "../../state/entities";
++import { useSavedRemoteConnection } from "../../state/use-remote-environment-registry";
+ import { useEnvironmentScope, useEnvironmentScopeDenied } from "../../state/session";
+ import type { PendingNewTask } from "../../state/use-pending-new-tasks";
+ import {
+@@ -169,6 +170,7 @@ const TABULAR_DURATION_STYLE = {
+ 
+ function linkedQuestionsDefaultTitle(
+   inherited: ResolvedLinkedQuestions,
++  machineLabel: string | null,
+   gt: ReturnType<typeof useGT>,
+ ): string {
+   if (inherited.from === "project") {
+@@ -176,9 +178,10 @@ function linkedQuestionsDefaultTitle(
+       ? gt("Default (on, from the project)")
+       : gt("Default (off, from the project)");
+   }
++  const machine = machineLabel ?? gt("unknown machine");
+   return inherited.answers
+-    ? gt("Default (on, from this machine)")
+-    : gt("Default (off, from this machine)");
++    ? gt("Default (on, from {machine})", { machine })
++    : gt("Default (off, from {machine})", { machine });
+ }
+ 
+ function ThreadListV2Duration(props: {
+@@ -1006,6 +1009,9 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
+   );
+   const machineAnswersLinkedQuestions =
+     linkedQuestionsServer?.settings.linkedQuestionsAnswerByDefault === true;
++  const linkedQuestionsMachineLabel =
++    useSavedRemoteConnection(props.linkedQuestionsSupported ? thread.environmentId : null)
++      ?.environmentLabel ?? null;
+   const linkedQuestionLevels =
+     linkedQuestionsServer?.environment.capabilities.linkedQuestionLevels === true;
+   const handleMoveUp = useCallback(() => onMoveThread?.(thread, "up"), [onMoveThread, thread]);
+@@ -1145,7 +1151,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
+         subactions: [
+           {
+             id: "linked-questions:default",
+-            title: linkedQuestionsDefaultTitle(inherited, gt),
++            title: linkedQuestionsDefaultTitle(inherited, linkedQuestionsMachineLabel, gt),
+             state: choice === null ? "on" : "off",
+           },
+           {
+@@ -1168,6 +1174,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
+     thread,
+     projectLinkedQuestions,
+     machineAnswersLinkedQuestions,
++    linkedQuestionsMachineLabel,
+     linkedQuestionLevels,
+   ]);
+   const canTurnIntoProject = canTurnThreadIntoProject(thread);
+diff --git a/apps/web/src/components/settings/ProjectSettingsPanel.tsx b/apps/web/src/components/settings/ProjectSettingsPanel.tsx
+index a970dc1107104b6c551442406f165b5b433efa56..ea35516b3142a395c5d7c3d137accba44af42ab8 100644
+--- a/apps/web/src/components/settings/ProjectSettingsPanel.tsx
++++ b/apps/web/src/components/settings/ProjectSettingsPanel.tsx
+@@ -166,6 +166,7 @@ function ProjectLinkedQuestionsRow({
+   if (!menu) return null;
+   const choices = linkedQuestionsChoices(menu);
+   const selected = choices.find((candidate) => candidate.checked);
++  const [defaultChoice] = choices;
+   return (
+     <SettingsRow
+       title={gt("Answer linked questions")}
+@@ -174,7 +175,7 @@ function ProjectLinkedQuestionsRow({
+       )}
+       control={
+         <Select
+-          value={selected?.choice}
++          value={selected?.choice ?? null}
+           onValueChange={(value) => {
+             const picked = choices.find((candidate) => candidate.choice === value);
+             if (!picked) return;
+@@ -185,7 +186,7 @@ function ProjectLinkedQuestionsRow({
+           }}
+         >
+           <SelectTrigger size="sm" aria-label={gt("Answer linked questions")}>
+-            <SelectValue>{selected?.label}</SelectValue>
++            <SelectValue>{(selected ?? defaultChoice)?.label}</SelectValue>
+           </SelectTrigger>
+           <SelectPopup align="end" alignItemWithTrigger={false}>
+             {choices.map(({ choice, label }) => (
+diff --git a/apps/web/src/components/threadActionMenu.logic.test.ts b/apps/web/src/components/threadActionMenu.logic.test.ts
+index 7b4dd9d446c29bd932cf8a3306dac6b5262e80c1..59c7dd78f29e3b8e5c909bec14a201d287f0368c 100644
+--- a/apps/web/src/components/threadActionMenu.logic.test.ts
++++ b/apps/web/src/components/threadActionMenu.logic.test.ts
+@@ -1,11 +1,14 @@
+-import { type LinkedQuestionsControl, threadLinkedQuestionsControl } from "@t3tools/contracts";
++import { threadLinkedQuestionsControl } from "@t3tools/contracts";
+ import { describe, expect, it } from "vite-plus/test";
+ 
+ import {
+   buildLinkedQuestionsMenuItem,
+   buildThreadActionMenuItems,
++  type LinkedQuestionsCheckout,
+   projectLinkedQuestionsMenu,
+   type ThreadActionMenuState,
++  type ThreadLinkedQuestionsControl,
++  threadLinkedQuestionsMenu,
+ } from "./threadActionMenu.logic";
+ 
+ const baseState: ThreadActionMenuState = {
+@@ -18,7 +21,8 @@ const baseState: ThreadActionMenuState = {
+   linkedQuestions: {
+     kind: "levels",
+     choice: null,
+-    inherited: { answers: false, from: "machine" },
++    defaults: [{ machineLabel: "thinkcentre-m700", answers: false, from: "machine" }],
++    spansMachines: false,
+   },
+   isLinkedQuestion: false,
+   isSnoozed: false,
+@@ -105,15 +109,18 @@ describe("buildThreadActionMenuItems", () => {
+       buildThreadActionMenuItems({
+         ...baseState,
+         isLinkedQuestion,
+-        linkedQuestions: threadLinkedQuestionsControl({
+-          thread: {
+-            lineage: { relationshipToParent: null },
+-            linkedQuestionOf: isLinkedQuestion ? "thread:asked" : null,
+-          },
+-          project: null,
+-          machine: true,
+-          levels: true,
+-        }),
++        linkedQuestions: threadLinkedQuestionsMenu(
++          threadLinkedQuestionsControl({
++            thread: {
++              lineage: { relationshipToParent: null },
++              linkedQuestionOf: isLinkedQuestion ? "thread:asked" : null,
++            },
++            project: null,
++            machine: true,
++            levels: true,
++          }),
++          "thinkcentre-m700",
++        ),
+         canTurnIntoProject: true,
+       }).map((item) => item.id);
+     expect(ids(false)).toEqual(expect.arrayContaining(["linked-questions", "turn-into-project"]));
+@@ -121,57 +128,164 @@ describe("buildThreadActionMenuItems", () => {
+     expect(ids(true)).not.toContain("turn-into-project");
+   });
+ 
+-  it("offers threads and projects three choices, naming what not set resolves to now", () => {
+-    const choices = (menu: LinkedQuestionsControl | null) =>
+-      menu?.kind === "levels"
+-        ? buildLinkedQuestionsMenuItem("linked-questions", menu).children?.map((child) => [
+-            child.id,
+-            child.label,
+-            child.checked,
+-          ])
+-        : menu;
+-    const thread = (relationshipToParent: "fork" | "subagent" | null, sideChat = false) =>
+-      threadLinkedQuestionsControl({
+-        thread: {
+-          lineage: { relationshipToParent, sideChat },
+-          linkedQuestionsDisabledAt: "2026-11-24T00:00:00.000Z",
+-        },
+-        project: "on",
+-        machine: false,
+-        levels: true,
+-      });
+-    expect(choices(thread("fork"))).toEqual([
++  const choices = (menu: ThreadLinkedQuestionsControl | null) =>
++    menu?.kind === "levels"
++      ? buildLinkedQuestionsMenuItem("linked-questions", menu).children?.map((child) => [
++          child.id,
++          child.label,
++          child.checked,
++        ])
++      : menu;
++
++  it("offers a thread three choices, naming the machine or project not set resolves to", () => {
++    const thread = (
++      input: { project: "on" | null; machine: boolean },
++      relationshipToParent: "fork" | "subagent" | null = "fork",
++      sideChat = false,
++    ) =>
++      threadLinkedQuestionsMenu(
++        threadLinkedQuestionsControl({
++          thread: {
++            lineage: { relationshipToParent, sideChat },
++            linkedQuestionsDisabledAt: "2026-11-24T00:00:00.000Z",
++          },
++          ...input,
++          levels: true,
++        }),
++        "MacBook Pro (Mateusz)",
++      );
++    expect(choices(thread({ project: "on", machine: false }))).toEqual([
+       ["linked-questions:default", "Default (on, from the project)", false],
+       ["linked-questions:on", "On", false],
+       ["linked-questions:off", "Off", true],
+     ]);
+-    expect(thread("subagent")).toBeNull();
+-    expect(thread("fork", true)).toBeNull();
+-    const project = (input: { project: "on" | null; machine: boolean; levels?: boolean }) =>
+-      projectLinkedQuestionsMenu({ levels: true, ...input });
+-    expect(project({ project: "on", machine: true, levels: false })).toBeNull();
+-    expect(choices(project({ project: null, machine: true }))).toEqual([
+-      ["linked-questions:default", "Default (on, from this machine)", true],
++    expect(choices(thread({ project: null, machine: false }))).toContainEqual([
++      "linked-questions:default",
++      "Default (off, from MacBook Pro (Mateusz))",
++      false,
++    ]);
++    expect(thread({ project: null, machine: true }, "subagent")).toBeNull();
++    expect(thread({ project: null, machine: true }, "fork", true)).toBeNull();
++  });
++
++  const checkout = (
++    environmentId: string,
++    machineLabel: string | null,
++    project: "on" | "off" | null,
++    machine: boolean,
++  ): LinkedQuestionsCheckout => ({ environmentId, machineLabel, project, machine });
++  const project = (checkouts: ReadonlyArray<LinkedQuestionsCheckout>, levels = true) =>
++    projectLinkedQuestionsMenu({ checkouts, levels });
++
++  it("names the one machine of a project folder in its Default row", () => {
++    expect(project([checkout("thinkcentre", "thinkcentre-m700", null, true)], false)).toBeNull();
++    expect(project([])).toBeNull();
++    expect(choices(project([checkout("thinkcentre", "thinkcentre-m700", null, true)]))).toEqual([
++      ["linked-questions:default", "Default (on, from thinkcentre-m700)", true],
+       ["linked-questions:on", "On", false],
+       ["linked-questions:off", "Off", false],
+     ]);
+-    expect(choices(project({ project: "on", machine: false }))).toContainEqual([
++    expect(choices(project([checkout("thinkcentre", null, "on", false)]))).toEqual([
++      ["linked-questions:default", "Default (off, from unknown machine)", false],
++      ["linked-questions:on", "On", true],
++      ["linked-questions:off", "Off", false],
++    ]);
++  });
++
++  it("lists each machine's default and writes all machines when a folder spans several", () => {
++    expect(
++      choices(
++        project([
++          checkout("thinkcentre", "thinkcentre-m700", null, true),
++          checkout("macbook", "MacBook Pro (Mateusz)", null, false),
++        ]),
++      ),
++    ).toEqual([
++      [
++        "linked-questions:default",
++        "Default (thinkcentre-m700: on · MacBook Pro (Mateusz): off)",
++        true,
++      ],
++      ["linked-questions:on", "On for all machines", false],
++      ["linked-questions:off", "Off for all machines", false],
++    ]);
++    expect(
++      choices(
++        project([
++          checkout("thinkcentre", "thinkcentre-m700", "off", true),
++          checkout("macbook", "MacBook Pro (Mateusz)", "off", false),
++        ]),
++      ),
++    ).toEqual([
++      [
++        "linked-questions:default",
++        "Default (thinkcentre-m700: on · MacBook Pro (Mateusz): off)",
++        false,
++      ],
++      ["linked-questions:on", "On for all machines", false],
++      ["linked-questions:off", "Off for all machines", true],
++    ]);
++  });
++
++  it("checks no row and marks project-level values when the checkouts' choices differ", () => {
++    expect(
++      choices(
++        project([
++          checkout("thinkcentre", "thinkcentre-m700", "on", false),
++          checkout("macbook", "MacBook Pro (Mateusz)", null, false),
++        ]),
++      ),
++    ).toEqual([
++      [
++        "linked-questions:default",
++        "Default (thinkcentre-m700: on (project) · MacBook Pro (Mateusz): off)",
++        false,
++      ],
++      ["linked-questions:on", "On for all machines", false],
++      ["linked-questions:off", "Off for all machines", false],
++    ]);
++    expect(
++      choices(
++        project([
++          checkout("thinkcentre", "thinkcentre-m700", "off", true),
++          checkout("macbook", "MacBook Pro (Mateusz)", "on", false),
++        ]),
++      ),
++    ).toContainEqual([
+       "linked-questions:default",
+-      "Default (off, from this machine)",
++      "Default (thinkcentre-m700: off (project) · MacBook Pro (Mateusz): on (project))",
+       false,
+     ]);
+   });
+ 
++  it("shows a machine once for several checkouts with the same value", () => {
++    expect(
++      choices(
++        project([
++          checkout("thinkcentre", "thinkcentre-m700", null, true),
++          checkout("thinkcentre", "thinkcentre-m700", null, true),
++        ]),
++      ),
++    ).toEqual([
++      ["linked-questions:default", "Default (on, from thinkcentre-m700)", true],
++      ["linked-questions:on", "On", false],
++      ["linked-questions:off", "Off", false],
++    ]);
++  });
++
+   it("offers a server without linked-question levels only the thread's on/off switch", () => {
+     const entry = (levels: boolean, linkedQuestionsEnabledAt?: string) =>
+       buildThreadActionMenuItems({
+         ...baseState,
+-        linkedQuestions: threadLinkedQuestionsControl({
+-          thread: { lineage: { relationshipToParent: null }, linkedQuestionsEnabledAt },
+-          project: null,
+-          machine: false,
+-          levels,
+-        }),
++        linkedQuestions: threadLinkedQuestionsMenu(
++          threadLinkedQuestionsControl({
++            thread: { lineage: { relationshipToParent: null }, linkedQuestionsEnabledAt },
++            project: null,
++            machine: false,
++            levels,
++          }),
++          "thinkcentre-m700",
++        ),
+       }).find((item) => item.id === "linked-questions");
+     expect(entry(false)).toMatchObject({ checked: false });
+     expect(entry(false)?.children).toBeUndefined();
+diff --git a/apps/web/src/components/threadActionMenu.logic.ts b/apps/web/src/components/threadActionMenu.logic.ts
+index cc82c2c9a5c51d98e6ca20b08fcb722806289414..933d173a7b39ab25197728834ccdedc778634925 100644
+--- a/apps/web/src/components/threadActionMenu.logic.ts
++++ b/apps/web/src/components/threadActionMenu.logic.ts
+@@ -2,7 +2,6 @@ import {
+   type ContextMenuItem,
+   type LinkedQuestionsChoice,
+   type LinkedQuestionsControl,
+-  resolveLinkedQuestions,
+ } from "@t3tools/contracts";
+ import type { SnoozePreset } from "@t3tools/client-runtime/state/thread-settled";
+ import { msg } from "gt-react";
+@@ -104,31 +103,111 @@ export function buildDraftActionMenuItems(
+ 
+ export type LinkedQuestionsMenuChoice = "default" | LinkedQuestionsChoice;
+ 
+-export type LinkedQuestionsMenu = Extract<LinkedQuestionsControl, { readonly kind: "levels" }>;
++export interface LinkedQuestionsMachineDefault {
++  readonly machineLabel: string | null;
++  readonly answers: boolean;
++  readonly from: "project" | "machine";
++}
+ 
+-export function projectLinkedQuestionsMenu(input: {
++export interface LinkedQuestionsMenu {
++  readonly kind: "levels";
++  readonly choice: LinkedQuestionsChoice | null | "mixed";
++  readonly defaults: ReadonlyArray<LinkedQuestionsMachineDefault>;
++  readonly spansMachines: boolean;
++}
++
++export type ThreadLinkedQuestionsControl =
++  | LinkedQuestionsMenu
++  | Extract<LinkedQuestionsControl, { readonly kind: "switch" }>;
++
++export function threadLinkedQuestionsMenu(
++  control: LinkedQuestionsControl | null,
++  machineLabel: string | null,
++): ThreadLinkedQuestionsControl | null {
++  if (control === null || control.kind === "switch") return control;
++  return {
++    kind: "levels",
++    choice: control.choice,
++    defaults: [
++      {
++        machineLabel,
++        answers: control.inherited.answers,
++        from: control.inherited.from === "project" ? "project" : "machine",
++      },
++    ],
++    spansMachines: false,
++  };
++}
++
++export interface LinkedQuestionsCheckout {
++  readonly environmentId: string;
++  readonly machineLabel: string | null;
+   readonly project: LinkedQuestionsChoice | null;
+   readonly machine: boolean;
++}
++
++export function projectLinkedQuestionsMenu(input: {
++  readonly checkouts: ReadonlyArray<LinkedQuestionsCheckout>;
+   readonly levels: boolean;
+ }): LinkedQuestionsMenu | null {
+-  if (!input.levels) return null;
++  const [first] = input.checkouts;
++  if (!input.levels || !first) return null;
++  const mixed = input.checkouts.some((checkout) => checkout.project !== first.project);
++  const defaults = new Map<string, LinkedQuestionsMachineDefault>();
++  for (const checkout of input.checkouts) {
++    const entry: LinkedQuestionsMachineDefault =
++      mixed && checkout.project !== null
++        ? {
++            machineLabel: checkout.machineLabel,
++            answers: checkout.project === "on",
++            from: "project",
++          }
++        : { machineLabel: checkout.machineLabel, answers: checkout.machine, from: "machine" };
++    defaults.set(`${checkout.environmentId}:${entry.from}:${entry.answers}`, entry);
++  }
+   return {
+     kind: "levels",
+-    choice: input.project,
+-    inherited: resolveLinkedQuestions({ thread: null, project: null, machine: input.machine }),
++    choice: mixed ? "mixed" : first.project,
++    defaults: [...defaults.values()],
++    spansMachines: new Set(input.checkouts.map((checkout) => checkout.environmentId)).size > 1,
+   };
+ }
+ 
+-const LINKED_QUESTIONS_DEFAULT_LABELS = {
+-  project: {
+-    on: msg("Default (on, from the project)"),
+-    off: msg("Default (off, from the project)"),
+-  },
+-  machine: {
+-    on: msg("Default (on, from this machine)"),
+-    off: msg("Default (off, from this machine)"),
+-  },
+-} as const;
++function linkedQuestionsMachineValue(
++  entry: LinkedQuestionsMachineDefault,
++  machine: string,
++  resolve: MessageResolver,
++): string {
++  if (entry.from === "project") {
++    return entry.answers
++      ? resolve(msg("{machine}: on (project)", { machine }))
++      : resolve(msg("{machine}: off (project)", { machine }));
++  }
++  return entry.answers
++    ? resolve(msg("{machine}: on", { machine }))
++    : resolve(msg("{machine}: off", { machine }));
++}
++
++function linkedQuestionsDefaultLabel(menu: LinkedQuestionsMenu, resolve: MessageResolver): string {
++  const machineName = (entry: LinkedQuestionsMachineDefault) =>
++    entry.machineLabel ?? resolve(msg("unknown machine"));
++  const [only] = menu.defaults;
++  if (menu.defaults.length === 1 && only) {
++    if (only.from === "project") {
++      return only.answers
++        ? resolve(msg("Default (on, from the project)"))
++        : resolve(msg("Default (off, from the project)"));
++    }
++    const machine = machineName(only);
++    return only.answers
++      ? resolve(msg("Default (on, from {machine})", { machine }))
++      : resolve(msg("Default (off, from {machine})", { machine }));
++  }
++  const machines = menu.defaults
++    .map((entry) => linkedQuestionsMachineValue(entry, machineName(entry), resolve))
++    .join(" · ");
++  return resolve(msg("Default ({machines})", { machines }));
++}
+ 
+ export function linkedQuestionsChoices(
+   menu: LinkedQuestionsMenu,
+@@ -138,21 +217,24 @@ export function linkedQuestionsChoices(
+   readonly label: string;
+   readonly checked: boolean;
+ }> {
+-  const from = menu.inherited.from === "project" ? "project" : "machine";
+   return [
+     {
+       choice: "default",
+-      label: resolve(LINKED_QUESTIONS_DEFAULT_LABELS[from][menu.inherited.answers ? "on" : "off"]),
++      label: linkedQuestionsDefaultLabel(menu, resolve),
+       checked: menu.choice === null,
+     },
+     {
+       choice: "on",
+-      label: resolve(msg("On", { $context: "answer linked questions" })),
++      label: menu.spansMachines
++        ? resolve(msg("On for all machines", { $context: "answer linked questions" }))
++        : resolve(msg("On", { $context: "answer linked questions" })),
+       checked: menu.choice === "on",
+     },
+     {
+       choice: "off",
+-      label: resolve(msg("Off", { $context: "answer linked questions" })),
++      label: menu.spansMachines
++        ? resolve(msg("Off for all machines", { $context: "answer linked questions" }))
++        : resolve(msg("Off", { $context: "answer linked questions" })),
+       checked: menu.choice === "off",
+     },
+   ];
+@@ -175,7 +257,7 @@ export function buildLinkedQuestionsMenuItem<Id extends string>(
+ }
+ 
+ function buildThreadLinkedQuestionsMenuItem(
+-  control: LinkedQuestionsControl,
++  control: ThreadLinkedQuestionsControl,
+   resolve: MessageResolver,
+ ): ContextMenuItem<ThreadActionMenuId> {
+   return control.kind === "levels"
+@@ -214,7 +296,7 @@ export interface ThreadActionMenuState {
+   readonly isPinned: boolean;
+   readonly isSettled: boolean;
+   readonly autoSettleEnabled: boolean;
+-  readonly linkedQuestions: LinkedQuestionsControl | null;
++  readonly linkedQuestions: ThreadLinkedQuestionsControl | null;
+   readonly isLinkedQuestion: boolean;
+   readonly isSnoozed: boolean;
+   readonly canSnoozeNow: boolean;
+diff --git a/apps/web/src/hooks/useProjectGroupUpdate.ts b/apps/web/src/hooks/useProjectGroupUpdate.ts
+index e5cc96e20be5efc18a3803cd615e42764ddbdaef..5f284b9d46cf31da903290879fcf573baf21c311 100644
+--- a/apps/web/src/hooks/useProjectGroupUpdate.ts
++++ b/apps/web/src/hooks/useProjectGroupUpdate.ts
+@@ -149,7 +149,7 @@ export function useProjectPin() {
+ 
+ type LinkedQuestionsGroup = {
+   readonly memberProjects: ReadonlyArray<
+-    Pick<SidebarProjectGroupMember, "environmentId" | "id" | "linkedQuestions">
++    Pick<SidebarProjectGroupMember, "environmentId" | "id" | "linkedQuestions" | "environmentLabel">
+   >;
+ };
+ 
+@@ -158,15 +158,17 @@ export function useProjectLinkedQuestions() {
+   const setLinkedQuestions = useOrchestrationCommand(projectEnvironment.setLinkedQuestions, {
+     reportFailure: false,
+   });
+-  // Machines can disagree; the menu shows the first checkout's machine and choice.
+   const projectGroupLinkedQuestionsMenu = (group: LinkedQuestionsGroup) => {
+-    const [first] = group.memberProjects;
+     const everyCheckout = (holds: typeof canSetProjectLinkedQuestions) =>
+       group.memberProjects.every((member) => holds(member.environmentId));
+-    if (!first || !everyCheckout(canSetProjectLinkedQuestions)) return null;
++    if (!everyCheckout(canSetProjectLinkedQuestions)) return null;
+     return projectLinkedQuestionsMenu({
+-      project: first.linkedQuestions ?? null,
+-      machine: readAnswersLinkedQuestionsByDefault(first.environmentId),
++      checkouts: group.memberProjects.map((member) => ({
++        environmentId: member.environmentId,
++        machineLabel: member.environmentLabel,
++        project: member.linkedQuestions ?? null,
++        machine: readAnswersLinkedQuestionsByDefault(member.environmentId),
++      })),
+       levels: everyCheckout(supportsLinkedQuestionLevels),
+     });
+   };
+diff --git a/apps/web/src/hooks/useThreadActions.ts b/apps/web/src/hooks/useThreadActions.ts
+index 849c6db01e4231a1d58d8f95b6baa8008a42c704..e8321cdb2f3584a59d7259e85fe0e39ddc29c77c 100644
+--- a/apps/web/src/hooks/useThreadActions.ts
++++ b/apps/web/src/hooks/useThreadActions.ts
+@@ -35,7 +35,9 @@ import {
+   resolveThreadLastVisitedAt,
+   type SidebarThreadReadAction,
+ } from "../components/Sidebar.logic";
++import { threadLinkedQuestionsMenu } from "../components/threadActionMenu.logic";
+ import { useComposerDraftStore } from "../composerDraftStore";
++import { readEnvironment } from "../state/environments";
+ import { environmentSession, readEnvironmentScope } from "../state/session";
+ import { appAtomRegistry } from "../rpc/atomRegistry";
+ import { environmentServerConfigsAtom } from "../state/server";
+@@ -347,13 +349,17 @@ export function readAnswersLinkedQuestionsByDefault(environmentId: EnvironmentId
+ }
+ 
+ export function readThreadLinkedQuestionsMenu(thread: EnvironmentThreadShell) {
+-  return threadLinkedQuestionsControl({
+-    thread,
+-    project:
+-      readProject(scopeProjectRef(thread.environmentId, thread.projectId))?.linkedQuestions ?? null,
+-    machine: readAnswersLinkedQuestionsByDefault(thread.environmentId),
+-    levels: supportsLinkedQuestionLevels(thread.environmentId),
+-  });
++  return threadLinkedQuestionsMenu(
++    threadLinkedQuestionsControl({
++      thread,
++      project:
++        readProject(scopeProjectRef(thread.environmentId, thread.projectId))?.linkedQuestions ??
++        null,
++      machine: readAnswersLinkedQuestionsByDefault(thread.environmentId),
++      levels: supportsLinkedQuestionLevels(thread.environmentId),
++    }),
++    readEnvironment(thread.environmentId)?.label ?? null,
++  );
+ }
+ 
+ /** A No project thread that already has its own folder, on a server that can promote it. */
