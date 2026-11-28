@@ -1,0 +1,331 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: chomamateusz-agent <chomamateusz-agent@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 22:56:36 +0100
+Subject: =?UTF-8?q?=F0=9F=A7=B9=20Settle=20question=20threads=20when=20the?=
+ =?UTF-8?q?ir=20answer=20ends?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Behaviours:
+- A thread a linked machine's question opened (one question, one tool-less
+  run) settles itself as soon as that run ends, whether it answered,
+  declined, failed, was interrupted or was cancelled. It takes T3's own
+  settled state, the one the Settle action sets, so it moves to Settled and
+  out of the main list, with the time it settled.
+- The server's settlement sweep, which already settles finished delegated
+  tasks this way, does it whether or not automatic settlement is configured.
+  It runs when a run ends and once at server start, so question threads
+  whose answer ended before this build settle on the first start; they need
+  no separate pass or marker, because a thread is only ever settled while
+  nobody has chosen otherwise.
+- What the owner does still wins: a question thread un-settled, pinned or
+  set to never auto-settle is left alone, and a question thread still
+  answering is not touched.
+- Settling a question thread closes its shells but runs no project settle
+  script, because every question thread works in one shared folder outside
+  the project's checkouts.
+- Ordinary threads settle exactly as before.
+---
+ .../src/orchestration-v2/ProjectionStore.ts   |   1 +
+ .../ThreadSettlementService.test.ts           | 197 ++++++++++++++++++
+ .../ThreadSettlementService.ts                |  25 ++-
+ 3 files changed, 219 insertions(+), 4 deletions(-)
+
+diff --git a/apps/server/src/orchestration-v2/ProjectionStore.ts b/apps/server/src/orchestration-v2/ProjectionStore.ts
+index ce896f1c8eaaecb4254460d73872af9e8a841ebe..52ccad39f8184f04af3e712cb8d4dc6c1a583941 100644
+--- a/apps/server/src/orchestration-v2/ProjectionStore.ts
++++ b/apps/server/src/orchestration-v2/ProjectionStore.ts
+@@ -263,6 +263,7 @@ export type ProjectionSettlementCandidate = Pick<
+   | "pendingRuntimeRequest"
+   | "pendingBackgroundTasks"
+   | "pendingGuestMessageCount"
++  | "linkedQuestionOf"
+ > &
+   Pick<OrchestrationV2AppThread, "lastSnoozeWakeAt"> & {
+     /** Latest user or MCP agent message; automatic server and provider wakes are excluded. */
+diff --git a/apps/server/src/orchestration-v2/ThreadSettlementService.test.ts b/apps/server/src/orchestration-v2/ThreadSettlementService.test.ts
+index eca6fa256cd20c85f1f2ef1a428f8194784e4ce9..023a04c288a249c0443a6da956914cec9bfdde7e 100644
+--- a/apps/server/src/orchestration-v2/ThreadSettlementService.test.ts
++++ b/apps/server/src/orchestration-v2/ThreadSettlementService.test.ts
+@@ -1405,6 +1405,169 @@ describe("ThreadSettlementServiceV2 worker", () => {
+       }).pipe(Effect.provide(projectionStoreSql)),
+   );
+ 
++  const questionThread = (
++    id: string,
++    overrides: Partial<OrchestrationV2AppThread> = {},
++  ): OrchestrationV2AppThread => ({
++    ...appThread(id, null, "/t3/linked-questions"),
++    createdBy: "agent",
++    creationSource: "mcp",
++    linkedQuestionOf: ThreadId.make("asked-thread"),
++    ...overrides,
++  });
++  const answeringRun = (
++    thread: OrchestrationV2AppThread,
++    status: OrchestrationV2Run["status"],
++  ): OrchestrationV2Run => ({
++    id: RunId.make(`run:${thread.id}`),
++    threadId: thread.id,
++    ordinal: 1,
++    providerInstanceId: thread.providerInstanceId,
++    modelSelection: thread.modelSelection,
++    providerThreadId: null,
++    userMessageId: MessageId.make(`message:${thread.id}`),
++    rootNodeId: null,
++    activeAttemptId: null,
++    status,
++    requestedAt: DateTime.makeUnsafe(NOW),
++    startedAt: DateTime.makeUnsafe(NOW),
++    completedAt: status === "running" ? null : DateTime.makeUnsafe(NOW),
++    checkpointId: null,
++    contextHandoffId: null,
++  });
++  const storeThreadWithRun = Effect.fn("storeThreadWithRun")(function* (
++    store: ProjectionStore.ProjectionStoreV2Shape,
++    thread: OrchestrationV2AppThread,
++    status: OrchestrationV2Run["status"] | null,
++  ) {
++    yield* store.apply({
++      type: "thread.created",
++      id: EventId.make(`created:${thread.id}`),
++      threadId: thread.id,
++      occurredAt: thread.createdAt,
++      payload: thread,
++    });
++    if (status === null) return;
++    const run = answeringRun(thread, status);
++    yield* store.apply({
++      type: "run.created",
++      id: EventId.make(`created:${run.id}`),
++      threadId: thread.id,
++      occurredAt: DateTime.makeUnsafe(NOW),
++      payload: run,
++    });
++  });
++  const settleInStore =
++    (store: ProjectionStore.ProjectionStoreV2Shape) => (command: AutoSettleCommand) =>
++      store.getThread(command.threadId).pipe(
++        Effect.flatMap((thread) =>
++          store.apply(
++            settledEvent({
++              ...thread,
++              settledOverride: "settled",
++              settledAt: DateTime.makeUnsafe(NOW),
++            }),
++          ),
++        ),
++        Effect.orDie,
++      );
++  const settlementOff = {
++    ...DEFAULT_SERVER_SETTINGS,
++    sidebarAutoSettleAfterDays: null,
++    sidebarAutoSettleOnMerge: false,
++  };
++
++  it.effect.each(["completed", "failed", "interrupted", "cancelled", "rolled_back"] as const)(
++    "settles a linked question's thread once its answering run ends %s, and no ordinary thread",
++    (ending) =>
++      Effect.gen(function* () {
++        yield* TestClock.setTime(Date.parse(NOW));
++        const store = yield* ProjectionStore.ProjectionStoreV2;
++        const question = questionThread("question");
++        const ordinary = appThread("ordinary", null);
++        const marker = appThread("marker", "settled");
++        yield* storeThreadWithRun(store, question, "running");
++        yield* storeThreadWithRun(store, ordinary, ending);
++        yield* storeThreadWithRun(store, marker, null);
++        const fixture = yield* makeHarness({
++          snapshot: makeSnapshot([]),
++          projections: store,
++          settings: settlementOff,
++          onDispatch: settleInStore(store),
++        });
++        yield* Effect.gen(function* () {
++          const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
++          yield* startHarness(service, fixture.activation, fixture.snapshotReads);
++          expect(yield* Ref.get(fixture.commands)).toEqual([]);
++          const ended: OrchestrationV2DomainEvent = {
++            type: "run.updated",
++            id: EventId.make(`ended:${question.id}`),
++            threadId: question.id,
++            occurredAt: DateTime.makeUnsafe(NOW),
++            payload: answeringRun(question, ending),
++          };
++          yield* store.apply(ended);
++          yield* fixture.publishEvent(ended);
++          yield* fixture.publishEvent(settledEvent(marker));
++          expect(yield* Queue.take(fixture.closedIdle)).toEqual({ threadId: marker.id });
++          yield* service.drain;
++          expect(yield* Ref.get(fixture.commands)).toEqual([
++            expect.objectContaining({
++              type: "thread.auto-settle",
++              threadId: question.id,
++              snapshotAt: question.updatedAt,
++            }),
++          ]);
++          expect(yield* Ref.get(fixture.branchCalls)).toEqual([]);
++        }).pipe(Effect.provide(fixture.layer));
++      }).pipe(Effect.provide(projectionStoreSql)),
++  );
++
++  it.effect("settles at start, once, the question threads whose answer had already ended", () =>
++    Effect.gen(function* () {
++      yield* TestClock.setTime(Date.parse(NOW));
++      const store = yield* ProjectionStore.ProjectionStoreV2;
++      const answered = questionThread("old-answered");
++      const failed = questionThread("old-failed");
++      const answering = questionThread("still-answering");
++      const keptByOwner = questionThread("unsettled-by-owner", {
++        settledOverride: "active",
++        unsettledAt: DateTime.makeUnsafe(NOW),
++      });
++      const pinned = questionThread("pinned-by-owner", { pinnedAt: DateTime.makeUnsafe(NOW) });
++      const ordinary = appThread("ordinary", null);
++      yield* storeThreadWithRun(store, answered, "completed");
++      yield* storeThreadWithRun(store, failed, "failed");
++      yield* storeThreadWithRun(store, answering, "running");
++      yield* storeThreadWithRun(store, keptByOwner, "completed");
++      yield* storeThreadWithRun(store, pinned, "completed");
++      yield* storeThreadWithRun(store, ordinary, "completed");
++      const fixture = yield* makeHarness({
++        snapshot: makeSnapshot([]),
++        projections: store,
++        settings: settlementOff,
++        onDispatch: settleInStore(store),
++      });
++      yield* Effect.gen(function* () {
++        const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
++        yield* startHarness(service, fixture.activation, fixture.snapshotReads);
++        yield* service.drain;
++        const settledIds = (yield* Ref.get(fixture.commands)).map((command) => command.threadId);
++        expect(settledIds.toSorted()).toEqual([answered.id, failed.id]);
++        expect((yield* store.getThread(answered.id)).settledOverride).toBe("settled");
++        const reads = (yield* Ref.get(fixture.candidateReads)).length;
++        yield* TestClock.adjust("1 minute");
++        yield* service.drain;
++        expect((yield* Ref.get(fixture.candidateReads)).length).toBeGreaterThan(reads);
++        expect((yield* Ref.get(fixture.commands)).map((command) => command.threadId)).toEqual(
++          settledIds,
++        );
++        expect((yield* store.getThread(keptByOwner.id)).settledOverride).toBe("active");
++        expect((yield* store.getThread(ordinary.id)).settledOverride).toBeNull();
++      }).pipe(Effect.provide(fixture.layer));
++    }).pipe(Effect.provide(projectionStoreSql)),
++  );
++
+   it.effect(
+     "coalesces bulk cleanup wakes and still drains children discovered during a sweep",
+     () =>
+@@ -2490,6 +2653,40 @@ describe("ThreadSettlementServiceV2 terminals", () => {
+     }),
+   );
+ 
++  it.effect(
++    "closes a settled question thread's shells but runs no settle script in its folder",
++    () =>
++      Effect.gen(function* () {
++        const question = {
++          ...appThread("question-thread", "settled", "/t3/linked-questions"),
++          linkedQuestionOf: ThreadId.make("asked-thread"),
++        };
++        const worktree = appThread("worktree-thread", "settled", "/worktrees/thread");
++        const teardown = {
++          id: "teardown",
++          name: "Teardown",
++          command: "docker compose down",
++          icon: "configure",
++          runOnWorktreeCreate: false,
++          runOnSettle: true,
++        } as const;
++        const fixture = yield* makeHarness({
++          snapshot: makeSnapshot([], [{ ...makeProject(), scripts: [teardown] }]),
++          currentThreads: [question, worktree],
++          existingWorktreePaths: ["/t3/linked-questions", "/worktrees/thread"],
++        });
++
++        yield* Effect.gen(function* () {
++          const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
++          yield* startHarness(service, fixture.activation, fixture.snapshotReads);
++          yield* fixture.publishEvent(settledEvent(question));
++          yield* fixture.publishEvent(settledEvent(worktree));
++          assert.deepStrictEqual(yield* Queue.take(fixture.closedIdle), { threadId: question.id });
++          assert.strictEqual((yield* Queue.take(fixture.scriptRuns)).threadId, worktree.id);
++        }).pipe(Effect.provide(fixture.layer));
++      }),
++  );
++
+   it.effect.each(["re-engaged", "deleted"] as const)(
+     "skips the settle script for a thread %s while its shells close",
+     (state) =>
+diff --git a/apps/server/src/orchestration-v2/ThreadSettlementService.ts b/apps/server/src/orchestration-v2/ThreadSettlementService.ts
+index eb85f26fa9ef404d071cafc0a045c4cfa94f9b2d..19d75db37d50e73f570813561c026a559b51d009 100644
+--- a/apps/server/src/orchestration-v2/ThreadSettlementService.ts
++++ b/apps/server/src/orchestration-v2/ThreadSettlementService.ts
+@@ -47,6 +47,7 @@ import { makeNoPullRequestRechecks } from "./noPullRequestRechecks.ts";
+ import * as Orchestrator from "./Orchestrator.ts";
+ import * as PendingSettleScripts from "./PendingSettleScripts.ts";
+ import * as ProjectionStore from "./ProjectionStore.ts";
++import * as ThreadManagement from "./ThreadManagementService.ts";
+ import { QUIET_AFTER_MS, QUIET_SYNC_INTERVAL_MS } from "./PullRequestSyncReactor.ts";
+ 
+ export interface SettlementPullRequest {
+@@ -181,6 +182,21 @@ function pullRequestSettles(
+   return pullRequestAtMs >= userAnchorMs;
+ }
+ 
++// A question thread takes no messages, so once its one run ends, however it ended, nothing is left
++// that could bring it back.
++function linkedQuestionAnswerEnded(
++  thread: Pick<ProjectionStore.ProjectionSettlementCandidate, "linkedQuestionOf" | "status">,
++): boolean {
++  return (
++    thread.linkedQuestionOf != null &&
++    thread.status !== "idle" &&
++    ThreadManagement.isTerminalRunStatus(thread.status)
++  );
++}
++
++const settlesWhenItsWorkEnds = (thread: ProjectionStore.ProjectionSettlementCandidate) =>
++  isDelegatedAppThread(thread) || linkedQuestionAnswerEnded(thread);
++
+ export function isAutoSettlementCandidate(
+   thread: Omit<ProjectionStore.ProjectionSettlementCandidate, "latestResumingMessageAt">,
+   nowMs: number,
+@@ -385,14 +401,14 @@ export const make = Effect.gen(function* () {
+     // Merge events resweep all candidates because unlinked threads settle through branch lookup.
+     const candidates = threads.filter(
+       (thread) =>
+-        (automaticSettlementEnabled || isDelegatedAppThread(thread)) &&
++        (automaticSettlementEnabled || settlesWhenItsWorkEnds(thread)) &&
+         isAutoSettlementCandidate(thread, nowMs),
+     );
+ 
+     // Runs per candidate thread, thousands per sweep on busy servers; the sweep owns the span.
+     const settleThread = Effect.fnUntraced(
+       function* (thread: (typeof candidates)[number], pullRequest: SettlementPullRequest | null) {
+-        if (isDelegatedAppThread(thread)) {
++        if (settlesWhenItsWorkEnds(thread)) {
+           if (yield* terminals.hasActiveSubprocess({ threadId: thread.id })) return null;
+           // The store returns a subagent once its parent is done, or once its own run ended and
+           // the parent holds its result. A task delegated from a linked environment has no parent
+@@ -450,7 +466,7 @@ export const make = Effect.gen(function* () {
+     const lookupCandidates = (yield* Effect.forEach(
+       candidates,
+       (thread) => {
+-        if (isDelegatedAppThread(thread)) return settleThread(thread, null);
++        if (settlesWhenItsWorkEnds(thread)) return settleThread(thread, null);
+         const projectSettings = resolveProjectSettings(settings, thread.projectId).settings;
+         // Skip no-op decisions; actual settlement still reads fresh settings before dispatch.
+         const settledAt = resolveAutoSettlementAt({
+@@ -882,7 +898,8 @@ export const make = Effect.gen(function* () {
+       const settled = yield* projections.getThread(threadId);
+       if (settled.deletedAt !== null || settled.settledOverride !== "settled") return;
+       yield* terminals.closeOnSettle({ threadId });
+-      if (settled.worktreePath === null) return;
++      // Question threads all run in one shared folder outside the project's checkouts.
++      if (settled.worktreePath === null || settled.linkedQuestionOf != null) return;
+       yield* runSettleScript(threadId).pipe(FiberSet.run(settleScriptRuns));
+     },
+     (effect, threadId) =>
