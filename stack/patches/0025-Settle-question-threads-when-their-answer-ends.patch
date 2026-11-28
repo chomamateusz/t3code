@@ -19,18 +19,22 @@ Behaviours:
   whose answer ended before this build settle on the first start; they need
   no separate pass or marker, because a thread is only ever settled while
   nobody has chosen otherwise.
-- What the owner does still wins: a question thread un-settled, pinned or
-  set to never auto-settle is left alone, and a question thread still
-  answering is not touched.
+- What the owner does still wins: a question thread un-settled, pinned,
+  snoozed or set to never auto-settle is left alone, and a question thread
+  still answering is not touched. A snoozed question thread stays snoozed and
+  unsettled until its snooze time passes, even when its answer failed (a
+  failure wakes it in the sidebar as before); then it settles. An Unsettle
+  that lands while the sweep is about to settle the thread wins: the
+  Orchestrator refuses the settle.
 - Settling a question thread closes its shells but runs no project settle
   script, because every question thread works in one shared folder outside
   the project's checkouts.
 - Ordinary threads settle exactly as before.
 ---
  .../src/orchestration-v2/ProjectionStore.ts   |   1 +
- .../ThreadSettlementService.test.ts           | 197 ++++++++++++++++++
- .../ThreadSettlementService.ts                |  25 ++-
- 3 files changed, 219 insertions(+), 4 deletions(-)
+ .../ThreadSettlementService.test.ts           | 410 +++++++++++++++++-
+ .../ThreadSettlementService.ts                |  36 +-
+ 3 files changed, 442 insertions(+), 5 deletions(-)
 
 diff --git a/apps/server/src/orchestration-v2/ProjectionStore.ts b/apps/server/src/orchestration-v2/ProjectionStore.ts
 index ce896f1c8eaaecb4254460d73872af9e8a841ebe..52ccad39f8184f04af3e712cb8d4dc6c1a583941 100644
@@ -45,10 +49,173 @@ index ce896f1c8eaaecb4254460d73872af9e8a841ebe..52ccad39f8184f04af3e712cb8d4dc6c
    Pick<OrchestrationV2AppThread, "lastSnoozeWakeAt"> & {
      /** Latest user or MCP agent message; automatic server and provider wakes are excluded. */
 diff --git a/apps/server/src/orchestration-v2/ThreadSettlementService.test.ts b/apps/server/src/orchestration-v2/ThreadSettlementService.test.ts
-index eca6fa256cd20c85f1f2ef1a428f8194784e4ce9..023a04c288a249c0443a6da956914cec9bfdde7e 100644
+index eca6fa256cd20c85f1f2ef1a428f8194784e4ce9..460efca7f44e0a26259657adeca9e9983f5f6ac0 100644
 --- a/apps/server/src/orchestration-v2/ThreadSettlementService.test.ts
 +++ b/apps/server/src/orchestration-v2/ThreadSettlementService.test.ts
-@@ -1405,6 +1405,169 @@ describe("ThreadSettlementServiceV2 worker", () => {
+@@ -2,6 +2,7 @@ import { SourceControlProviderKind } from "@t3tools/contracts";
+ import { assert, describe, expect, it } from "@effect/vitest";
+ import * as DateTime from "effect/DateTime";
+ import {
++  CommandId,
+   DEFAULT_SERVER_SETTINGS,
+   EnvironmentId,
+   GitManagerError,
+@@ -41,17 +42,34 @@ import * as Ref from "effect/Ref";
+ import * as Stream from "effect/Stream";
+ import { TestClock } from "effect/testing";
+ 
++import * as NodeServices from "@effect/platform-node/NodeServices";
++import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
++
++import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
++import * as ServerConfig from "../config.ts";
+ import * as GitManager from "../git/GitManager.ts";
++import * as GitWorkflow from "../git/GitWorkflowService.ts";
++import * as McpSessionRegistryTestkit from "../mcp/McpSessionRegistry.testkit.ts";
+ import * as SqlitePersistence from "../persistence/Sqlite.ts";
++import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
+ import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
++import * as ModelManifest from "../provider/ModelManifest.ts";
++import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+ import * as PullRequestService from "../pullRequest/PullRequestService.ts";
+ import * as ServerActivation from "../serverActivation.ts";
+ import * as ServerSettings from "../serverSettings.ts";
++import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
+ import * as TerminalManager from "../terminal/Manager.ts";
++import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
++import * as VcsProcess from "../vcs/VcsProcess.ts";
++import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
++import * as EventSink from "./EventSink.ts";
+ import * as PendingSettleScripts from "./PendingSettleScripts.ts";
+ import * as ProjectStore from "./ProjectStore.ts";
+ import * as Orchestrator from "./Orchestrator.ts";
+ import * as ProjectionStore from "./ProjectionStore.ts";
++import { layerNoTaskFolders } from "./ProviderTurnStartService.testkit.ts";
++import * as RuntimeLayer from "./runtimeLayer.ts";
+ import * as ThreadSettlementService from "./ThreadSettlementService.ts";
+ 
+ const NOW_MS = Date.parse("2026-06-10T12:00:00.000Z");
+@@ -218,6 +236,28 @@ describe("isAutoSettlementCandidate", () => {
+       ),
+     ).toBe(true);
+   });
++
++  it("keeps a snoozed question thread whose answer failed until its snooze ends", () => {
++    const failedWhileSnoozed = shell({
++      snoozedUntil: at(60 * 60 * 1_000),
++      snoozedAt: at(-60 * 60 * 1_000),
++      status: "failed",
++      latestRunCompletedAt: at(-30 * 60 * 1_000),
++    });
++    const question = { ...failedWhileSnoozed, linkedQuestionOf: ThreadId.make("asked-thread") };
++    expect(ThreadSettlementService.isSnoozed(failedWhileSnoozed, NOW_MS)).toBe(false);
++    expect(ThreadSettlementService.isAutoSettlementCandidate(failedWhileSnoozed, NOW_MS)).toBe(
++      true,
++    );
++    expect(ThreadSettlementService.isSnoozed(question, NOW_MS)).toBe(false);
++    expect(ThreadSettlementService.isAutoSettlementCandidate(question, NOW_MS)).toBe(false);
++    expect(
++      ThreadSettlementService.isAutoSettlementCandidate(
++        { ...question, snoozedUntil: at(-1) },
++        NOW_MS,
++      ),
++    ).toBe(true);
++  });
+ });
+ 
+ describe("resolveAutoSettlementAt", () => {
+@@ -591,6 +631,7 @@ interface HarnessOptions {
+   readonly unreadablePaths?: ReadonlyArray<string>;
+   readonly onExists?: (path: string) => Effect.Effect<void>;
+   readonly onDispatch?: (command: AutoSettleCommand) => Effect.Effect<void>;
++  readonly orchestrator?: Orchestrator.OrchestratorV2Shape;
+   readonly onScriptRun?: (
+     input: ProjectSetupScriptRunner.ProjectSetupScriptRunnerInput,
+   ) => Effect.Effect<ProjectSetupScriptRunner.ProjectSetupScriptRunnerResult | void>;
+@@ -670,7 +711,10 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
+     if (command.type !== "thread.auto-settle") {
+       return Effect.die(new Error(`Unexpected command: ${command.type}`));
+     }
+-    return Ref.update(commands, (recorded) => [...recorded, command]).pipe(
++    const record = Ref.update(commands, (recorded) => [...recorded, command]);
++    if (options.orchestrator)
++      return record.pipe(Effect.andThen(options.orchestrator.dispatch(command)));
++    return record.pipe(
+       Effect.andThen(options.onDispatch?.(command) ?? Effect.void),
+       Effect.as({ sequence: 1, storedEvents: [] }),
+     );
+@@ -836,6 +880,70 @@ const projectionStoreSql = ProjectionStore.layer.pipe(
+   Layer.provideMerge(SqlitePersistence.layerMemory),
+ );
+ 
++const orchestratorSql = (() => {
++  const platform = Layer.merge(
++    NodeServices.layer,
++    Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({
++      resolveLink: () => Effect.die("unused"),
++    }),
++  );
++  const serverConfig = ServerConfig.layerTest(process.cwd(), { prefix: "t3-settlement-" });
++  const checkpointStore = CheckpointStore.layer.pipe(
++    Layer.provide(
++      VcsDriverRegistry.layer.pipe(
++        Layer.provide(VcsProcess.layer),
++        Layer.provide(serverConfig),
++        Layer.provide(platform),
++      ),
++    ),
++  );
++  const unusedEnrichment = {
++    repositoryIdentity: null,
++    faviconPath: null,
++    repositoryIdentityResolved: false,
++  };
++  return Layer.mergeAll(
++    RuntimeLayer.layer.pipe(Layer.provide(RuntimeLayer.layerProjectService)),
++    RuntimeLayer.layerEventSink,
++    ProjectionStore.layer,
++  ).pipe(
++    Layer.provide(
++      Layer.mock(ProjectEnrichmentService.ProjectEnrichmentService)({
++        peek: () => Effect.succeed(unusedEnrichment),
++        getAvailable: () => Effect.succeed(unusedEnrichment),
++        invalidate: () => Effect.void,
++      }),
++    ),
++    Layer.provide(
++      Layer.mock(WorkspacePaths.WorkspacePaths)({
++        normalizeWorkspaceRoot: (workspaceRoot) => Effect.succeed(workspaceRoot),
++      }),
++    ),
++    Layer.provide(McpSessionRegistryTestkit.layer),
++    Layer.provide(McpProviderSessions.layer),
++    Layer.provide(SqlitePersistence.layerMemory),
++    Layer.provide(checkpointStore),
++    Layer.provide(serverConfig),
++    Layer.provide(ServerSettings.layerTest()),
++    Layer.provide(ModelManifest.layerTest),
++    Layer.provide(
++      Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
++        getInstance: () => Effect.undefined,
++        listInstances: Effect.succeed([]),
++        listUnavailable: Effect.succeed([]),
++        streamChanges: Stream.empty,
++        subscribeChanges: Effect.never,
++      }),
++    ),
++    Layer.provide(
++      Layer.mock(GitWorkflow.GitWorkflowService)({ pruneWorktrees: () => Effect.void }),
++    ),
++    Layer.provide(Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({})),
++    Layer.provide(layerNoTaskFolders),
++    Layer.provide(Layer.merge(platform, NodeCrypto.layer)),
++  );
++})();
++
+ const appThread = (
+   id: string,
+   settledOverride: OrchestrationV2AppThread["settledOverride"],
+@@ -1405,6 +1513,272 @@ describe("ThreadSettlementServiceV2 worker", () => {
        }).pipe(Effect.provide(projectionStoreSql)),
    );
  
@@ -215,10 +382,113 @@ index eca6fa256cd20c85f1f2ef1a428f8194784e4ce9..023a04c288a249c0443a6da956914cec
 +    }).pipe(Effect.provide(projectionStoreSql)),
 +  );
 +
++  it.effect(
++    "the owner's Unsettle between the candidate read and the dispatch wins in the Orchestrator",
++    () =>
++      Effect.gen(function* () {
++        yield* TestClock.setTime(Date.parse(NOW));
++        const orchestrator = yield* Orchestrator.OrchestratorV2;
++        const store = yield* ProjectionStore.ProjectionStoreV2;
++        const eventSink = yield* EventSink.EventSinkV2;
++        const unsettledMidSweep = questionThread("unsettled-mid-sweep");
++        const leftAlone = questionThread("left-alone");
++        for (const thread of [unsettledMidSweep, leftAlone]) {
++          const run = answeringRun(thread, "completed");
++          // This command prefix skips the completion reaction, as startup recovery does.
++          yield* eventSink.write({
++            commandId: CommandId.make(`command:runtime-reconcile:${thread.id}`),
++            events: [
++              {
++                type: "thread.created",
++                id: EventId.make(`created:${thread.id}`),
++                threadId: thread.id,
++                occurredAt: thread.createdAt,
++                payload: thread,
++              },
++              {
++                type: "run.created",
++                id: EventId.make(`created:${run.id}`),
++                threadId: thread.id,
++                occurredAt: DateTime.makeUnsafe(NOW),
++                payload: run,
++              },
++            ],
++          });
++        }
++        const fixture = yield* makeHarness({
++          snapshot: makeSnapshot([]),
++          projections: store,
++          settings: settlementOff,
++          orchestrator,
++          hasActiveSubprocess: ({ threadId }) =>
++            threadId === unsettledMidSweep.id
++              ? orchestrator
++                  .dispatch({
++                    type: "thread.unsettle",
++                    commandId: CommandId.make("owner-unsettle"),
++                    threadId: unsettledMidSweep.id,
++                    reason: "user",
++                  })
++                  .pipe(Effect.orDie, Effect.as(false))
++              : Effect.succeed(false),
++        });
++        yield* Effect.gen(function* () {
++          const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
++          yield* startHarness(service, fixture.activation, fixture.snapshotReads);
++          yield* service.drain;
++          expect(
++            (yield* Ref.get(fixture.commands)).map((command) => command.threadId).toSorted(),
++          ).toEqual([leftAlone.id, unsettledMidSweep.id].toSorted());
++          const kept = yield* store.getThread(unsettledMidSweep.id);
++          expect(kept.settledOverride).toBe("active");
++          expect(kept.settledAt).toBeNull();
++          expect((yield* store.getThread(leftAlone.id)).settledOverride).toBe("settled");
++          yield* TestClock.adjust("1 minute");
++          yield* service.drain;
++          expect((yield* Ref.get(fixture.commands)).length).toBe(2);
++          expect((yield* store.getThread(unsettledMidSweep.id)).settledOverride).toBe("active");
++        }).pipe(Effect.provide(fixture.layer));
++      }).pipe(Effect.provide(orchestratorSql)),
++  );
++
++  it.effect(
++    "leaves a snoozed question thread whose answer failed snoozed until the snooze ends",
++    () =>
++      Effect.gen(function* () {
++        yield* TestClock.setTime(Date.parse(NOW));
++        const store = yield* ProjectionStore.ProjectionStoreV2;
++        const snoozed = questionThread("snoozed-by-owner", {
++          snoozedAt: DateTime.makeUnsafe(Date.parse(NOW) - 60_000),
++          snoozedUntil: DateTime.makeUnsafe(Date.parse(NOW) + 30_000),
++        });
++        yield* storeThreadWithRun(store, snoozed, "failed");
++        const fixture = yield* makeHarness({
++          snapshot: makeSnapshot([]),
++          projections: store,
++          settings: settlementOff,
++          onDispatch: settleInStore(store),
++        });
++        yield* Effect.gen(function* () {
++          const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
++          yield* startHarness(service, fixture.activation, fixture.snapshotReads);
++          yield* service.drain;
++          expect(yield* Ref.get(fixture.commands)).toEqual([]);
++          const parked = yield* store.getThread(snoozed.id);
++          expect(parked.settledOverride).toBeNull();
++          expect(parked.snoozedUntil).toEqual(snoozed.snoozedUntil);
++          yield* TestClock.adjust("1 minute");
++          yield* service.drain;
++          expect((yield* Ref.get(fixture.commands)).map((command) => command.threadId)).toEqual([
++            snoozed.id,
++          ]);
++        }).pipe(Effect.provide(fixture.layer));
++      }).pipe(Effect.provide(projectionStoreSql)),
++  );
++
    it.effect(
      "coalesces bulk cleanup wakes and still drains children discovered during a sweep",
      () =>
-@@ -2490,6 +2653,40 @@ describe("ThreadSettlementServiceV2 terminals", () => {
+@@ -2490,6 +2864,40 @@ describe("ThreadSettlementServiceV2 terminals", () => {
      }),
    );
  
@@ -260,7 +530,7 @@ index eca6fa256cd20c85f1f2ef1a428f8194784e4ce9..023a04c288a249c0443a6da956914cec
      "skips the settle script for a thread %s while its shells close",
      (state) =>
 diff --git a/apps/server/src/orchestration-v2/ThreadSettlementService.ts b/apps/server/src/orchestration-v2/ThreadSettlementService.ts
-index eb85f26fa9ef404d071cafc0a045c4cfa94f9b2d..19d75db37d50e73f570813561c026a559b51d009 100644
+index eb85f26fa9ef404d071cafc0a045c4cfa94f9b2d..04ccddec0bec841ae89dfaf7dcea3e4a283d677c 100644
 --- a/apps/server/src/orchestration-v2/ThreadSettlementService.ts
 +++ b/apps/server/src/orchestration-v2/ThreadSettlementService.ts
 @@ -47,6 +47,7 @@ import { makeNoPullRequestRechecks } from "./noPullRequestRechecks.ts";
@@ -293,7 +563,29 @@ index eb85f26fa9ef404d071cafc0a045c4cfa94f9b2d..19d75db37d50e73f570813561c026a55
  export function isAutoSettlementCandidate(
    thread: Omit<ProjectionStore.ProjectionSettlementCandidate, "latestResumingMessageAt">,
    nowMs: number,
-@@ -385,14 +401,14 @@ export const make = Effect.gen(function* () {
+@@ -196,10 +212,21 @@ export function isAutoSettlementCandidate(
+   // Settling ends a watch, which would silently drop a reviewer's later comments.
+   if (pendingTasks.some(isPullRequestWatchTask)) return false;
+   if (threadHasQueuedTurnStart(thread, nowMs)) return false;
++  // A failed run wakes a snoozed thread so the owner sees it; settling a question thread on that
++  // failure would hide it before the time the owner chose.
++  if (thread.linkedQuestionOf != null && snoozeTimerPending(thread, nowMs)) return false;
+   // Interrupted runs must keep the same snooze protection the sidebar shows.
+   return !isSnoozed(thread, nowMs);
+ }
+ 
++function snoozeTimerPending(
++  thread: Pick<ProjectionStore.ProjectionSettlementCandidate, "snoozedUntil">,
++  nowMs: number,
++): boolean {
++  const snoozedUntilMs = toMillis(thread.snoozedUntil);
++  return snoozedUntilMs !== null && snoozedUntilMs > nowMs;
++}
++
+ /** Match client effectiveSnoozed so agents and sidebar agree. */
+ export function isSnoozed(
+   thread: Pick<
+@@ -385,14 +412,14 @@ export const make = Effect.gen(function* () {
      // Merge events resweep all candidates because unlinked threads settle through branch lookup.
      const candidates = threads.filter(
        (thread) =>
@@ -310,7 +602,7 @@ index eb85f26fa9ef404d071cafc0a045c4cfa94f9b2d..19d75db37d50e73f570813561c026a55
            if (yield* terminals.hasActiveSubprocess({ threadId: thread.id })) return null;
            // The store returns a subagent once its parent is done, or once its own run ended and
            // the parent holds its result. A task delegated from a linked environment has no parent
-@@ -450,7 +466,7 @@ export const make = Effect.gen(function* () {
+@@ -450,7 +477,7 @@ export const make = Effect.gen(function* () {
      const lookupCandidates = (yield* Effect.forEach(
        candidates,
        (thread) => {
@@ -319,7 +611,7 @@ index eb85f26fa9ef404d071cafc0a045c4cfa94f9b2d..19d75db37d50e73f570813561c026a55
          const projectSettings = resolveProjectSettings(settings, thread.projectId).settings;
          // Skip no-op decisions; actual settlement still reads fresh settings before dispatch.
          const settledAt = resolveAutoSettlementAt({
-@@ -882,7 +898,8 @@ export const make = Effect.gen(function* () {
+@@ -882,7 +909,8 @@ export const make = Effect.gen(function* () {
        const settled = yield* projections.getThread(threadId);
        if (settled.deletedAt !== null || settled.settledOverride !== "settled") return;
        yield* terminals.closeOnSettle({ threadId });
