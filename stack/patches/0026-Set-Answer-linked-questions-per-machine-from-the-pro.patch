@@ -1,0 +1,1425 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: chomamateusz-agent <chomamateusz-agent@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:12:48 +0100
+Subject: =?UTF-8?q?=F0=9F=97=82=EF=B8=8F=20Set=20Answer=20linked=20questio?=
+ =?UTF-8?q?ns=20per=20machine=20from=20the=20project=20menu?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Behaviours:
+- A project folder whose checkouts sit on more than one machine keeps
+  "Default (each machine's own setting)", "On for all machines" and "Off for
+  all machines", and below them shows one submenu per machine instead of a
+  disabled info row. The row keeps its value text ("thinkcentre-m700: on
+  (machine)", "...: off (project) → on after Default"), or reads
+  "{machine}: differs by checkout" when that machine's checkouts disagree.
+- Each machine submenu offers what a one-machine folder offers for that
+  machine: "Default (on|off, from <machine>)", "On" and "Off" with the check
+  mark on its current choice, plus per-checkout value rows when they differ.
+- A choice in a machine submenu writes only the checkouts of that machine.
+- Machines are kept apart by environment id; same-name machines keep the
+  "Name · <id prefix>" form. Menu ids carry the environment id.
+- The project settings page keeps the all-machines select and adds one
+  compact select per machine under it, writing only that machine; a machine
+  whose checkouts differ lists their values under its name.
+- Group writes are submitted together, so a later per-machine choice is not
+  overwritten by an earlier all-machines choice still waiting on a slow
+  machine; the first failure is still reported.
+- In the web-drawn menu, submenu rows inside a submenu wrap instead of being
+  cut, so a long machine name never hides the value.
+- One-machine folders and thread menus are unchanged.
+
+Files:
+- apps/web: threadActionMenu.logic.ts (per-machine menus and id routing),
+  Sidebar.tsx (route machine choices), ProjectSettingsPanel.tsx (per-machine
+  selects), useProjectGroupUpdate.ts (environment filter, concurrent writes),
+  contextMenuFallback.ts (wrapping), i18n catalogs (one new string).
+
+Tests:
+- threadActionMenu.logic.test.ts, threadActionMenu.linkedQuestions.browser.test.ts,
+  Sidebar.linkedQuestions.browser.test.tsx,
+  ProjectSettingsPanel.linkedQuestions.browser.test.tsx: machine submenus,
+  ids, mixed checkouts, same-name machines, writes limited to one machine,
+  write order after an all-machines choice.
+---
+ .../Sidebar.linkedQuestions.browser.test.tsx  | 176 +++++++-------
+ apps/web/src/components/Sidebar.tsx           |   7 +
+ ...ingsPanel.linkedQuestions.browser.test.tsx | 106 ++++++---
+ .../settings/ProjectSettingsPanel.tsx         | 121 +++++++---
+ ...ActionMenu.linkedQuestions.browser.test.ts |  42 ++--
+ .../components/threadActionMenu.logic.test.ts | 137 ++++++++---
+ .../src/components/threadActionMenu.logic.ts  | 215 +++++++++++++-----
+ apps/web/src/contextMenuFallback.ts           |   2 +-
+ apps/web/src/hooks/useProjectGroupUpdate.ts   |  29 ++-
+ apps/web/src/i18n/translations/de.json        |   3 +-
+ apps/web/src/i18n/translations/en.json        |   3 +-
+ apps/web/src/i18n/translations/es.json        |   3 +-
+ apps/web/src/i18n/translations/fr.json        |   3 +-
+ apps/web/src/i18n/translations/ja.json        |   3 +-
+ apps/web/src/i18n/translations/ko.json        |   3 +-
+ apps/web/src/i18n/translations/pl.json        |   3 +-
+ apps/web/src/i18n/translations/pt-BR.json     |   3 +-
+ apps/web/src/i18n/translations/ru.json        |   3 +-
+ apps/web/src/i18n/translations/sv.json        |   3 +-
+ apps/web/src/i18n/translations/zh.json        |   3 +-
+ 20 files changed, 593 insertions(+), 275 deletions(-)
+
+diff --git a/apps/web/src/components/Sidebar.linkedQuestions.browser.test.tsx b/apps/web/src/components/Sidebar.linkedQuestions.browser.test.tsx
+index 7a0854253e2c9b4dce5c9a53cf80d3c9edbe2dbd..fb91a32f8da6d8cafaf9c82902a3f06108dceced 100644
+--- a/apps/web/src/components/Sidebar.linkedQuestions.browser.test.tsx
++++ b/apps/web/src/components/Sidebar.linkedQuestions.browser.test.tsx
+@@ -136,11 +136,12 @@ const repositoryIdentity = {
+ const checkout = (
+   environmentId: EnvironmentId,
+   linkedQuestions: Project["linkedQuestions"],
++  suffix = "",
+ ): Project => ({
+-  id: ProjectId.make(`demo-${environmentId}`),
++  id: ProjectId.make(`demo-${environmentId}${suffix}`),
+   environmentId,
+   title: "demo-repo",
+-  workspaceRoot: `/projects/${environmentId}/demo-repo`,
++  workspaceRoot: `/projects/${environmentId}/demo-repo${suffix}`,
+   repositoryIdentity,
+   defaultModelSelection: null,
+   createdAt: "2026-01-01T00:00:00.000Z",
+@@ -151,90 +152,93 @@ const checkout = (
+ 
+ describe("sidebar project folder Answer linked questions", () => {
+   it.each([
+-    ["Default (each machine's own setting)", null],
+-    ["On for all machines", true],
+-    ["Off for all machines", false],
+-  ] as const)("clicking %s writes %s to every checkout", async (choice, enabled) => {
+-    using stack = new DisposableStack();
+-    const previousSettings = getClientSettings();
+-    stack.defer(() => __setClientSettingsForTests(previousSettings));
+-    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
+-    stack.defer(() => dismissContextMenu(false));
+-    transport.sent = [];
+-    const checkouts = [
+-      checkout(THINKCENTRE, "off"),
+-      checkout(MACBOOK, null),
+-      checkout(MAC_PRO, "on"),
+-    ];
+-    vi.mocked(readLocalApi).mockReturnValue({
+-      contextMenu: { show: showContextMenuFallback },
+-    } as unknown as LocalApi);
+-    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(THINKCENTRE);
+-    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([THINKCENTRE, MACBOOK, MAC_PRO]);
+-    vi.mocked(useEnvironmentIdentities).mockReturnValue([
+-      { environmentId: THINKCENTRE, label: "thinkcentre-m700" },
+-      { environmentId: MACBOOK, label: "MacBook Pro" },
+-      { environmentId: MAC_PRO, label: "MacBook Pro" },
+-    ] as never);
+-    vi.mocked(useProjects).mockReturnValue(checkouts);
+-    vi.mocked(readProjects).mockReturnValue(checkouts);
+-    vi.mocked(useQuietThreadShells).mockReturnValue([
+-      makeThreadFixture({
+-        environmentId: MACBOOK,
+-        id: ThreadId.make("macbook-thread"),
+-        projectId: checkouts[1]!.id,
+-        title: "MacBook work",
+-      }),
+-    ]);
+-    vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+-    vi.mocked(useHandleNewThread).mockReturnValue({
+-      activeDraftThread: null,
+-      activeThread: null,
+-      defaultProjectRef: null,
+-      defaultProjectFallbackReady: true,
+-      handleNewThread: vi.fn().mockResolvedValue(null),
+-      routeDraftId: null,
+-      routeThreadRef: null,
+-    });
++    ["Default (each machine's own setting)", null, null, null],
++    ["On for all machines", true, null, null],
++    ["Off for all machines", false, null, null],
++    [
++      "Default (off, from MacBook Pro)",
++      null,
++      "MacBook Pro · 8b7d4e2f: differs by checkout",
++      MACBOOK,
++    ],
++    ["On", true, "MacBook Pro · 8b7d4e2f: differs by checkout", MACBOOK],
++    ["Off", false, "MacBook Pro · c1d2e3f4: on (project)", MAC_PRO],
++  ] as const)(
++    "clicking %s writes %s to the selected checkouts",
++    async (choice, enabled, machine, environmentId) => {
++      using stack = new DisposableStack();
++      const previousSettings = getClientSettings();
++      stack.defer(() => __setClientSettingsForTests(previousSettings));
++      __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
++      stack.defer(() => dismissContextMenu(false));
++      transport.sent = [];
++      const checkouts = [
++        checkout(THINKCENTRE, "off"),
++        checkout(MACBOOK, null),
++        checkout(MAC_PRO, "on"),
++        checkout(MACBOOK, "off", "-second"),
++      ];
++      vi.mocked(readLocalApi).mockReturnValue({
++        contextMenu: { show: showContextMenuFallback },
++      } as unknown as LocalApi);
++      vi.mocked(usePrimaryEnvironmentId).mockReturnValue(THINKCENTRE);
++      vi.mocked(useConnectedEnvironmentIds).mockReturnValue([THINKCENTRE, MACBOOK, MAC_PRO]);
++      vi.mocked(useEnvironmentIdentities).mockReturnValue([
++        { environmentId: THINKCENTRE, label: "thinkcentre-m700" },
++        { environmentId: MACBOOK, label: "MacBook Pro" },
++        { environmentId: MAC_PRO, label: "MacBook Pro" },
++      ] as never);
++      vi.mocked(useProjects).mockReturnValue(checkouts);
++      vi.mocked(readProjects).mockReturnValue(checkouts);
++      vi.mocked(useQuietThreadShells).mockReturnValue([
++        makeThreadFixture({
++          environmentId: MACBOOK,
++          id: ThreadId.make("macbook-thread"),
++          projectId: checkouts[1]!.id,
++          title: "MacBook work",
++        }),
++      ]);
++      vi.mocked(useThreadRouteTarget).mockReturnValue(null);
++      vi.mocked(useHandleNewThread).mockReturnValue({
++        activeDraftThread: null,
++        activeThread: null,
++        defaultProjectRef: null,
++        defaultProjectFallbackReady: true,
++        handleNewThread: vi.fn().mockResolvedValue(null),
++        routeDraftId: null,
++        routeThreadRef: null,
++      });
+ 
+-    await using screen = await render(
+-      <SidebarProvider>
+-        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+-      </SidebarProvider>,
+-    );
+-    const folder = screen.getByTestId("sidebar-project-folder").first();
+-    await expect.element(folder).toBeInTheDocument();
+-    await userEvent.click(folder, { button: "right" });
+-    await expect
+-      .poll(() =>
+-        [...document.querySelectorAll('[data-context-menu="true"] button')].map(
+-          (button) => button.textContent,
+-        ),
+-      )
+-      .toContain("Answer linked questions");
+-    await userEvent.hover(page.getByRole("menuitem", { name: "Answer linked questions" }));
+-    const submenu = () =>
+-      document.querySelector<HTMLElement>('[data-context-menu="true"][data-level="1"]');
+-    await expect.poll(submenu).not.toBeNull();
+-    const rows = [...submenu()!.querySelectorAll<HTMLButtonElement>("button")];
+-    expect(rows.filter((row) => row.disabled).map((row) => row.textContent)).toEqual([
+-      "thinkcentre-m700: off (project) → on after Default",
+-      "MacBook Pro · 8b7d4e2f: off (machine)",
+-      "MacBook Pro · c1d2e3f4: on (project)",
+-    ]);
+-    await userEvent.click(rows.find((row) => row.textContent === choice)!);
+-
+-    await expect
+-      .poll(() =>
+-        transport.sent
+-          .filter(({ command }) => command === projectEnvironment.setLinkedQuestions)
+-          .map(({ value }) => value),
+-      )
+-      .toEqual(
+-        checkouts.map((project) => ({
+-          environmentId: project.environmentId,
+-          input: { projectId: project.id, enabled },
+-        })),
++      await using screen = await render(
++        <SidebarProvider>
++          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
++        </SidebarProvider>,
+       );
+-  });
++      const folder = screen.getByTestId("sidebar-project-folder").first();
++      await expect.element(folder).toBeInTheDocument();
++      await userEvent.click(folder, { button: "right" });
++      await userEvent.hover(page.getByRole("menuitem", { name: "Answer linked questions" }));
++      if (machine) await userEvent.hover(page.getByRole("menuitem", { name: machine }));
++      await userEvent.click(
++        page
++          .getByRole("menu", { name: machine ?? "Answer linked questions", exact: true })
++          .getByRole("menuitemradio", { name: choice, exact: true }),
++      );
++
++      await expect
++        .poll(() =>
++          transport.sent
++            .filter(({ command }) => command === projectEnvironment.setLinkedQuestions)
++            .map(({ value }) => value),
++        )
++        .toEqual(
++          checkouts
++            .filter((project) => environmentId === null || project.environmentId === environmentId)
++            .map((project) => ({
++              environmentId: project.environmentId,
++              input: { projectId: project.id, enabled },
++            })),
++        );
++    },
++  );
+ });
+diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
+index 65ce44c5ae2aebff4f4450f4d356fbd2abff8fd6..8ec664424255954491071b692d8d103f2d4e42ec 100644
+--- a/apps/web/src/components/Sidebar.tsx
++++ b/apps/web/src/components/Sidebar.tsx
+@@ -197,6 +197,7 @@ import {
+   canMarkLatestRunUnread,
+   isThreadTriageAction,
+   linkedQuestionsEnabledFor,
++  readLinkedQuestionsMachineChoice,
+   threadActionRequiresOperate,
+   threadLinkedQuestionsEnabledFor,
+ } from "./threadActionMenu.logic";
+@@ -1516,6 +1517,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+           case "project-settings":
+             openProjectSettings(group);
+             return;
++          default: {
++            const choice = readLinkedQuestionsMachineChoice(clicked.value, linkedQuestionsMenu);
++            if (choice) {
++              void setProjectGroupLinkedQuestions(group, choice.enabled, choice.environmentId);
++            }
++          }
+         }
+       })();
+     },
+diff --git a/apps/web/src/components/settings/ProjectSettingsPanel.linkedQuestions.browser.test.tsx b/apps/web/src/components/settings/ProjectSettingsPanel.linkedQuestions.browser.test.tsx
+index f170715faf38a9a3e005a9b31b2fea780ca824db..e665452adf13751ef5dcdd1ed1ac238c954c8dd8 100644
+--- a/apps/web/src/components/settings/ProjectSettingsPanel.linkedQuestions.browser.test.tsx
++++ b/apps/web/src/components/settings/ProjectSettingsPanel.linkedQuestions.browser.test.tsx
+@@ -34,6 +34,7 @@ type Transported = { readonly environmentId: EnvironmentId; readonly input: unkn
+ const state = vi.hoisted(() => ({
+   projects: [] as Project[],
+   sent: [] as Array<{ readonly command: unknown; readonly value: Transported }>,
++  thinkcentreWriteHold: undefined as Promise<void> | undefined,
+ }));
+ 
+ vi.mock(import("@t3tools/client-runtime/state/session"), async (original) => {
+@@ -114,6 +115,9 @@ vi.mock(import("~/state/use-atom-command"), async (original) => ({
+   ...(await original()),
+   useAtomCommand: ((command: unknown) => async (value: Transported) => {
+     state.sent.push({ command, value });
++    if (command === projectEnvironment.setLinkedQuestions && value.environmentId === THINKCENTRE) {
++      await state.thinkcentreWriteHold;
++    }
+     return AsyncResult.success(undefined);
+   }) as never,
+ }));
+@@ -153,11 +157,12 @@ const environments = [
+ const checkout = (
+   environmentId: EnvironmentId,
+   linkedQuestions: Project["linkedQuestions"],
++  suffix = "",
+ ): Project => ({
+-  id: ProjectId.make(`project-${environmentId}`),
++  id: ProjectId.make(`project-${environmentId}${suffix}`),
+   environmentId,
+   title: "Shared repo",
+-  workspaceRoot: `/work/${environmentId}`,
++  workspaceRoot: `/work/${environmentId}${suffix}`,
+   repositoryIdentity: {
+     canonicalKey: "github.com/example/shared-repo",
+     locator: {
+@@ -210,36 +215,83 @@ async function mountPanel() {
+   );
+ }
+ 
++function setup(thinkcentreWriteHold?: Promise<void>) {
++  state.sent = [];
++  state.projects = [
++    checkout(THINKCENTRE, "off"),
++    checkout(MACBOOK, null),
++    checkout(MACBOOK, "off", "-second"),
++  ];
++  state.thinkcentreWriteHold = thinkcentreWriteHold;
++}
++
++function linkedQuestionsWrites(environmentId?: EnvironmentId) {
++  return state.sent
++    .filter(
++      ({ command, value }) =>
++        command === projectEnvironment.setLinkedQuestions &&
++        (environmentId === undefined || value.environmentId === environmentId),
++    )
++    .map(({ value }) => value);
++}
++
+ describe("project settings Answer linked questions", () => {
+   it.each([
+-    ["Default (each machine's own setting)", null],
+-    ["On for all machines", true],
+-    ["Off for all machines", false],
+-  ] as const)("choosing %s writes %s to every checkout", async (choice, enabled) => {
+-    state.sent = [];
+-    state.projects = [checkout(THINKCENTRE, "off"), checkout(MACBOOK, null)];
+-    await using screen = await mountPanel();
+-    const select = page.getByRole("combobox", { name: "Answer linked questions" });
+-    await expect.element(select).toHaveTextContent("Differs by machine");
+-    expect(
+-      [...screen.container.querySelectorAll('[aria-label="Current value on each machine"] li')].map(
+-        (row) => row.textContent,
+-      ),
+-    ).toEqual(["thinkcentre-m700: off (project) → on after Default", "MacBook Pro: off (machine)"]);
+-    await userEvent.click(select);
+-    await userEvent.click(page.getByRole("option", { name: choice }));
++    ["Default (each machine's own setting)", null, null, null],
++    ["On for all machines", true, null, null],
++    ["Off for all machines", false, null, null],
++    ["Default (off, from MacBook Pro)", null, "MacBook Pro", MACBOOK],
++    ["On", true, "MacBook Pro", MACBOOK],
++    ["Off", false, "MacBook Pro", MACBOOK],
++  ] as const)(
++    "choosing %s writes %s to the selected checkouts",
++    async (choice, enabled, machine, environmentId) => {
++      setup();
++      await using _screen = await mountPanel();
++      const select = page.getByRole("combobox", { name: machine ?? "Answer linked questions" });
++      await expect
++        .element(select)
++        .toHaveTextContent(machine ? "Differs by checkout" : "Differs by machine");
++      await userEvent.click(select);
++      await userEvent.click(page.getByRole("option", { name: choice }));
++
++      await expect
++        .poll(() => linkedQuestionsWrites())
++        .toEqual(
++          state.projects
++            .filter((project) => environmentId === null || project.environmentId === environmentId)
++            .map((project) => ({
++              environmentId: project.environmentId,
++              input: { projectId: project.id, enabled },
++            })),
++        );
++    },
++  );
++
++  it("keeps a later machine choice when an all-machines write is pending", async () => {
++    const thinkcentreWrite = Promise.withResolvers<void>();
++    setup(thinkcentreWrite.promise);
++    await using _screen = await mountPanel();
++
++    try {
++      await userEvent.click(page.getByRole("combobox", { name: "Answer linked questions" }));
++      await userEvent.click(page.getByRole("option", { name: "Off for all machines" }));
++      await userEvent.click(page.getByRole("combobox", { name: "MacBook Pro" }));
++      await userEvent.click(page.getByRole("option", { name: "On", exact: true }));
++    } finally {
++      thinkcentreWrite.resolve();
++    }
+ 
++    const macbookProjects = state.projects.filter((project) => project.environmentId === MACBOOK);
+     await expect
+-      .poll(() =>
+-        state.sent
+-          .filter(({ command }) => command === projectEnvironment.setLinkedQuestions)
+-          .map(({ value }) => value),
+-      )
++      .poll(() => linkedQuestionsWrites(MACBOOK))
+       .toEqual(
+-        state.projects.map((project) => ({
+-          environmentId: project.environmentId,
+-          input: { projectId: project.id, enabled },
+-        })),
++        [false, true].flatMap((enabled) =>
++          macbookProjects.map((project) => ({
++            environmentId: MACBOOK,
++            input: { projectId: project.id, enabled },
++          })),
++        ),
+       );
+   });
+ });
+diff --git a/apps/web/src/components/settings/ProjectSettingsPanel.tsx b/apps/web/src/components/settings/ProjectSettingsPanel.tsx
+index 82fae4cf1d4e74c41f9c2eebad5a94fe6d2498f6..063106a1a8836bd921b06e71e3adc22f08aaa911 100644
+--- a/apps/web/src/components/settings/ProjectSettingsPanel.tsx
++++ b/apps/web/src/components/settings/ProjectSettingsPanel.tsx
+@@ -35,7 +35,12 @@ import { useEnvironments, usePrimaryEnvironmentId } from "../../state/environmen
+ import { useThreadShells, waitForProjectRemoval } from "../../state/entities";
+ import { refreshProjectFaviconUrl } from "../../state/assets";
+ import { projectEnvironment } from "../../state/projects";
+-import { linkedQuestionsChoices, linkedQuestionsCurrentLabels } from "../threadActionMenu.logic";
++import {
++  linkedQuestionsChoices,
++  linkedQuestionsCurrentLabels,
++  linkedQuestionsMachineName,
++  type LinkedQuestionsMenu,
++} from "../threadActionMenu.logic";
+ import { ProjectFavicon } from "../ProjectFavicon";
+ import { closeThreadRemoteTerminals } from "../terminal/remoteTerminalClose";
+ import { Alert, AlertDescription } from "../ui/alert";
+@@ -154,24 +159,61 @@ function CheckoutGroupingSelect({ member }: { member: SidebarProjectGroupMember
+   );
+ }
+ 
++function ProjectLinkedQuestionsSelect({
++  menu,
++  label,
++  size = "sm",
++  onChange,
++}: {
++  readonly menu: LinkedQuestionsMenu;
++  readonly label: string;
++  readonly size?: "sm" | "compact";
++  readonly onChange: (enabled: boolean | null) => void;
++}) {
++  const gt = useGT();
++  const m = useMessages();
++  const choices = linkedQuestionsChoices(menu, m);
++  const selected = choices.find((candidate) => candidate.checked);
++  const closedLabel =
++    selected?.label ?? (menu.spansMachines ? gt("Differs by machine") : gt("Differs by checkout"));
++  return (
++    <Select
++      value={selected?.choice ?? null}
++      onValueChange={(value) => {
++        const picked = choices.find((candidate) => candidate.choice === value);
++        if (picked) onChange(picked.choice === "default" ? null : picked.choice === "on");
++      }}
++    >
++      <SelectTrigger size={size} aria-label={label}>
++        <SelectValue>{closedLabel}</SelectValue>
++      </SelectTrigger>
++      <SelectPopup align="end" alignItemWithTrigger={false}>
++        {choices.map(({ choice, label }) => (
++          <SelectItem hideIndicator key={choice} value={choice}>
++            {label}
++          </SelectItem>
++        ))}
++      </SelectPopup>
++    </Select>
++  );
++}
++
+ function ProjectLinkedQuestionsRow({
+   group,
+ }: {
+   readonly group: { readonly memberProjects: ReadonlyArray<SidebarProjectGroupMember> };
+ }) {
+   const gt = useGT();
++  const m = useMessages();
+   const { projectGroupLinkedQuestionsMenu, setProjectGroupLinkedQuestions } =
+     useProjectLinkedQuestions();
+   const menu = projectGroupLinkedQuestionsMenu(group);
+   if (!menu) return null;
+-  const choices = linkedQuestionsChoices(menu);
+-  const selected = choices.find((candidate) => candidate.checked);
+-  const current = linkedQuestionsCurrentLabels(menu);
+-  const closedLabel =
+-    selected?.label ?? (menu.spansMachines ? gt("Differs by machine") : gt("Differs by checkout"));
++  const current = menu.spansMachines ? [] : linkedQuestionsCurrentLabels(menu, m);
++  const label = gt("Answer linked questions");
+   return (
+     <SettingsRow
+-      title={gt("Answer linked questions")}
++      title={label}
+       description={gt(
+         "Threads in this project answer questions from linked machines unless a thread says otherwise.",
+       )}
+@@ -185,30 +227,49 @@ function ProjectLinkedQuestionsRow({
+         ) : null
+       }
+       control={
+-        <Select
+-          value={selected?.choice ?? null}
+-          onValueChange={(value) => {
+-            const picked = choices.find((candidate) => candidate.choice === value);
+-            if (!picked) return;
+-            void setProjectGroupLinkedQuestions(
+-              group,
+-              picked.choice === "default" ? null : picked.choice === "on",
+-            );
+-          }}
+-        >
+-          <SelectTrigger size="sm" aria-label={gt("Answer linked questions")}>
+-            <SelectValue>{closedLabel}</SelectValue>
+-          </SelectTrigger>
+-          <SelectPopup align="end" alignItemWithTrigger={false}>
+-            {choices.map(({ choice, label }) => (
+-              <SelectItem hideIndicator key={choice} value={choice}>
+-                {label}
+-              </SelectItem>
+-            ))}
+-          </SelectPopup>
+-        </Select>
++        <ProjectLinkedQuestionsSelect
++          menu={menu}
++          label={label}
++          onChange={(enabled) => void setProjectGroupLinkedQuestions(group, enabled)}
++        />
+       }
+-    />
++    >
++      {menu.spansMachines ? (
++        <div className="mt-3 space-y-2 border-t py-3">
++          {menu.machines.map(({ environmentId, current, menu }) => {
++            const name = linkedQuestionsMachineName(current, m);
++            const rows = linkedQuestionsCurrentLabels(menu, m);
++            return (
++              <div
++                key={environmentId}
++                className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1"
++              >
++                <div className="min-w-0 text-xs text-muted-foreground">
++                  <span className="wrap-anywhere">{name}</span>
++                  {rows.length > 0 ? (
++                    <ul aria-label={gt("Current value on each machine")}>
++                      {rows.map((row) => (
++                        <li key={row}>{row}</li>
++                      ))}
++                    </ul>
++                  ) : null}
++                </div>
++                <div className="min-w-0 max-w-full">
++                  <ProjectLinkedQuestionsSelect
++                    menu={menu}
++                    label={name}
++                    size="compact"
++                    onChange={(enabled) =>
++                      void setProjectGroupLinkedQuestions(group, enabled, environmentId)
++                    }
++                  />
++                </div>
++              </div>
++            );
++          })}
++        </div>
++      ) : null}
++    </SettingsRow>
+   );
+ }
+ 
+diff --git a/apps/web/src/components/threadActionMenu.linkedQuestions.browser.test.ts b/apps/web/src/components/threadActionMenu.linkedQuestions.browser.test.ts
+index 1a22dd6345f1a8234767e7eca2f54ddd806b458b..a759d17c14600386bab3a5903cd5a3bf3eb48a4d 100644
+--- a/apps/web/src/components/threadActionMenu.linkedQuestions.browser.test.ts
++++ b/apps/web/src/components/threadActionMenu.linkedQuestions.browser.test.ts
+@@ -1,3 +1,4 @@
++import { EnvironmentId } from "@t3tools/contracts";
+ import { expect, it } from "vite-plus/test";
+ import { page, userEvent } from "vite-plus/test/browser";
+ 
+@@ -12,25 +13,25 @@ import {
+ 
+ const checkouts: ReadonlyArray<LinkedQuestionsCheckout> = [
+   {
+-    environmentId: "thinkcentre",
++    environmentId: EnvironmentId.make("thinkcentre"),
+     machineLabel: "thinkcentre-m700 (orchestrator)",
+     project: null,
+     machine: true,
+   },
+   {
+-    environmentId: "elitedesk",
++    environmentId: EnvironmentId.make("elitedesk"),
+     machineLabel: "elitedesk-800-g5 (dev executor)",
+     project: "off",
+     machine: true,
+   },
+   {
+-    environmentId: "macbook",
++    environmentId: EnvironmentId.make("macbook"),
+     machineLabel: "MacBook Pro (Mateusz Choma)",
+     project: null,
+     machine: false,
+   },
+   {
+-    environmentId: "mac-pro",
++    environmentId: EnvironmentId.make("mac-pro"),
+     machineLabel: "mac-pro-m1 (iOS/macOS builds)",
+     project: "on",
+     machine: false,
+@@ -76,18 +77,16 @@ it("lists four long machine names in the submenu without cutting any row", async
+   if (menu === null) throw new Error("expected a menu");
+   using _menu = { [Symbol.dispose]: () => dismissContextMenu(false) };
+   const { clicked, rows } = await openSubmenu(menu);
+-  expect(rows.map((row) => [row.textContent, row.disabled])).toEqual([
+-    ["Default (each machine's own setting)", false],
+-    ["On for all machines", false],
+-    ["Off for all machines", false],
+-    ["thinkcentre-m700 (orchestrator): on (machine)", true],
+-    ["elitedesk-800-g5 (dev executor): off (project) → on after Default", true],
+-    ["MacBook Pro (Mateusz Choma): off (machine)", true],
+-    ["mac-pro-m1 (iOS/macOS builds): on (project) → off after Default", true],
++  expect(rows.map((row) => row.textContent)).toEqual([
++    "Default (each machine's own setting)",
++    "On for all machines",
++    "Off for all machines",
++    "thinkcentre-m700 (orchestrator): on (machine)",
++    "elitedesk-800-g5 (dev executor): off (project) → on after Default",
++    "MacBook Pro (Mateusz Choma): off (machine)",
++    "mac-pro-m1 (iOS/macOS builds): on (project) → off after Default",
+   ]);
+   for (const row of rows) expectFullyVisible(row);
+-  await userEvent.click(rows[5]!, { force: true });
+-  expect(document.querySelectorAll('[data-context-menu="true"]').length).toBe(2);
+   await userEvent.click(rows[1]!);
+   await expect(clicked).resolves.toBe("linked-questions:on");
+ });
+@@ -102,9 +101,14 @@ it("keeps a 60-character machine name's value visible on a narrow screen", async
+   };
+   const menu = projectLinkedQuestionsMenu({
+     checkouts: [
+-      { environmentId: "studio", machineLabel: longName, project: "off", machine: true },
+       {
+-        environmentId: "thinkcentre",
++        environmentId: EnvironmentId.make("studio"),
++        machineLabel: longName,
++        project: "off",
++        machine: true,
++      },
++      {
++        environmentId: EnvironmentId.make("thinkcentre"),
+         machineLabel: "thinkcentre-m700",
+         project: null,
+         machine: true,
+@@ -115,13 +119,13 @@ it("keeps a 60-character machine name's value visible on a narrow screen", async
+   if (menu === null) throw new Error("expected a menu");
+   using _menu = { [Symbol.dispose]: () => dismissContextMenu(false) };
+   const { rows } = await openSubmenu(menu);
+-  const info = rows.filter((row) => row.disabled);
+-  expect(info.map((row) => row.textContent)).toEqual([
++  const machineRows = rows.filter((row) => row.getAttribute("aria-haspopup") === "menu");
++  expect(machineRows.map((row) => row.textContent)).toEqual([
+     `${longName}: off (project) → on after Default`,
+     "thinkcentre-m700: on (machine)",
+   ]);
+   for (const row of rows) expectFullyVisible(row);
+-  const longRow = labelOf(info[0]!);
++  const longRow = labelOf(machineRows[0]!);
+   expect(longRow.getBoundingClientRect().height).toBeGreaterThan(
+     2 * Number.parseFloat(getComputedStyle(longRow).lineHeight) - 1,
+   );
+diff --git a/apps/web/src/components/threadActionMenu.logic.test.ts b/apps/web/src/components/threadActionMenu.logic.test.ts
+index 74868edfc01f3ff405347f4aa9cd208522591f7c..4bed18aa0e9abbf3bad15b35b6f0869f1d089d02 100644
+--- a/apps/web/src/components/threadActionMenu.logic.test.ts
++++ b/apps/web/src/components/threadActionMenu.logic.test.ts
+@@ -1,4 +1,8 @@
+-import { threadLinkedQuestionsControl } from "@t3tools/contracts";
++import {
++  type ContextMenuItem,
++  EnvironmentId,
++  threadLinkedQuestionsControl,
++} from "@t3tools/contracts";
+ import { describe, expect, it } from "vite-plus/test";
+ 
+ import {
+@@ -130,7 +134,7 @@ describe("buildThreadActionMenuItems", () => {
+     expect(ids(true)).not.toContain("turn-into-project");
+   });
+ 
+-  const choices = (menu: ThreadLinkedQuestionsControl | null) =>
++  const choices = (menu: ThreadLinkedQuestionsControl | LinkedQuestionsMenu | null) =>
+     menu?.kind === "levels"
+       ? buildLinkedQuestionsMenuItem("linked-questions", menu).children?.map((child) => [
+           child.id,
+@@ -175,7 +179,12 @@ describe("buildThreadActionMenuItems", () => {
+     machineLabel: string | null,
+     project: "on" | "off" | null,
+     machine: boolean,
+-  ): LinkedQuestionsCheckout => ({ environmentId, machineLabel, project, machine });
++  ): LinkedQuestionsCheckout => ({
++    environmentId: EnvironmentId.make(environmentId),
++    machineLabel,
++    project,
++    machine,
++  });
+   const project = (checkouts: ReadonlyArray<LinkedQuestionsCheckout>, levels = true) =>
+     projectLinkedQuestionsMenu({ checkouts, levels });
+ 
+@@ -194,16 +203,19 @@ describe("buildThreadActionMenuItems", () => {
+     ]);
+   });
+ 
+-  const rows = (menu: LinkedQuestionsMenu | null) =>
+-    menu === null
+-      ? null
+-      : buildLinkedQuestionsMenuItem("linked-questions", menu).children?.map((child) =>
+-          child.disabled === true
+-            ? [child.id, child.label, "info", child.separatorBefore === true]
+-            : [child.id, child.label, child.checked],
+-        );
++  const menuItems = (menu: LinkedQuestionsMenu | null) =>
++    menu === null ? undefined : buildLinkedQuestionsMenuItem("linked-questions", menu).children;
++  const menuRows = (items: readonly ContextMenuItem[] | undefined) =>
++    items?.map((item) =>
++      item.children
++        ? [item.id, item.label, "submenu", item.separatorBefore === true]
++        : item.disabled === true
++          ? [item.id, item.label, "info", item.separatorBefore === true]
++          : [item.id, item.label, item.checked],
++    );
++  const rows = (menu: LinkedQuestionsMenu | null) => menuRows(menuItems(menu));
+ 
+-  it("offers each machine's own default and lists each machine's current value", () => {
++  it("keeps all-machines choices above each machine's submenu", () => {
+     expect(
+       rows(
+         project([
+@@ -215,8 +227,13 @@ describe("buildThreadActionMenuItems", () => {
+       ["linked-questions:default", "Default (each machine's own setting)", true],
+       ["linked-questions:on", "On for all machines", false],
+       ["linked-questions:off", "Off for all machines", false],
+-      ["linked-questions:current:0", "thinkcentre-m700: on (machine)", "info", true],
+-      ["linked-questions:current:1", "MacBook Pro (Mateusz): off (machine)", "info", false],
++      ["linked-questions:machine:thinkcentre", "thinkcentre-m700: on (machine)", "submenu", true],
++      [
++        "linked-questions:machine:macbook",
++        "MacBook Pro (Mateusz): off (machine)",
++        "submenu",
++        false,
++      ],
+     ]);
+     expect(
+       rows(
+@@ -230,27 +247,51 @@ describe("buildThreadActionMenuItems", () => {
+       ["linked-questions:on", "On for all machines", false],
+       ["linked-questions:off", "Off for all machines", true],
+       [
+-        "linked-questions:current:0",
++        "linked-questions:machine:thinkcentre",
+         "thinkcentre-m700: off (project) → on after Default",
+-        "info",
++        "submenu",
+         true,
+       ],
+-      ["linked-questions:current:1", "MacBook Pro (Mateusz): off (project)", "info", false],
++      [
++        "linked-questions:machine:macbook",
++        "MacBook Pro (Mateusz): off (project)",
++        "submenu",
++        false,
++      ],
+     ]);
+   });
+ 
+-  it("describes Default by what it gives, keeping the current overrides in the info rows", () => {
++  it("shows mixed checkouts only inside their machine's submenu", () => {
+     const menu = project([
+       checkout("machine-a", "Machine A", "off", true),
+       checkout("machine-b", "Machine B", null, false),
++      checkout("machine-a", "Machine A", null, true),
+     ]);
+     expect(menu).toMatchObject({ choice: "mixed", spansMachines: true });
+     expect(rows(menu)).toEqual([
+       ["linked-questions:default", "Default (each machine's own setting)", false],
+       ["linked-questions:on", "On for all machines", false],
+       ["linked-questions:off", "Off for all machines", false],
+-      ["linked-questions:current:0", "Machine A: off (project) → on after Default", "info", true],
+-      ["linked-questions:current:1", "Machine B: off (machine)", "info", false],
++      ["linked-questions:machine:machine-a", "Machine A: differs by checkout", "submenu", true],
++      ["linked-questions:machine:machine-b", "Machine B: off (machine)", "submenu", false],
++    ]);
++    const [machineA, machineB] = menuItems(menu)!.slice(3);
++    expect(menuRows(machineA?.children)).toEqual([
++      ["linked-questions:machine:machine-a:default", "Default (on, from Machine A)", false],
++      ["linked-questions:machine:machine-a:on", "On", false],
++      ["linked-questions:machine:machine-a:off", "Off", false],
++      [
++        "linked-questions:machine:machine-a:current:0",
++        "Machine A: off (project) → on after Default",
++        "info",
++        true,
++      ],
++      ["linked-questions:machine:machine-a:current:1", "Machine A: on (machine)", "info", false],
++    ]);
++    expect(menuRows(machineB?.children)).toEqual([
++      ["linked-questions:machine:machine-b:default", "Default (off, from Machine B)", true],
++      ["linked-questions:machine:machine-b:on", "On", false],
++      ["linked-questions:machine:machine-b:off", "Off", false],
+     ]);
+   });
+ 
+@@ -296,10 +337,10 @@ describe("buildThreadActionMenuItems", () => {
+           checkout("b", "MacBook Pro (Mateusz)", null, true),
+           checkout("a", "thinkcentre-m700", null, true),
+         ]),
+-      )?.filter((row) => row[2] === "info"),
++      )?.filter((row) => row[2] === "submenu"),
+     ).toEqual([
+-      ["linked-questions:current:0", "thinkcentre-m700: on (machine)", "info", true],
+-      ["linked-questions:current:1", "MacBook Pro (Mateusz): on (machine)", "info", false],
++      ["linked-questions:machine:a", "thinkcentre-m700: on (machine)", "submenu", true],
++      ["linked-questions:machine:b", "MacBook Pro (Mateusz): on (machine)", "submenu", false],
+     ]);
+   });
+ 
+@@ -311,11 +352,16 @@ describe("buildThreadActionMenuItems", () => {
+           checkout("b", "Machine B", "on", true),
+           checkout("c", "Machine C", "off", false),
+         ]),
+-      )?.filter((row) => row[2] === "info"),
++      )?.filter((row) => row[2] === "submenu"),
+     ).toEqual([
+-      ["linked-questions:current:0", "Machine A: on (project) → off after Default", "info", true],
+-      ["linked-questions:current:1", "Machine B: on (project)", "info", false],
+-      ["linked-questions:current:2", "Machine C: off (project)", "info", false],
++      [
++        "linked-questions:machine:a",
++        "Machine A: on (project) → off after Default",
++        "submenu",
++        true,
++      ],
++      ["linked-questions:machine:b", "Machine B: on (project)", "submenu", false],
++      ["linked-questions:machine:c", "Machine C: off (project)", "submenu", false],
+     ]);
+   });
+ 
+@@ -330,13 +376,38 @@ describe("buildThreadActionMenuItems", () => {
+           checkout("d4c3b2a1-0000-4000-8000-000000000004", null, null, false),
+           checkout("e5f6a7b8-0000-4000-8000-000000000005", "thinkcentre-m700", null, true),
+         ]),
+-      )?.filter((row) => row[2] === "info"),
++      )?.filter((row) => row[2] === "submenu"),
+     ).toEqual([
+-      ["linked-questions:current:0", "MacBook Pro · 3f2a9c1e: on (machine)", "info", true],
+-      ["linked-questions:current:1", "MacBook Pro · 8b7d4e2f: on (machine)", "info", false],
+-      ["linked-questions:current:2", "unknown machine · c1d2e3f4: off (machine)", "info", false],
+-      ["linked-questions:current:3", "unknown machine · d4c3b2a1: off (machine)", "info", false],
+-      ["linked-questions:current:4", "thinkcentre-m700: on (machine)", "info", false],
++      [
++        "linked-questions:machine:3f2a9c1e-0000-4000-8000-000000000001",
++        "MacBook Pro · 3f2a9c1e: on (machine)",
++        "submenu",
++        true,
++      ],
++      [
++        "linked-questions:machine:8b7d4e2f-0000-4000-8000-000000000002",
++        "MacBook Pro · 8b7d4e2f: on (machine)",
++        "submenu",
++        false,
++      ],
++      [
++        "linked-questions:machine:c1d2e3f4-0000-4000-8000-000000000003",
++        "unknown machine · c1d2e3f4: off (machine)",
++        "submenu",
++        false,
++      ],
++      [
++        "linked-questions:machine:d4c3b2a1-0000-4000-8000-000000000004",
++        "unknown machine · d4c3b2a1: off (machine)",
++        "submenu",
++        false,
++      ],
++      [
++        "linked-questions:machine:e5f6a7b8-0000-4000-8000-000000000005",
++        "thinkcentre-m700: on (machine)",
++        "submenu",
++        false,
++      ],
+     ]);
+   });
+ 
+diff --git a/apps/web/src/components/threadActionMenu.logic.ts b/apps/web/src/components/threadActionMenu.logic.ts
+index e834e7a0b24c1613a0de27bee151af5527d0c24b..6e9de7d517a168d523aeb457c5c8e8363107372a 100644
+--- a/apps/web/src/components/threadActionMenu.logic.ts
++++ b/apps/web/src/components/threadActionMenu.logic.ts
+@@ -1,5 +1,6 @@
+ import {
+   type ContextMenuItem,
++  type EnvironmentId,
+   type LinkedQuestionsChoice,
+   type LinkedQuestionsControl,
+ } from "@t3tools/contracts";
+@@ -23,7 +24,7 @@ export type ThreadActionMenuId =
+   | "auto-settle:enabled"
+   | "auto-settle:disabled"
+   | "linked-questions"
+-  | LinkedQuestionsMenuItemId<"linked-questions">
++  | LinkedQuestionsLevelItemId<"linked-questions">
+   | "snooze"
+   | `snooze:${string}`
+   | "unsnooze"
+@@ -103,28 +104,43 @@ export function buildDraftActionMenuItems(
+ 
+ export type LinkedQuestionsMenuChoice = "default" | LinkedQuestionsChoice;
+ 
+-export interface LinkedQuestionsMachineValue {
++interface LinkedQuestionsMachineValue {
+   readonly machineLabel: string | null;
+   readonly answers: boolean;
+   readonly from: "project" | "machine";
+ }
+ 
+-export interface LinkedQuestionsMachineRow extends LinkedQuestionsMachineValue {
++interface LinkedQuestionsMachineRow extends LinkedQuestionsMachineValue {
+   readonly shortMachineId: string | null;
+   readonly answersAfterDefault: boolean;
+ }
+ 
+-export type LinkedQuestionsMenu = {
++interface LinkedQuestionsLevels {
+   readonly kind: "levels";
+   readonly choice: LinkedQuestionsChoice | null | "mixed";
++}
++
++interface SingleMachineLinkedQuestionsMenu extends LinkedQuestionsLevels {
++  readonly spansMachines: false;
+   readonly current: ReadonlyArray<LinkedQuestionsMachineRow>;
+-} & (
+-  | { readonly spansMachines: false; readonly inherited: LinkedQuestionsMachineValue }
+-  | { readonly spansMachines: true }
+-);
++  readonly inherited: LinkedQuestionsMachineValue;
++}
++
++interface LinkedQuestionsMachineMenu {
++  readonly environmentId: EnvironmentId;
++  readonly current: LinkedQuestionsMachineRow;
++  readonly menu: SingleMachineLinkedQuestionsMenu;
++}
++
++export type LinkedQuestionsMenu =
++  | SingleMachineLinkedQuestionsMenu
++  | (LinkedQuestionsLevels & {
++      readonly spansMachines: true;
++      readonly machines: ReadonlyArray<LinkedQuestionsMachineMenu>;
++    });
+ 
+ export type ThreadLinkedQuestionsControl =
+-  | LinkedQuestionsMenu
++  | SingleMachineLinkedQuestionsMenu
+   | Extract<LinkedQuestionsControl, { readonly kind: "switch" }>;
+ 
+ export function threadLinkedQuestionsMenu(
+@@ -146,7 +162,7 @@ export function threadLinkedQuestionsMenu(
+ }
+ 
+ export interface LinkedQuestionsCheckout {
+-  readonly environmentId: string;
++  readonly environmentId: EnvironmentId;
+   readonly machineLabel: string | null;
+   readonly project: LinkedQuestionsChoice | null;
+   readonly machine: boolean;
+@@ -167,14 +183,6 @@ function checkoutRow(
+   };
+ }
+ 
+-function machinesByName(checkouts: ReadonlyArray<LinkedQuestionsCheckout>) {
+-  const machines = new Map<string | null, Set<string>>();
+-  for (const { machineLabel, environmentId } of checkouts) {
+-    machines.set(machineLabel, (machines.get(machineLabel) ?? new Set()).add(environmentId));
+-  }
+-  return machines;
+-}
+-
+ export function projectLinkedQuestionsMenu(input: {
+   readonly checkouts: ReadonlyArray<LinkedQuestionsCheckout>;
+   readonly levels: boolean;
+@@ -182,33 +190,68 @@ export function projectLinkedQuestionsMenu(input: {
+   const [first] = input.checkouts;
+   if (!input.levels || !first) return null;
+   const mixed = input.checkouts.some((checkout) => checkout.project !== first.project);
+-  const spansMachines = new Set(input.checkouts.map((checkout) => checkout.environmentId)).size > 1;
+-  const machinesNamed = machinesByName(input.checkouts);
+-  const current = new Map<string, LinkedQuestionsMachineRow>();
++  const choice = mixed ? "mixed" : first.project;
++  const byEnvironment = new Map<
++    EnvironmentId,
++    [LinkedQuestionsCheckout, ...LinkedQuestionsCheckout[]]
++  >();
+   for (const checkout of input.checkouts) {
+-    const row = checkoutRow(checkout, (machinesNamed.get(checkout.machineLabel)?.size ?? 0) > 1);
+-    current.set(`${checkout.environmentId}:${row.from}:${row.answers}`, row);
++    const group = byEnvironment.get(checkout.environmentId);
++    if (group) group.push(checkout);
++    else byEnvironment.set(checkout.environmentId, [checkout]);
+   }
+-  const menu = {
++  if (byEnvironment.size > 1) {
++    const names = new Map<string | null, number>();
++    for (const [{ machineLabel }] of byEnvironment.values()) {
++      names.set(machineLabel, (names.get(machineLabel) ?? 0) + 1);
++    }
++    return {
++      kind: "levels",
++      choice,
++      spansMachines: true,
++      machines: [...byEnvironment].flatMap(([environmentId, checkouts]) => {
++        const [checkout] = checkouts;
++        const menu = projectLinkedQuestionsMenu({ checkouts, levels: input.levels });
++        if (!menu || menu.spansMachines) return [];
++        return [
++          {
++            environmentId,
++            current: checkoutRow(checkout, (names.get(checkout.machineLabel) ?? 0) > 1),
++            menu,
++          },
++        ];
++      }),
++    };
++  }
++  const current = new Map<string, LinkedQuestionsMachineRow>();
++  if (mixed) {
++    for (const checkout of input.checkouts) {
++      const row = checkoutRow(checkout, false);
++      current.set(`${row.from}:${row.answers}`, row);
++    }
++  }
++  return {
+     kind: "levels",
+-    choice: mixed ? "mixed" : first.project,
+-    current: spansMachines || mixed ? [...current.values()] : [],
+-  } as const;
+-  return spansMachines
+-    ? { ...menu, spansMachines: true }
+-    : {
+-        ...menu,
+-        spansMachines: false,
+-        inherited: { machineLabel: first.machineLabel, answers: first.machine, from: "machine" },
+-      };
++    choice,
++    current: [...current.values()],
++    spansMachines: false,
++    inherited: { machineLabel: first.machineLabel, answers: first.machine, from: "machine" },
++  };
+ }
+ 
+ const machineName = (value: LinkedQuestionsMachineValue, resolve: MessageResolver) =>
+   value.machineLabel ?? resolve(msg("unknown machine"));
+ 
+-function linkedQuestionsCurrentLabel(row: LinkedQuestionsMachineRow, resolve: MessageResolver) {
++export function linkedQuestionsMachineName(
++  row: LinkedQuestionsMachineRow,
++  resolve: MessageResolver,
++) {
+   const name = machineName(row, resolve);
+-  const machine = row.shortMachineId === null ? name : `${name} · ${row.shortMachineId}`;
++  return row.shortMachineId === null ? name : `${name} · ${row.shortMachineId}`;
++}
++
++function linkedQuestionsCurrentLabel(row: LinkedQuestionsMachineRow, resolve: MessageResolver) {
++  const machine = linkedQuestionsMachineName(row, resolve);
+   if (row.from === "machine") {
+     return row.answers
+       ? resolve(msg("{machine}: on (machine)", { machine }))
+@@ -270,17 +313,49 @@ export function linkedQuestionsChoices(
+ }
+ 
+ export function linkedQuestionsCurrentLabels(
+-  menu: LinkedQuestionsMenu,
++  menu: SingleMachineLinkedQuestionsMenu,
+   resolve: MessageResolver = m,
+ ): ReadonlyArray<string> {
+   return menu.current.map((row) => linkedQuestionsCurrentLabel(row, resolve));
+ }
+ 
+-export type LinkedQuestionsMenuItemId<Id extends string> =
++type LinkedQuestionsLevelItemId<Id extends string> =
+   | Id
+   | `${Id}:${LinkedQuestionsMenuChoice}`
+   | `${Id}:current:${number}`;
+ 
++export type LinkedQuestionsMenuItemId<Id extends string> = LinkedQuestionsLevelItemId<
++  Id | `${Id}:machine:${EnvironmentId}`
++>;
++
++const linkedQuestionsLabel = msg("Answer linked questions");
++
++const linkedQuestionsMachineMenuId = <Id extends string>(id: Id, environmentId: EnvironmentId) =>
++  `${id}:machine:${environmentId}` as const;
++
++function linkedQuestionsMenuItems<Id extends string>(
++  id: Id,
++  menu: LinkedQuestionsMenu,
++  resolve: MessageResolver,
++): ReadonlyArray<ContextMenuItem<LinkedQuestionsLevelItemId<Id>>> {
++  const choices = linkedQuestionsChoices(menu, resolve).map(({ choice, label, checked }) => ({
++    id: `${id}:${choice}` as const,
++    label,
++    checked,
++  }));
++  return menu.spansMachines
++    ? choices
++    : [
++        ...choices,
++        ...linkedQuestionsCurrentLabels(menu, resolve).map((label, index) => ({
++          id: `${id}:current:${index}` as const,
++          label,
++          disabled: true,
++          ...(index === 0 ? { separatorBefore: true } : {}),
++        })),
++      ];
++}
++
+ export function buildLinkedQuestionsMenuItem<Id extends string>(
+   id: Id,
+   menu: LinkedQuestionsMenu,
+@@ -288,19 +363,24 @@ export function buildLinkedQuestionsMenuItem<Id extends string>(
+ ): ContextMenuItem<LinkedQuestionsMenuItemId<Id>> {
+   return {
+     id,
+-    label: resolve(msg("Answer linked questions")),
++    label: resolve(linkedQuestionsLabel),
+     children: [
+-      ...linkedQuestionsChoices(menu, resolve).map(({ choice, label, checked }) => ({
+-        id: `${id}:${choice}` as const,
+-        label,
+-        checked,
+-      })),
+-      ...linkedQuestionsCurrentLabels(menu, resolve).map((label, index) => ({
+-        id: `${id}:current:${index}` as const,
+-        label,
+-        disabled: true,
+-        ...(index === 0 ? { separatorBefore: true } : {}),
+-      })),
++      ...linkedQuestionsMenuItems(id, menu, resolve),
++      ...(menu.spansMachines
++        ? menu.machines.map(({ environmentId, current, menu }, index) => {
++            const machineId = linkedQuestionsMachineMenuId(id, environmentId);
++            const machine = linkedQuestionsMachineName(current, resolve);
++            return {
++              id: machineId,
++              label:
++                menu.choice === "mixed"
++                  ? resolve(msg("{machine}: differs by checkout", { machine }))
++                  : linkedQuestionsCurrentLabel(current, resolve),
++              ...(index === 0 ? { separatorBefore: true } : {}),
++              children: linkedQuestionsMenuItems(machineId, menu, resolve),
++            };
++          })
++        : []),
+     ],
+   };
+ }
+@@ -309,19 +389,40 @@ function buildThreadLinkedQuestionsMenuItem(
+   control: ThreadLinkedQuestionsControl,
+   resolve: MessageResolver,
+ ): ContextMenuItem<ThreadActionMenuId> {
+-  return control.kind === "levels"
+-    ? buildLinkedQuestionsMenuItem("linked-questions", control, resolve)
+-    : {
+-        id: "linked-questions",
+-        label: resolve(msg("Answer linked questions")),
+-        checked: control.enabled,
+-      };
++  return {
++    id: "linked-questions",
++    label: resolve(linkedQuestionsLabel),
++    ...(control.kind === "levels"
++      ? { children: linkedQuestionsMenuItems("linked-questions", control, resolve) }
++      : { checked: control.enabled }),
++  };
+ }
+ 
+ export const linkedQuestionsEnabledFor = (
+   id: `${string}:${LinkedQuestionsMenuChoice}`,
+ ): boolean | null => (id.endsWith(":default") ? null : id.endsWith(":on"));
+ 
++export function readLinkedQuestionsMachineChoice(
++  id: string | null,
++  menu: LinkedQuestionsMenu | null,
++) {
++  if (!id || !menu?.spansMachines) return null;
++  const separator = id.lastIndexOf(":");
++  const choice = id.slice(separator + 1);
++  if (choice !== "default" && choice !== "on" && choice !== "off") return null;
++  const parent = id.slice(0, separator);
++  const machine = menu.machines.find(
++    ({ environmentId }) =>
++      linkedQuestionsMachineMenuId("linked-questions", environmentId) === parent,
++  );
++  return machine
++    ? {
++        environmentId: machine.environmentId,
++        enabled: linkedQuestionsEnabledFor(`${parent}:${choice}`),
++      }
++    : null;
++}
++
+ export const threadLinkedQuestionsEnabledFor = (
+   id: "linked-questions" | `linked-questions:${LinkedQuestionsMenuChoice}`,
+   thread: { readonly linkedQuestionsEnabledAt?: unknown },
+diff --git a/apps/web/src/contextMenuFallback.ts b/apps/web/src/contextMenuFallback.ts
+index ab223e272d18c432af0f2b7cec26b2852774e297..ca55821bef11fa42a68afeefd3a8e1d8abe4631b 100644
+--- a/apps/web/src/contextMenuFallback.ts
++++ b/apps/web/src/contextMenuFallback.ts
+@@ -488,7 +488,7 @@ export function showContextMenuFallback<T extends string>(
+         }
+ 
+         const label = document.createElement("span");
+-        if (isDisabled && !hasChildren) {
++        if ((hasChildren && level > 0) || (isDisabled && !hasChildren)) {
+           label.className = "min-w-0 flex-1 whitespace-normal wrap-anywhere";
+           label.style.cssText = "white-space:normal;overflow-wrap:anywhere;";
+         } else {
+diff --git a/apps/web/src/hooks/useProjectGroupUpdate.ts b/apps/web/src/hooks/useProjectGroupUpdate.ts
+index 5f284b9d46cf31da903290879fcf573baf21c311..73992a6868e9322bce57b203e3ca866f3d54a1bd 100644
+--- a/apps/web/src/hooks/useProjectGroupUpdate.ts
++++ b/apps/web/src/hooks/useProjectGroupUpdate.ts
+@@ -1,5 +1,9 @@
+ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+-import { AuthOrchestrationOperateScope, type ProjectIconOverride } from "@t3tools/contracts";
++import {
++  AuthOrchestrationOperateScope,
++  type EnvironmentId,
++  type ProjectIconOverride,
++} from "@t3tools/contracts";
+ import {
+   isAtomCommandInterrupted,
+   mapAtomCommandResult,
+@@ -175,17 +179,20 @@ export function useProjectLinkedQuestions() {
+   const setProjectGroupLinkedQuestions = async (
+     group: LinkedQuestionsGroup,
+     enabled: boolean | null,
++    environmentId?: EnvironmentId,
+   ) => {
+-    for (const member of group.memberProjects) {
+-      const result = await setLinkedQuestions({
+-        environmentId: member.environmentId,
+-        input: { projectId: member.id, enabled },
+-      });
+-      if (result._tag === "Failure") {
+-        reportProjectFailure(m(msg("Failed to update linked questions")), result);
+-        return;
+-      }
+-    }
++    const results = await Promise.all(
++      group.memberProjects
++        .filter((member) => environmentId === undefined || member.environmentId === environmentId)
++        .map((member) =>
++          setLinkedQuestions({
++            environmentId: member.environmentId,
++            input: { projectId: member.id, enabled },
++          }),
++        ),
++    );
++    const failure = results.find((result) => result._tag === "Failure");
++    if (failure) reportProjectFailure(m(msg("Failed to update linked questions")), failure);
+   };
+   return {
+     projectGroupLinkedQuestionsMenu,
+diff --git a/apps/web/src/i18n/translations/de.json b/apps/web/src/i18n/translations/de.json
+index 9b6b5babfd7ee2715fc0a5e2a296a666c9387db4..b896b048e8c78d3a6e0292187cdb6b4834b15cfc 100644
+--- a/apps/web/src/i18n/translations/de.json
++++ b/apps/web/src/i18n/translations/de.json
+@@ -13164,5 +13164,6 @@
+   "236911500e5aff7c": "Agents warten immer wieder, während das System Arbeitsspeicher freigibt.",
+   "81aafe06d7fede9a": "Wo T3 Code seine Daten und Worktrees speichert",
+   "9429f8ff8866edac": "CPU",
+-  "79a21371b8db96da": "Die Arbeit wartet auf eine freie CPU oder auf die Festplatte, daher laufen Agents langsam."
++  "79a21371b8db96da": "Die Arbeit wartet auf eine freie CPU oder auf die Festplatte, daher laufen Agents langsam.",
++  "274c0b0f6d5ceb4a": "{machine}: je nach Checkout unterschiedlich"
+ }
+diff --git a/apps/web/src/i18n/translations/en.json b/apps/web/src/i18n/translations/en.json
+index 83ea5c3697e46bec1b7bc4496eb9e275b3b704f9..1b4fbc2e280fbe70db681db934b17e43c71fbf00 100644
+--- a/apps/web/src/i18n/translations/en.json
++++ b/apps/web/src/i18n/translations/en.json
+@@ -13172,5 +13172,6 @@
+   "236911500e5aff7c": "Agents keep waiting while the system frees up memory.",
+   "81aafe06d7fede9a": "Where T3 Code keeps its data and worktrees",
+   "9429f8ff8866edac": "CPU",
+-  "79a21371b8db96da": "Work waits for a free CPU or for the disk, so agents run slowly."
++  "79a21371b8db96da": "Work waits for a free CPU or for the disk, so agents run slowly.",
++  "274c0b0f6d5ceb4a": "{machine}: differs by checkout"
+ }
+diff --git a/apps/web/src/i18n/translations/es.json b/apps/web/src/i18n/translations/es.json
+index e5071ea012935322f9030009c8758ccf31fa3203..4fe776b7fe170197984ab1f597757e1c7c32676c 100644
+--- a/apps/web/src/i18n/translations/es.json
++++ b/apps/web/src/i18n/translations/es.json
+@@ -13159,5 +13159,6 @@
+   "236911500e5aff7c": "Los agentes esperan una y otra vez mientras el sistema libera memoria.",
+   "81aafe06d7fede9a": "Donde T3 Code guarda sus datos y worktrees",
+   "9429f8ff8866edac": "CPU",
+-  "79a21371b8db96da": "El trabajo espera una CPU libre o el disco, así que los agentes van lentos."
++  "79a21371b8db96da": "El trabajo espera una CPU libre o el disco, así que los agentes van lentos.",
++  "274c0b0f6d5ceb4a": "{machine}: varía según la copia de trabajo"
+ }
+diff --git a/apps/web/src/i18n/translations/fr.json b/apps/web/src/i18n/translations/fr.json
+index 94adca4d85f38457ea73b75f45cbfb229f172cc2..a4df78b930720c2a01d4436ccfe97c847b7eb16d 100644
+--- a/apps/web/src/i18n/translations/fr.json
++++ b/apps/web/src/i18n/translations/fr.json
+@@ -13164,5 +13164,6 @@
+   "236911500e5aff7c": "Les agents attendent sans cesse que le système libère de la mémoire.",
+   "81aafe06d7fede9a": "Là où T3 Code conserve ses données et ses worktrees",
+   "9429f8ff8866edac": "Processeur",
+-  "79a21371b8db96da": "Le travail attend un processeur libre ou le disque, les agents sont donc lents."
++  "79a21371b8db96da": "Le travail attend un processeur libre ou le disque, les agents sont donc lents.",
++  "274c0b0f6d5ceb4a": "{machine} : varie selon la copie de travail"
+ }
+diff --git a/apps/web/src/i18n/translations/ja.json b/apps/web/src/i18n/translations/ja.json
+index 9f95ce1e31e73a0ae1bcfbd5545ca5268a78b148..5a26e54ad4d562be5ebce1b2d1aca0884050761a 100644
+--- a/apps/web/src/i18n/translations/ja.json
++++ b/apps/web/src/i18n/translations/ja.json
+@@ -13100,5 +13100,6 @@
+   "236911500e5aff7c": "システムがメモリを解放する間、エージェントが待たされ続けています。",
+   "81aafe06d7fede9a": "T3 Code がデータとワークツリーを保存している場所",
+   "9429f8ff8866edac": "CPU",
+-  "79a21371b8db96da": "処理が空き CPU またはディスクを待っているため、エージェントの動作が遅くなっています。"
++  "79a21371b8db96da": "処理が空き CPU またはディスクを待っているため、エージェントの動作が遅くなっています。",
++  "274c0b0f6d5ceb4a": "{machine}：チェックアウトごとに異なる"
+ }
+diff --git a/apps/web/src/i18n/translations/ko.json b/apps/web/src/i18n/translations/ko.json
+index 515e7c873a3499c95a52da63818b42110d4b9e70..8683c35154db8bab82d48e73013d415fa848fb61 100644
+--- a/apps/web/src/i18n/translations/ko.json
++++ b/apps/web/src/i18n/translations/ko.json
+@@ -13097,5 +13097,6 @@
+   "236911500e5aff7c": "시스템이 메모리를 확보하는 동안 에이전트가 계속 기다리고 있습니다.",
+   "81aafe06d7fede9a": "T3 Code가 데이터와 워크트리를 보관하는 곳",
+   "9429f8ff8866edac": "CPU",
+-  "79a21371b8db96da": "작업이 여유 CPU나 디스크를 기다리고 있어 에이전트가 느리게 실행됩니다."
++  "79a21371b8db96da": "작업이 여유 CPU나 디스크를 기다리고 있어 에이전트가 느리게 실행됩니다.",
++  "274c0b0f6d5ceb4a": "{machine}: 체크아웃마다 다름"
+ }
+diff --git a/apps/web/src/i18n/translations/pl.json b/apps/web/src/i18n/translations/pl.json
+index c48609b812678e02f0967d6b8d903c64e129ac38..041e181198b62e80578d67c45f7dee212fcbad62 100644
+--- a/apps/web/src/i18n/translations/pl.json
++++ b/apps/web/src/i18n/translations/pl.json
+@@ -13172,5 +13172,6 @@
+   "236911500e5aff7c": "Agenci ciągle czekają, aż system zwolni pamięć.",
+   "81aafe06d7fede9a": "Miejsce, w którym T3 Code trzyma dane i worktree",
+   "9429f8ff8866edac": "CPU",
+-  "79a21371b8db96da": "Praca czeka na wolny procesor lub na dysk, więc agenci działają wolno."
++  "79a21371b8db96da": "Praca czeka na wolny procesor lub na dysk, więc agenci działają wolno.",
++  "274c0b0f6d5ceb4a": "{machine}: różni się między kopiami roboczymi"
+ }
+diff --git a/apps/web/src/i18n/translations/pt-BR.json b/apps/web/src/i18n/translations/pt-BR.json
+index 40cb53c8343350c871f0bdc6885ed85d9b61256c..c6c746360119104ff4e230b1893fc61c1cc7d340 100644
+--- a/apps/web/src/i18n/translations/pt-BR.json
++++ b/apps/web/src/i18n/translations/pt-BR.json
+@@ -13164,5 +13164,6 @@
+   "236911500e5aff7c": "Os agentes ficam esperando enquanto o sistema libera memória.",
+   "81aafe06d7fede9a": "Onde o T3 Code guarda seus dados e worktrees",
+   "9429f8ff8866edac": "CPU",
+-  "79a21371b8db96da": "O trabalho espera por uma CPU livre ou pelo disco, então os agentes ficam lentos."
++  "79a21371b8db96da": "O trabalho espera por uma CPU livre ou pelo disco, então os agentes ficam lentos.",
++  "274c0b0f6d5ceb4a": "{machine}: varia conforme a cópia de trabalho"
+ }
+diff --git a/apps/web/src/i18n/translations/ru.json b/apps/web/src/i18n/translations/ru.json
+index 31ada7e58beb9691387ed3f61ab140634720ea63..12c6d432f566fc1402a000aa00b654a709b0e1e0 100644
+--- a/apps/web/src/i18n/translations/ru.json
++++ b/apps/web/src/i18n/translations/ru.json
+@@ -13163,5 +13163,6 @@
+   "236911500e5aff7c": "Агенты постоянно ждут, пока система освобождает память.",
+   "81aafe06d7fede9a": "Там, где T3 Code хранит данные и рабочие деревья",
+   "9429f8ff8866edac": "Процессор",
+-  "79a21371b8db96da": "Работа ждёт свободного процессора или диска, поэтому агенты работают медленно."
++  "79a21371b8db96da": "Работа ждёт свободного процессора или диска, поэтому агенты работают медленно.",
++  "274c0b0f6d5ceb4a": "{machine}: зависит от рабочей копии"
+ }
+diff --git a/apps/web/src/i18n/translations/sv.json b/apps/web/src/i18n/translations/sv.json
+index d21a33d02599aa13595cfc2ec74e1c1e2c5c01ad..845e8cdb676876fd287b7af6f65b6734a8b9fdff 100644
+--- a/apps/web/src/i18n/translations/sv.json
++++ b/apps/web/src/i18n/translations/sv.json
+@@ -13171,5 +13171,6 @@
+   "236911500e5aff7c": "Agenterna väntar hela tiden medan systemet frigör minne.",
+   "81aafe06d7fede9a": "Där T3 Code sparar sina data och worktrees",
+   "9429f8ff8866edac": "Processor",
+-  "79a21371b8db96da": "Arbetet väntar på en ledig processor eller på disken, så agenterna går långsamt."
++  "79a21371b8db96da": "Arbetet väntar på en ledig processor eller på disken, så agenterna går långsamt.",
++  "274c0b0f6d5ceb4a": "{machine}: varierar mellan utcheckningar"
+ }
+diff --git a/apps/web/src/i18n/translations/zh.json b/apps/web/src/i18n/translations/zh.json
+index 471f968e081ca8facdd208634d17376b57a3411b..09ccdc57d0f49c7cc57f2dbb5ab80ebbd9eb432b 100644
+--- a/apps/web/src/i18n/translations/zh.json
++++ b/apps/web/src/i18n/translations/zh.json
+@@ -13178,5 +13178,6 @@
+   "236911500e5aff7c": "系统释放内存时智能体会反复等待。",
+   "81aafe06d7fede9a": "T3 Code 存放数据和工作树的位置",
+   "9429f8ff8866edac": "CPU",
+-  "79a21371b8db96da": "工作在等待空闲的 CPU 或磁盘，因此智能体运行缓慢。"
++  "79a21371b8db96da": "工作在等待空闲的 CPU 或磁盘，因此智能体运行缓慢。",
++  "274c0b0f6d5ceb4a": "{machine}：因检出目录而异"
+ }
