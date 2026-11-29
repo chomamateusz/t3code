@@ -52,6 +52,8 @@ Port to ce2611312d: SidebarProjectFolderHeader.tsx: upstream 59e80b72ca (#43802,
 
 Port to 8bc6a06a12: upstream 270fb2a654 (#43598) lists six threads in an open folder with a "Show N more" / "Show less" row and shows the folder dot whenever threads past that preview are hidden. Sidebar.tsx keeps upstream's toggleProjectFolderShowAll beside this commit's stable toggleProjectFolder and folderBadgeNow. SidebarProjectFolderHeader.tsx shows the project row's badge in place of that dot whenever the folder hides threads, closed or past the preview; the thread count stays closed-only, as upstream has it. The Show more row has a folder as its navigation parent, so it is indented like the cards under that folder.
 
+Port to 46c0db9b27: sidebarProjectBadgeState skips the connecting, reconnecting and offline statuses (upstream d4b5a16af3, #25471) like waiting, and the folder header favicon keeps upstream 4ef322d6dc's (#44648) groupIconFallbacks with this commit's folder icon size; the folder header no longer imports scopedThreadKey and scopeThreadRef.
+
 Files:
 apps/web:
 - apps/web/src/components/Sidebar.browser.test.tsx
@@ -85,7 +87,7 @@ Model/harness: Claude Opus 5.5 / Claude Code (implementation and fix waves); rev
  .../src/components/Sidebar.browser.test.tsx   |  69 ++++++++++
  .../components/Sidebar.drag.browser.test.tsx  |   2 +-
  apps/web/src/components/Sidebar.logic.test.ts | 127 ++++++++++++------
- apps/web/src/components/Sidebar.logic.ts      | 107 ++++++++++-----
+ apps/web/src/components/Sidebar.logic.ts      | 123 ++++++++++-------
  apps/web/src/components/Sidebar.tsx           |  97 ++++++++-----
  .../LabsSettingsPanel.scope.browser.test.tsx  |   9 +-
  .../components/settings/LabsSettingsPanel.tsx |  36 +----
@@ -93,14 +95,14 @@ Model/harness: Claude Opus 5.5 / Claude Code (implementation and fix waves); rev
  .../sidebar/SidebarProjectFolderHeader.tsx    | 115 ++++++++--------
  .../SidebarProjectRow.browser.test.tsx        |   4 +-
  .../components/sidebar/SidebarProjectRow.css  |  33 +----
- .../components/sidebar/SidebarProjectRow.tsx  |  38 ++----
+ .../components/sidebar/SidebarProjectRow.tsx  |  46 ++-----
  .../components/sidebar/SidebarThreadBadge.css |  26 ++++
  .../components/sidebar/SidebarThreadBadge.tsx |  27 ++++
  .../components/sidebar/SidebarThreadRow.tsx   |   2 +
  apps/web/src/index.css                        |   3 +
  docs/user/thread-sidebar.md                   |   2 +-
  ...boring-sidebar-read-only-in-project.e2e.ts |   4 +-
- 18 files changed, 439 insertions(+), 273 deletions(-)
+ 18 files changed, 451 insertions(+), 285 deletions(-)
  create mode 100644 apps/web/src/components/sidebar/SidebarThreadBadge.css
  create mode 100644 apps/web/src/components/sidebar/SidebarThreadBadge.tsx
 
@@ -202,7 +204,7 @@ index 9a3c0f505384cf823e3861f72c780c33e8fcf9e7..c582820361b9a0b2bc30adad5dd101be
    // The shift guard drops pointer presses on a row that appeared under 500ms ago; keys pass.
    folder.element().focus();
 diff --git a/apps/web/src/components/Sidebar.logic.test.ts b/apps/web/src/components/Sidebar.logic.test.ts
-index cbe45083459162fd5ce696accd73d8400251c59e..35cef3f781070f007e28bb1783ad77d8150dbccc 100644
+index 13554c7cb7f708844f70d19baf02defd425d8d7e..fdfd8c36aa09962bb84538a17d58c658358dc407 100644
 --- a/apps/web/src/components/Sidebar.logic.test.ts
 +++ b/apps/web/src/components/Sidebar.logic.test.ts
 @@ -19,6 +19,8 @@ import {
@@ -225,7 +227,7 @@ index cbe45083459162fd5ce696accd73d8400251c59e..35cef3f781070f007e28bb1783ad77d8
  } from "./Sidebar.logic";
  import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
  import {
-@@ -1749,6 +1751,53 @@ describe("sidebarFolderExpansionKeys", () => {
+@@ -1792,6 +1794,53 @@ describe("sidebarFolderExpansionKeys", () => {
      expect(resolveProjectExpanded({ [cwdKey]: false }, keys)).toBe(false);
      expect(resolveProjectExpanded({ [keys[0]!]: true, [cwdKey]: false }, keys)).toBe(true);
    });
@@ -279,7 +281,7 @@ index cbe45083459162fd5ce696accd73d8400251c59e..35cef3f781070f007e28bb1783ad77d8
  });
  
  describe("groupSidebarThreadsByProject", () => {
-@@ -1807,43 +1856,6 @@ describe("groupSidebarThreadsByProject", () => {
+@@ -1850,43 +1899,6 @@ describe("groupSidebarThreadsByProject", () => {
    });
  });
  
@@ -323,7 +325,7 @@ index cbe45083459162fd5ce696accd73d8400251c59e..35cef3f781070f007e28bb1783ad77d8
  describe("shouldCreateNewThreadInCurrentProject", () => {
    it("opens the picker when several projects are open, or only archived ones exist", () => {
      expect(shouldCreateNewThreadInCurrentProject(false, 2, 3)).toBe(false);
-@@ -2030,6 +2042,38 @@ describe("sidebar project thread badges", () => {
+@@ -2073,6 +2085,38 @@ describe("sidebar project thread badges", () => {
      expect(summarizeSidebarProjectBadge(many[1]!.counts)).toBeNull();
    });
  
@@ -362,7 +364,7 @@ index cbe45083459162fd5ce696accd73d8400251c59e..35cef3f781070f007e28bb1783ad77d8
    it("excludes settled, archived, deleted and still-snoozed threads but counts early wakes", () => {
      const thread = baseThread();
      const badges = buildSidebarProjectBadges(
-@@ -2181,6 +2225,13 @@ describe("sidebar project thread badges", () => {
+@@ -2224,6 +2268,13 @@ describe("sidebar project thread badges", () => {
        buildSidebarProjectBadges(groups, [legacyThread], { ...defaults, localLastVisitedAtById })[0]!
          .counts.woke,
      ).toBe(0);
@@ -377,10 +379,10 @@ index cbe45083459162fd5ce696accd73d8400251c59e..35cef3f781070f007e28bb1783ad77d8
  
    it.each([
 diff --git a/apps/web/src/components/Sidebar.logic.ts b/apps/web/src/components/Sidebar.logic.ts
-index a2b1d06a850333b97d1a3c3ac42cb01f772ec65e..d31d96c9517b384b0ccf6a18b110a3a1fc19a018 100644
+index ed266795e5ead01d21d1637a5cd11d7dbf923bf4..3031ff5648f499c930e7c4cfbfc2a9ec9b584140 100644
 --- a/apps/web/src/components/Sidebar.logic.ts
 +++ b/apps/web/src/components/Sidebar.logic.ts
-@@ -47,7 +47,7 @@ import { THREAD_STATUS_TEXT } from "@t3tools/client-runtime/state/thread-activit
+@@ -50,7 +50,7 @@ import { THREAD_STATUS_TEXT } from "@t3tools/client-runtime/state/thread-activit
  import { observeIntersection } from "../lib/observeIntersection";
  import { deadlineAfter, deadlineStore, type ClockStore } from "@t3tools/client-runtime/clock";
  import { useDeadlinePassed } from "../hooks/useDeadline";
@@ -389,7 +391,7 @@ index a2b1d06a850333b97d1a3c3ac42cb01f772ec65e..d31d96c9517b384b0ccf6a18b110a3a1
  import { isElectron } from "../env";
  import { shouldShowThreadJumpHintsForModifiers } from "../keybindings";
  import { isTerminalFocused, subscribeToTerminalFocusChanges } from "../lib/terminalFocus";
-@@ -1277,16 +1277,8 @@ export function buildSidebarProjectBadges(
+@@ -1296,24 +1296,8 @@ export function buildSidebarProjectBadges(
      const key = groupKeyByMember.get(`${thread.environmentId}:${thread.projectId}`);
      const counts = key === undefined ? undefined : countsByGroup.get(key);
      if (counts === undefined) continue;
@@ -401,14 +403,22 @@ index a2b1d06a850333b97d1a3c3ac42cb01f772ec65e..d31d96c9517b384b0ccf6a18b110a3a1
 -      ),
 -      wokeAt: threadWokeAt(thread, input),
 -    });
--    if (topStatus === null || topStatus.kind === "waiting") continue;
+-    if (
+-      topStatus === null ||
+-      topStatus.kind === "waiting" ||
+-      topStatus.kind === "connecting" ||
+-      topStatus.kind === "reconnecting" ||
+-      topStatus.kind === "offline"
+-    ) {
+-      continue;
+-    }
 -    counts[topStatus.kind === "preparing" ? "working" : topStatus.kind]++;
 +    const state = sidebarProjectBadgeState(thread, input);
 +    if (state !== null) counts[state]++;
    }
    return groups.map((group) => ({
      projectKey: group.projectKey,
-@@ -1294,6 +1286,58 @@ export function buildSidebarProjectBadges(
+@@ -1321,6 +1305,66 @@ export function buildSidebarProjectBadges(
    }));
  }
  
@@ -427,7 +437,15 @@ index a2b1d06a850333b97d1a3c3ac42cb01f772ec65e..d31d96c9517b384b0ccf6a18b110a3a1
 +    ),
 +    wokeAt: threadWokeAt(thread, input),
 +  });
-+  if (topStatus === null || topStatus.kind === "waiting") return null;
++  if (
++    topStatus === null ||
++    topStatus.kind === "waiting" ||
++    topStatus.kind === "connecting" ||
++    topStatus.kind === "reconnecting" ||
++    topStatus.kind === "offline"
++  ) {
++    return null;
++  }
 +  return topStatus.kind === "preparing" ? "working" : topStatus.kind;
 +}
 +
@@ -467,7 +485,7 @@ index a2b1d06a850333b97d1a3c3ac42cb01f772ec65e..d31d96c9517b384b0ccf6a18b110a3a1
  export function sameSidebarProjectBadgeThreads(
    left: readonly SidebarThreadSummary[],
    right: readonly SidebarThreadSummary[],
-@@ -1352,32 +1396,6 @@ export function sameSidebarProjectBadges(
+@@ -1379,32 +1423,6 @@ export function sameSidebarProjectBadges(
    );
  }
  
@@ -500,7 +518,7 @@ index a2b1d06a850333b97d1a3c3ac42cb01f772ec65e..d31d96c9517b384b0ccf6a18b110a3a1
  /**
   * Keys the old per-project sidebar saved folder open state under, most
   * specific first, for `resolveProjectExpanded`. Boring folders read and write
-@@ -1397,6 +1415,21 @@ export function sidebarFolderExpansionKeys(group: {
+@@ -1424,6 +1442,21 @@ export function sidebarFolderExpansionKeys(group: {
    ];
  }
  
@@ -523,7 +541,7 @@ index a2b1d06a850333b97d1a3c3ac42cb01f772ec65e..d31d96c9517b384b0ccf6a18b110a3a1
   * Boring sidebar folders. Folders follow `groups` order and threads keep their
   * input order. A project with no threads gets a folder only when `keepEmpty` says so.
 diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
-index e3e667476141e361ec2500f08942b31fbf1fa86b..12bf24deb77459359851518e81a7bba730b98122 100644
+index 50ee93f7580a6380686a03757e9118a120766efa..0a62fe0ce830bad4cdf4a29f54b542d0368d3076 100644
 --- a/apps/web/src/components/Sidebar.tsx
 +++ b/apps/web/src/components/Sidebar.tsx
 @@ -124,12 +124,18 @@ import {
@@ -704,7 +722,7 @@ index e3e667476141e361ec2500f08942b31fbf1fa86b..12bf24deb77459359851518e81a7bba7
            ...visibleProjectGroups.filter((project) => project.archived),
          ]
        : null,
-@@ -3458,13 +3496,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3459,13 +3497,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                        const threadKey = scopedThreadKey(
                          scopeThreadRef(thread.environmentId, thread.id),
                        );
@@ -720,7 +738,7 @@ index e3e667476141e361ec2500f08942b31fbf1fa86b..12bf24deb77459359851518e81a7bba7
                            ? "card"
                            : "slim";
                        return (
-@@ -3479,6 +3512,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3480,6 +3513,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                            }
                            thread={thread}
                            variant={rowVariant}
@@ -728,7 +746,7 @@ index e3e667476141e361ec2500f08942b31fbf1fa86b..12bf24deb77459359851518e81a7bba7
                            navigationParent={
                              folderRow ??
                              (section === "working" || section === "snoozed" || section === "settled"
-@@ -3590,6 +3624,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3592,6 +3626,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                group={folder.group}
                                collapsed={folder.collapsed}
                                hiddenThreads={folder.hiddenThreads}
@@ -736,7 +754,7 @@ index e3e667476141e361ec2500f08942b31fbf1fa86b..12bf24deb77459359851518e81a7bba7
                                onToggle={toggleProjectFolder}
                                onNewThread={startThreadInProjectFolder}
                                onContextMenu={handleProjectFolderContextMenu}
-@@ -3602,7 +3637,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3604,7 +3639,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                              items.push(
                                <li
                                  key={`project-folder-more:${folder.group.projectKey}`}
@@ -825,10 +843,10 @@ index 1c5df2b06d70412e027694a10198358438f36c37..01245a32a5416c23547e7f0a1809c92e
  function GuestLinksRowWithSignIn() {
    const searchableSetting = useSearchableSetting();
 diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/components/settings/settingsSearch.ts
-index 01e85051d7a91b61326d26a65f4f4185ae781d29..963fe71a0355c51163aaccf53d3577d918870336 100644
+index 085d0aa479e78b79e0fcae93c910a27012964d48..00855069ac2762d464e511e580d77dbc2349216b 100644
 --- a/apps/web/src/components/settings/settingsSearch.ts
 +++ b/apps/web/src/components/settings/settingsSearch.ts
-@@ -513,22 +513,13 @@ export const SETTINGS_SEARCH_ITEMS = [
+@@ -517,22 +517,13 @@ export const SETTINGS_SEARCH_ITEMS = [
      to: "/settings/labs",
      searchTerms: [msg("beta folders project tree classic sidebar")],
    },
@@ -853,12 +871,13 @@ index 01e85051d7a91b61326d26a65f4f4185ae781d29..963fe71a0355c51163aaccf53d3577d9
      ],
    },
 diff --git a/apps/web/src/components/sidebar/SidebarProjectFolderHeader.tsx b/apps/web/src/components/sidebar/SidebarProjectFolderHeader.tsx
-index d148a20868b57b7e299e31e5f9fb74aff5c50425..a2b65a27955f7975cb6339a958947a04d5fea4ba 100644
+index 5d551ee56988d5f045acf7acb59d41f3e3303261..e0d7b7089d0a8bf8e7abcfb592b73fe026cf479e 100644
 --- a/apps/web/src/components/sidebar/SidebarProjectFolderHeader.tsx
 +++ b/apps/web/src/components/sidebar/SidebarProjectFolderHeader.tsx
-@@ -1,74 +1,77 @@
+@@ -1,75 +1,78 @@
  import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 -import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+ import { groupIconFallbacks } from "@t3tools/client-runtime/state/project-grouping";
  import type { ContextMenuSource } from "@t3tools/contracts";
  import { ChevronDownIcon, SquarePenIcon } from "lucide-react";
 -import { msg, T, useGT, useMessages, Var } from "gt-react";
@@ -980,7 +999,7 @@ index d148a20868b57b7e299e31e5f9fb74aff5c50425..a2b65a27955f7975cb6339a958947a04
    const hasCount = collapsed && hiddenThreads.length > 0;
    return (
      <li
-@@ -79,7 +82,12 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
+@@ -80,7 +83,12 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
          type="button"
          data-sidebar-row={rowId}
          aria-expanded={!collapsed}
@@ -994,15 +1013,19 @@ index d148a20868b57b7e299e31e5f9fb74aff5c50425..a2b65a27955f7975cb6339a958947a04
          onContextMenu={(event) => {
            event.preventDefault();
            props.onContextMenu(
-@@ -88,17 +96,14 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
+@@ -89,21 +97,18 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
              contextMenuSourceOf(event),
            );
          }}
 -        className="flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-(--control-radius) px-(--sidebar-row-content-inset) text-left outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
 +        className="flex h-8 w-full cursor-pointer items-center gap-(--sidebar-folder-gap) rounded-(--control-radius) px-(--sidebar-row-content-inset) text-left outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
        >
--        <ProjectFavicon project={group} className="size-4 shrink-0" />
-+        <ProjectFavicon project={group} className="size-(--sidebar-folder-icon-size) shrink-0" />
+         <ProjectFavicon
+           project={group}
+           fallbackProjects={groupIconFallbacks(group.memberProjects, group)}
+-          className="size-4 shrink-0"
++          className="size-(--sidebar-folder-icon-size) shrink-0"
+         />
          <span className="min-w-0 flex-1 truncate text-sm font-medium text-sidebar-foreground/90">
            {group.displayName}
          </span>
@@ -1016,7 +1039,7 @@ index d148a20868b57b7e299e31e5f9fb74aff5c50425..a2b65a27955f7975cb6339a958947a04
          {/* Widens to the new-thread button while it shows; empty, it also gives back its flex gap. */}
          <span
            className={cn(
-@@ -146,4 +151,4 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
+@@ -151,4 +156,4 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
        </span>
      </li>
    );
@@ -1104,10 +1127,10 @@ index 8f11ab36b7670a8f5e93ff8ad709fbb4dc4aff0b..c1065cfe8b497b1239f3f17d24662a97
    color: var(--popover);
  }
 diff --git a/apps/web/src/components/sidebar/SidebarProjectRow.tsx b/apps/web/src/components/sidebar/SidebarProjectRow.tsx
-index 8724c45df7a47ada86c5f5fc607101e78e747edf..7cca44e20f31552c2072195421d1c665b56d6d9c 100644
+index 0e413b12a7475b49e272deba9d23f2d93ac0b6ba..ab97de87393f7fabb15234a5f7ee2d10b9e7af83 100644
 --- a/apps/web/src/components/sidebar/SidebarProjectRow.tsx
 +++ b/apps/web/src/components/sidebar/SidebarProjectRow.tsx
-@@ -29,32 +29,10 @@ import {
+@@ -30,32 +30,10 @@ import {
  import { Kbd } from "../ui/kbd";
  import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
  import { SidebarProjectModeSwitch } from "./SidebarProjectModeSwitch";
@@ -1142,7 +1165,7 @@ index 8724c45df7a47ada86c5f5fc607101e78e747edf..7cca44e20f31552c2072195421d1c665
    if (badge === null) return null;
    return (
      <div data-project-row="tooltip-counts">
-@@ -79,7 +57,7 @@ function ProjectBadgeLegend() {
+@@ -80,7 +58,7 @@ function ProjectBadgeLegend() {
          {sidebarProjectBadgeLegend(messages).map((entry) => (
            <span key={entry.state}>
              <span data-project-row="tooltip-swatch">
@@ -1151,7 +1174,7 @@ index 8724c45df7a47ada86c5f5fc607101e78e747edf..7cca44e20f31552c2072195421d1c665
              </span>
              {entry.label}
            </span>
-@@ -104,7 +82,7 @@ function ProjectIconTooltip({
+@@ -105,7 +83,7 @@ function ProjectIconTooltip({
    readonly state: "Selected" | "Shown" | "Hidden";
    readonly showMachines: boolean;
    readonly threadCount: number;
@@ -1160,7 +1183,7 @@ index 8724c45df7a47ada86c5f5fc607101e78e747edf..7cca44e20f31552c2072195421d1c665
    readonly selectionModifier: string;
  }) {
    const gt = useGT();
-@@ -165,7 +143,7 @@ function OverflowTooltip({
+@@ -166,7 +144,7 @@ function OverflowTooltip({
  }: {
    readonly count: number;
    readonly selectedCount: number;
@@ -1169,16 +1192,16 @@ index 8724c45df7a47ada86c5f5fc607101e78e747edf..7cca44e20f31552c2072195421d1c665
  }) {
    const gt = useGT();
    return (
-@@ -390,7 +368,7 @@ export const SidebarProjectRow = memo(
-                   <span data-project-row="favicon">
-                     <ProjectFavicon project={project} className="size-4" />
+@@ -395,7 +373,7 @@ export const SidebarProjectRow = memo(
+                       className="size-4"
+                     />
                    </span>
 -                  <ProjectThreadBadge badge={badge} />
 +                  <SidebarThreadBadge badge={badge} />
                  </TooltipTrigger>
                  <TooltipPopup side="bottom">
                    <ProjectIconTooltip
-@@ -452,7 +430,7 @@ export const SidebarProjectRow = memo(
+@@ -457,7 +435,7 @@ export const SidebarProjectRow = memo(
                  }
                >
                  +{layout.overflow.length}
@@ -1187,11 +1210,19 @@ index 8724c45df7a47ada86c5f5fc607101e78e747edf..7cca44e20f31552c2072195421d1c665
                </TooltipTrigger>
                <TooltipPopup side="bottom">
                  <OverflowTooltip
-@@ -501,7 +479,7 @@ export const SidebarProjectRow = memo(
+@@ -506,11 +484,11 @@ export const SidebarProjectRow = memo(
                      </span>
                      <span data-project-row="popup-icon">
-                       <ProjectFavicon project={project} className="size-4" />
+                       <ProjectFavicon
+-                      project={project}
+-                      fallbackProjects={groupIconFallbacks(project.memberProjects, project)}
+-                      className="size-4"
+-                    />
 -                      <ProjectThreadBadge badge={badgeByKey.get(project.projectKey) ?? null} />
++                        project={project}
++                        fallbackProjects={groupIconFallbacks(project.memberProjects, project)}
++                        className="size-4"
++                      />
 +                      <SidebarThreadBadge badge={badgeByKey.get(project.projectKey) ?? null} />
                      </span>
                      <span className="min-w-0 flex-1 truncate">{project.displayName}</span>
@@ -1262,10 +1293,10 @@ index 0000000000000000000000000000000000000000..db439e67964e4dea091c47376eead71c
 +    previous.badge?.description === next.badge?.description,
 +);
 diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
-index b00ee9f10b8de009b8df605bad27e227af62739c..5485f7bdc44c1124d1f796786acc2c9499688e72 100644
+index cd94157a4ca90f7a353bcc193c748f1fb20abbd9..9ad338db677472ec9a1206215da25f7442d72ca1 100644
 --- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
 +++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
-@@ -609,6 +609,7 @@ type SidebarThreadRowProps = {
+@@ -594,6 +594,7 @@ type SidebarThreadRowProps = {
    // "folder-multiline" adds the card's environment and PR line under it.
    variant: "card" | "slim" | "folder" | "folder-multiline";
    navigationParent?: string | undefined;
@@ -1273,7 +1304,7 @@ index b00ee9f10b8de009b8df605bad27e227af62739c..5485f7bdc44c1124d1f796786acc2c94
    variantAction: SidebarSweepAction;
    settlementSupported: boolean;
    snoozeSupported: boolean;
-@@ -1552,6 +1553,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
+@@ -1567,6 +1568,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
        className={cn(
          "list-none py-0.5 [content-visibility:auto] [contain-intrinsic-size:auto_78px]",
          metaLineEmpty && "[contain-intrinsic-size:auto_60px]",
@@ -1296,7 +1327,7 @@ index 5f80057be572e85ff6e7be4a55903fcd5d71a7e5..5c98410efab40782a4f217a3c660003e
    --command-content-inset: 1rem;
    --floating-content-inset: 0.75rem;
 diff --git a/docs/user/thread-sidebar.md b/docs/user/thread-sidebar.md
-index 14c458a0ff1c93a741d86ef6fdd9ac60f9fe3e8d..c154a5451453d4af9839cda8e3eca8b1d9c29a7b 100644
+index 4a91e888157567d78ac5ed949f23c7767a1b3769..1c0ec796b8619f23224e2d691251a07c9431f4a6 100644
 --- a/docs/user/thread-sidebar.md
 +++ b/docs/user/thread-sidebar.md
 @@ -52,7 +52,7 @@ On web and desktop, a machine row and a project row below Search filter the side

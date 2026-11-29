@@ -66,6 +66,8 @@ Port to 4c8a324e8f: upstream a03c43363b (#43206) condensed docs/user/usage.md in
 
 Port to ce2611312d: UsageService.test.ts only: upstream 314f59d1e7 (#43676, context-tier cliffs per model call) bumps the scan cache to v18. The cache-upgrade case keeps this commit's resave and kept-older-files assertions and now expects usage-scan-cache-v18.json. The change itself is unchanged.
 
+Port to 46c0db9b27: upstream 7fd04118be (#43948) reads usage only from configured, enabled instances the user allowed, and lists "Usage access" in docs/user/usage.md; the Retention bullet keeps this commit's text below the new Usage access bullet, and the pinned 92-day large-account case plus this commit's all-time Cursor and all-time large-account cases add the default cursor instance through withDefaultInstances like upstream's Cursor cases.
+
 Files:
 packages/contracts:
 - packages/contracts/src/settings.ts
@@ -106,12 +108,12 @@ Tests:
 Model/harness: GPT-6 / Codex; port to 965ddc1d6c: Claude Opus 5.5 / Claude Code; Cursor history floor on b6ac2449f1: Claude Opus 5.5 / Claude Code.
 ---
  apps/server/src/serverSettings.test.ts        |   2 +
- apps/server/src/usage/UsageService.test.ts    | 357 +++++++++++++++---
+ apps/server/src/usage/UsageService.test.ts    | 360 +++++++++++++++---
  apps/server/src/usage/UsageService.ts         | 132 +++++--
  apps/server/src/usage/usageScanCache.test.ts  |  36 +-
- apps/server/src/usage/usageScanCache.ts       |  42 ++-
+ apps/server/src/usage/usageScanCache.ts       |  42 +-
  .../settings/KeybindingsSettings.logic.ts     |   8 +-
- apps/web/src/components/usage/UsagePage.tsx   |  63 ++--
+ apps/web/src/components/usage/UsagePage.tsx   |  63 +--
  .../usage/usagePagePreferences.test.ts        |   6 +
  .../components/usage/usagePagePreferences.ts  |   2 +-
  .../src/components/usage/usageRange.test.ts   |  44 +++
@@ -121,7 +123,7 @@ Model/harness: GPT-6 / Codex; port to 965ddc1d6c: Claude Opus 5.5 / Claude Code;
  packages/contracts/src/settings.ts            |   2 +-
  .../src/server/CursorUsageAccounts.ts         |   3 +-
  .../src/server/accountCache.ts                |   3 +
- 16 files changed, 616 insertions(+), 122 deletions(-)
+ 16 files changed, 619 insertions(+), 122 deletions(-)
  create mode 100644 apps/web/src/components/usage/usageRange.test.ts
  create mode 100644 apps/web/src/components/usage/usageRange.ts
 
@@ -140,10 +142,10 @@ index 9b47604910885748cf93e2b42dc8cd7f0df3b5ae..7c8d5233242f447cb0903656d33903d2
          assert.deepStrictEqual(persisted.usageModelAliases, usageModelAliases);
          assert.deepStrictEqual(persisted.usageLimitSources, usageLimitSources);
 diff --git a/apps/server/src/usage/UsageService.test.ts b/apps/server/src/usage/UsageService.test.ts
-index 0189bb3b97471baebaf471f28df433dcce98363e..7fc56f5476711bae75daba76e0ec931dbd9f9934 100644
+index b8b0c82c6f7b21242016e408a517d90bbe7ec1d5..79e1e359f5a055797493140da2d823548aee05b6 100644
 --- a/apps/server/src/usage/UsageService.test.ts
 +++ b/apps/server/src/usage/UsageService.test.ts
-@@ -138,6 +138,11 @@ const WINDOW: UsageSummaryInput = {
+@@ -139,6 +139,11 @@ const WINDOW: UsageSummaryInput = {
    untilDay: UsageDay.make("2026-08-02"),
  };
  
@@ -155,7 +157,7 @@ index 0189bb3b97471baebaf471f28df433dcce98363e..7fc56f5476711bae75daba76e0ec931d
  const setup = Effect.gen(function* () {
    const home = yield* Effect.promise(() =>
      NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "usage-service-test-")),
-@@ -282,6 +287,7 @@ function totalOutputTokens(summary: { buckets: readonly { totals: { outputTokens
+@@ -337,6 +342,7 @@ function totalOutputTokens(summary: { buckets: readonly { totals: { outputTokens
  }
  
  const CURSOR_NOW = Date.parse("2026-08-02T12:00:00Z");
@@ -163,7 +165,7 @@ index 0189bb3b97471baebaf471f28df433dcce98363e..7fc56f5476711bae75daba76e0ec931d
  const HOUR_MS = 60 * 60 * 1000;
  
  function makeFakeCursor() {
-@@ -1867,10 +1873,49 @@ describe("UsageService", () => {
+@@ -1924,10 +1930,49 @@ describe("UsageService", () => {
      }),
    );
  
@@ -197,7 +199,7 @@ index 0189bb3b97471baebaf471f28df433dcce98363e..7fc56f5476711bae75daba76e0ec931d
 +          layerService({
 +            prefix: "usage-service-cursor-all-time",
 +            home,
-+            settings,
++            settings: withDefaultInstances(settings, "cursor"),
 +            environment: { CURSOR_API_KEY: "test-key" },
 +          }),
 +        ),
@@ -216,7 +218,7 @@ index 0189bb3b97471baebaf471f28df433dcce98363e..7fc56f5476711bae75daba76e0ec931d
    ])(
      "propagates the $label cutoff and restores the Cursor account cache after a restart",
      ({ retention, cutoff }) =>
-@@ -1967,7 +2012,7 @@ describe("UsageService", () => {
+@@ -2024,7 +2069,7 @@ describe("UsageService", () => {
        const sources = yield* Fiber.join(wider);
        assert.deepStrictEqual(cursor.state.calls, [
          { sinceMs: input.retentionCutoffMs, untilMs: CURSOR_NOW },
@@ -225,16 +227,19 @@ index 0189bb3b97471baebaf471f28df433dcce98363e..7fc56f5476711bae75daba76e0ec931d
        ]);
        assert.strictEqual(sources[0]?.status, "ok");
        assert.deepStrictEqual(
-@@ -2127,7 +2172,7 @@ describe("UsageService", () => {
+@@ -2184,7 +2229,10 @@ describe("UsageService", () => {
            layerService({
              prefix: "usage-service-cursor-large-account",
              home,
--            settings,
-+            settings: { ...settings, usageHistoryRetentionDays: 92 },
+-            settings: withDefaultInstances(settings, "cursor"),
++            settings: {
++              ...withDefaultInstances(settings, "cursor"),
++              usageHistoryRetentionDays: 92,
++            },
              platform: "darwin",
              environment: {},
              secretStore: {
-@@ -2149,6 +2194,56 @@ describe("UsageService", () => {
+@@ -2206,6 +2254,56 @@ describe("UsageService", () => {
      }),
    );
  
@@ -280,7 +285,7 @@ index 0189bb3b97471baebaf471f28df433dcce98363e..7fc56f5476711bae75daba76e0ec931d
 +          layerService({
 +            prefix: "usage-service-cursor-large-all-time",
 +            home,
-+            settings,
++            settings: withDefaultInstances(settings, "cursor"),
 +            environment: { CURSOR_API_KEY: "large-account-key" },
 +          }),
 +        ),
@@ -291,7 +296,7 @@ index 0189bb3b97471baebaf471f28df433dcce98363e..7fc56f5476711bae75daba76e0ec931d
    it.effect("keeps a new Cursor key's refresh visible beside a failing key", () =>
      Effect.gen(function* () {
        const { settings, home } = yield* setup;
-@@ -3528,7 +3623,7 @@ describe("UsageService", () => {
+@@ -3682,7 +3780,7 @@ describe("UsageService", () => {
    );
  
    it.effect.each([4, 5, 6, 7, 8, 10, 11, 12, 13, 14])(
@@ -300,7 +305,7 @@ index 0189bb3b97471baebaf471f28df433dcce98363e..7fc56f5476711bae75daba76e0ec931d
      (version) =>
        Effect.gen(function* () {
          yield* TestClock.setTime(Date.parse("2026-08-02T12:00:00Z"));
-@@ -3574,12 +3669,27 @@ describe("UsageService", () => {
+@@ -3728,12 +3826,27 @@ describe("UsageService", () => {
              stateDir,
              version === 4 ? "usage-scan-cache.json" : `usage-scan-cache-v${version}.json`,
            );
@@ -329,7 +334,7 @@ index 0189bb3b97471baebaf471f28df433dcce98363e..7fc56f5476711bae75daba76e0ec931d
              const document = decodeUnknownJsonString(await NodeFSP.readFile(cachePath, "utf8")) as {
                files: Record<string, { r: unknown[][]; mr: number; cs: Record<string, unknown> }>;
              };
-@@ -3614,6 +3724,11 @@ describe("UsageService", () => {
+@@ -3768,6 +3881,11 @@ describe("UsageService", () => {
                    encodeUnknownJsonString({ ...document, version: olderVersion, files: {} }),
                  );
                }
@@ -341,7 +346,7 @@ index 0189bb3b97471baebaf471f28df433dcce98363e..7fc56f5476711bae75daba76e0ec931d
              }
              await NodeFSP.rm(deleted);
              await NodeFSP.mkdir(`${cachePath}.stale`);
-@@ -3630,12 +3745,24 @@ describe("UsageService", () => {
+@@ -3784,12 +3902,24 @@ describe("UsageService", () => {
            );
            yield* upgraded.awaitPersisted;
            assert.strictEqual(SCAN_CACHE_FILE_NAME, "usage-scan-cache-v18.json");
@@ -372,7 +377,7 @@ index 0189bb3b97471baebaf471f28df433dcce98363e..7fc56f5476711bae75daba76e0ec931d
          }).pipe(
            Effect.provide(
              layerService({
-@@ -3758,7 +3885,7 @@ describe("UsageService", () => {
+@@ -3912,7 +4042,7 @@ describe("UsageService", () => {
      }),
    );
  
@@ -381,7 +386,7 @@ index 0189bb3b97471baebaf471f28df433dcce98363e..7fc56f5476711bae75daba76e0ec931d
      Effect.gen(function* () {
        const { transcript, settings, home } = yield* setup;
        const alias = NodePath.join(home, "claude-alias");
-@@ -3766,26 +3893,38 @@ describe("UsageService", () => {
+@@ -3920,26 +4050,38 @@ describe("UsageService", () => {
          NodeFSP.symlink(NodePath.join(home, "claude"), alias, "junction"),
        );
        const content = claudeLine(1, 5);
@@ -425,7 +430,7 @@ index 0189bb3b97471baebaf471f28df433dcce98363e..7fc56f5476711bae75daba76e0ec931d
          assert.deepStrictEqual(moved.buckets, first.buckets);
          assert.strictEqual(moved.sources[0]?.distinctSessions, 1);
          yield* restarted.awaitPersisted;
-@@ -3796,7 +3935,7 @@ describe("UsageService", () => {
+@@ -3950,7 +4092,7 @@ describe("UsageService", () => {
            NodeFSP.rm(NodePath.join(home, "claude", "projects"), { recursive: true }),
          );
          const afterRootCleanup = yield* UsageService.make;
@@ -434,7 +439,7 @@ index 0189bb3b97471baebaf471f28df433dcce98363e..7fc56f5476711bae75daba76e0ec931d
          assert.deepStrictEqual(missingRoot.buckets, first.buckets);
          assert.strictEqual(missingRoot.sources[0]?.distinctSessions, 1);
          assert.strictEqual(missingRoot.sources[0]?.status, "ok");
-@@ -3806,7 +3945,7 @@ describe("UsageService", () => {
+@@ -3960,7 +4102,7 @@ describe("UsageService", () => {
            await NodeFSP.rename(replacementProjects, projects);
            await NodeFSP.writeFile(NodePath.join(projects, "new.jsonl"), claudeLine(2, 7));
          });
@@ -443,7 +448,7 @@ index 0189bb3b97471baebaf471f28df433dcce98363e..7fc56f5476711bae75daba76e0ec931d
          assert.strictEqual(totalOutputTokens(recreated), 12);
          assert.deepStrictEqual(recreated.sources[0]?.fingerprint, first.sources[0]?.fingerprint);
  
-@@ -3830,11 +3969,109 @@ describe("UsageService", () => {
+@@ -3984,11 +4126,109 @@ describe("UsageService", () => {
          assert.strictEqual(merged.costUsd, recreated.buckets[0]?.costUsd);
  
          const outsideWindow = yield* restarted.readSummary({
@@ -554,7 +559,7 @@ index 0189bb3b97471baebaf471f28df433dcce98363e..7fc56f5476711bae75daba76e0ec931d
        }).pipe(
          Effect.scoped,
          Effect.provide(
-@@ -3860,7 +4097,8 @@ describe("UsageService", () => {
+@@ -4014,7 +4254,8 @@ describe("UsageService", () => {
    );
  
    it.effect.each([
@@ -564,7 +569,7 @@ index 0189bb3b97471baebaf471f28df433dcce98363e..7fc56f5476711bae75daba76e0ec931d
      { label: "unlimited", retention: "unlimited" as const, expected: 15 },
    ])(
      "retains deleted transcripts according to $label across restart and settings changes",
-@@ -3965,7 +4203,15 @@ describe("UsageService", () => {
+@@ -4119,7 +4360,15 @@ describe("UsageService", () => {
          yield* service.awaitPersisted;
          const restarted = yield* UsageService.make;
          assert.strictEqual(totalOutputTokens(yield* restarted.readSummary(window)), 11);
@@ -581,7 +586,7 @@ index 0189bb3b97471baebaf471f28df433dcce98363e..7fc56f5476711bae75daba76e0ec931d
      }),
    );
  
-@@ -4167,38 +4413,41 @@ describe("UsageService", () => {
+@@ -4321,38 +4570,41 @@ describe("UsageService", () => {
        }),
    );
  
@@ -654,10 +659,10 @@ index 0189bb3b97471baebaf471f28df433dcce98363e..7fc56f5476711bae75daba76e0ec931d
  
    it.effect("does not share an in-flight scan after custom prices change", () =>
 diff --git a/apps/server/src/usage/UsageService.ts b/apps/server/src/usage/UsageService.ts
-index 3ff200426665150fa150e11202fb8ed94fa034e2..3e848ba52a9e639317905eecb1d670b3566a72e9 100644
+index 7c8d9c638b3024b7104e09b150c19f57d90583bf..723caa6c8f01ba10d5c514a3f117821a47672e0f 100644
 --- a/apps/server/src/usage/UsageService.ts
 +++ b/apps/server/src/usage/UsageService.ts
-@@ -23,6 +23,8 @@ import * as FileSystem from "effect/FileSystem";
+@@ -25,6 +25,8 @@ import * as FileSystem from "effect/FileSystem";
  import * as Layer from "effect/Layer";
  import * as Option from "effect/Option";
  import * as Path from "effect/Path";
@@ -666,7 +671,7 @@ index 3ff200426665150fa150e11202fb8ed94fa034e2..3e848ba52a9e639317905eecb1d670b3
  import * as Schema from "effect/Schema";
  import * as Semaphore from "effect/Semaphore";
  import { HttpClient, HttpClientResponse } from "effect/http";
-@@ -65,6 +67,7 @@ import {
+@@ -67,6 +69,7 @@ import {
    makeScanCacheWriter,
    pruneScanCache,
    SCAN_CACHE_FILE_NAME,
@@ -674,7 +679,7 @@ index 3ff200426665150fa150e11202fb8ed94fa034e2..3e848ba52a9e639317905eecb1d670b3
    type CachedFile,
    type ScanCache,
  } from "./usageScanCache.ts";
-@@ -83,6 +86,7 @@ const MTIME_SLACK_MS = 36 * 60 * 60 * 1000;
+@@ -85,6 +88,7 @@ const MTIME_SLACK_MS = 36 * 60 * 60 * 1000;
  const MAX_HOURLY_WINDOW_MS = 24 * 60 * 60 * 1000;
  
  const STALE_TEMP_DIRECTORY_MS = 60 * 60 * 1000;
@@ -682,7 +687,7 @@ index 3ff200426665150fa150e11202fb8ed94fa034e2..3e848ba52a9e639317905eecb1d670b3
  
  const TRANSCRIPT_READ_CONCURRENCY = 4;
  
-@@ -120,6 +124,14 @@ const RatesCacheFile = Schema.Struct({
+@@ -122,6 +126,14 @@ const RatesCacheFile = Schema.Struct({
  const decodeRatesCache = Schema.decodeUnknownEffect(Schema.fromJsonString(RatesCacheFile));
  const encodeRatesCache = Schema.encodeEffect(Schema.fromJsonString(RatesCacheFile));
  
@@ -697,7 +702,7 @@ index 3ff200426665150fa150e11202fb8ed94fa034e2..3e848ba52a9e639317905eecb1d670b3
  const ScanCacheJson = Schema.fromJsonString(Schema.Unknown);
  const decodeScanCacheFile = Schema.decodeUnknownEffect(ScanCacheJson);
  const encodeUsageRecordKey = Schema.encodeSync(ScanCacheJson);
-@@ -213,6 +225,10 @@ export const make = Effect.gen(function* () {
+@@ -215,6 +227,10 @@ export const make = Effect.gen(function* () {
      coveredSince.set(coverageKey(source), windowStartMs);
      cacheDirty = true;
    };
@@ -708,7 +713,7 @@ index 3ff200426665150fa150e11202fb8ed94fa034e2..3e848ba52a9e639317905eecb1d670b3
    const isWithinDirectory = (filePath: string, dir: string) => {
      const relative = path.relative(dir, filePath);
      return relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
-@@ -453,19 +469,72 @@ export const make = Effect.gen(function* () {
+@@ -492,19 +508,72 @@ export const make = Effect.gen(function* () {
      return { dirs, pending };
    });
  
@@ -785,7 +790,7 @@ index 3ff200426665150fa150e11202fb8ed94fa034e2..3e848ba52a9e639317905eecb1d670b3
          cacheDirty = document !== null;
        }
        if (document === null) return;
-@@ -491,13 +560,10 @@ export const make = Effect.gen(function* () {
+@@ -530,13 +599,10 @@ export const make = Effect.gen(function* () {
    // Serialize writes so concurrently finished window scans cannot overwrite newer snapshots.
    const persistLock = yield* Semaphore.make(1);
  
@@ -800,7 +805,7 @@ index 3ff200426665150fa150e11202fb8ed94fa034e2..3e848ba52a9e639317905eecb1d670b3
      const tempPrefixes = [SCAN_CACHE_FILE_NAME, ...LEGACY_SCAN_CACHE_FILE_NAMES].map(
        (fileName) => `${fileName}.`,
      );
-@@ -519,7 +585,7 @@ export const make = Effect.gen(function* () {
+@@ -558,7 +624,7 @@ export const make = Effect.gen(function* () {
  
    // Clear dirty before encoding to retain concurrent changes; restore it on failure for retry.
    const persistCaches = Effect.gen(function* () {
@@ -809,7 +814,7 @@ index 3ff200426665150fa150e11202fb8ed94fa034e2..3e848ba52a9e639317905eecb1d670b3
        cacheDirty = false;
        yield* Effect.sync(() =>
          writeScanCache(fileCache, {
-@@ -535,9 +601,15 @@ export const make = Effect.gen(function* () {
+@@ -574,9 +640,15 @@ export const make = Effect.gen(function* () {
              return removeSupersededCacheFiles;
            }),
          ),
@@ -827,7 +832,7 @@ index 3ff200426665150fa150e11202fb8ed94fa034e2..3e848ba52a9e639317905eecb1d670b3
            }),
          ),
        );
-@@ -941,11 +1013,18 @@ export const make = Effect.gen(function* () {
+@@ -980,11 +1052,18 @@ export const make = Effect.gen(function* () {
          return within;
        };
      };
@@ -847,7 +852,7 @@ index 3ff200426665150fa150e11202fb8ed94fa034e2..3e848ba52a9e639317905eecb1d670b3
          if (
            entry.provider !== provider ||
            entry.mtimeMs < retainedSinceMs ||
-@@ -962,17 +1041,19 @@ export const make = Effect.gen(function* () {
+@@ -1001,17 +1080,19 @@ export const make = Effect.gen(function* () {
            malformedRecords: entry.malformedRecords,
          });
        }
@@ -878,7 +883,7 @@ index 3ff200426665150fa150e11202fb8ed94fa034e2..3e848ba52a9e639317905eecb1d670b3
      // Usage two transcripts share counts in the first one, so saved files take the order an exact
      // scan reads them in: walked files in walk order, then the directory's deleted files.
      for (const { provider, dir, walked } of fromMemory ? [] : scannedDirs) {
-@@ -1102,6 +1183,11 @@ export const make = Effect.gen(function* () {
+@@ -1141,6 +1222,11 @@ export const make = Effect.gen(function* () {
          scannedFiles += 1;
          const eventOccurrences = new Map<string, number>();
          for (const rawRecord of file.records) {
@@ -1019,7 +1024,7 @@ index ae0fe6cec090d42df1133c81ccff67a6d76a0b6f..f01d059affd81254766156033084fe17
    // Snapshot now: the encoding runs later, while the file is written.
    return (cache, extra) => encode([...cache], extra);
 diff --git a/apps/web/src/components/settings/KeybindingsSettings.logic.ts b/apps/web/src/components/settings/KeybindingsSettings.logic.ts
-index 46190965b0edef05f8e41b712772ff19df67cd83..5d21c15045a951a9c8c17626b9a470238f34d066 100644
+index b94f91bd22d930b653c698d8ef8cdc1ab6b69bca..1a312a0cd6c874c836ed80aa7feab4fce7539f34 100644
 --- a/apps/web/src/components/settings/KeybindingsSettings.logic.ts
 +++ b/apps/web/src/components/settings/KeybindingsSettings.logic.ts
 @@ -29,7 +29,9 @@ import { METRIC_OPTIONS, WINDOW_OPTIONS } from "../usage/usageShortcuts";
@@ -1045,7 +1050,7 @@ index 46190965b0edef05f8e41b712772ff19df67cd83..5d21c15045a951a9c8c17626b9a47023
  > = {
    "usage.cost": msg("Usage: Cost"),
 diff --git a/apps/web/src/components/usage/UsagePage.tsx b/apps/web/src/components/usage/UsagePage.tsx
-index 34517ffc0f90033995e73693673e3a13d9d2d932..cf31f5f2d52ec3476545fbe00bd88557887818b8 100644
+index 0996bded8c53b7b5868d07b8b183606e961d8d55..7fe2abeed892d8230b04db0bd55602e77fa8c18c 100644
 --- a/apps/web/src/components/usage/UsagePage.tsx
 +++ b/apps/web/src/components/usage/UsagePage.tsx
 @@ -43,7 +43,6 @@ import { shortcutLabelForCommand } from "../../keybindings";
@@ -1064,7 +1069,7 @@ index 34517ffc0f90033995e73693673e3a13d9d2d932..cf31f5f2d52ec3476545fbe00bd88557
  } from "@t3tools/shared/usageFormat";
  import { formatUsageContractMismatch, usageSourceMessages } from "@t3tools/shared/usageFormatCopy";
  import { Button, InlineButton } from "../ui/button";
-@@ -108,12 +106,20 @@ import {
+@@ -109,12 +107,20 @@ import {
    type UsagePagePreferences,
  } from "./usagePagePreferences";
  
@@ -1087,7 +1092,7 @@ index 34517ffc0f90033995e73693673e3a13d9d2d932..cf31f5f2d52ec3476545fbe00bd88557
  }
  
  const providerLabel = (provider: UsageProviderKind) => PROVIDER_PRESENTATION[provider].label;
-@@ -185,6 +191,7 @@ export function UsagePage() {
+@@ -186,6 +192,7 @@ export function UsagePage() {
    const shortcutTitle = (
      option: (typeof METRIC_OPTIONS)[number] | (typeof WINDOW_OPTIONS)[number],
    ) => {
@@ -1095,7 +1100,7 @@ index 34517ffc0f90033995e73693673e3a13d9d2d932..cf31f5f2d52ec3476545fbe00bd88557
      const shortcut = shortcutLabelForCommand(keybindings, option.command, {
        context: { usagePageOpen: true },
      });
-@@ -194,11 +201,7 @@ export function UsagePage() {
+@@ -195,11 +202,7 @@ export function UsagePage() {
    };
    const [windowSelection, setWindowSelection] = useState(() => ({
      days: preferences.windowDays,
@@ -1108,7 +1113,7 @@ index 34517ffc0f90033995e73693673e3a13d9d2d932..cf31f5f2d52ec3476545fbe00bd88557
    }));
    const metric = preferences.metric;
    const showingLimits = metric === "limits";
-@@ -211,7 +214,6 @@ export function UsagePage() {
+@@ -212,7 +215,6 @@ export function UsagePage() {
      useState<ReadonlySet<EnvironmentId> | null>(null);
    const hiddenProviders = new Set(preferences.hiddenProviders);
    const { days: windowDays, window } = windowSelection;
@@ -1116,7 +1121,7 @@ index 34517ffc0f90033995e73693673e3a13d9d2d932..cf31f5f2d52ec3476545fbe00bd88557
    const {
      merged: answeredUsage,
      environments,
-@@ -242,12 +244,11 @@ export function UsagePage() {
+@@ -252,12 +254,11 @@ export function UsagePage() {
      setPreferences(nextPreferences);
      saveUsagePagePreferences(nextPreferences);
    };
@@ -1131,7 +1136,7 @@ index 34517ffc0f90033995e73693673e3a13d9d2d932..cf31f5f2d52ec3476545fbe00bd88557
      });
    };
    const selectMetric = (nextMetric: UsageMetric) => {
-@@ -318,7 +319,7 @@ export function UsagePage() {
+@@ -328,7 +329,7 @@ export function UsagePage() {
        });
        return;
      }
@@ -1140,7 +1145,7 @@ index 34517ffc0f90033995e73693673e3a13d9d2d932..cf31f5f2d52ec3476545fbe00bd88557
      if (
        nextWindow.sinceDay !== window.sinceDay ||
        nextWindow.untilDay !== window.untilDay ||
-@@ -352,7 +353,7 @@ export function UsagePage() {
+@@ -362,7 +363,7 @@ export function UsagePage() {
      if (showingLimits && connectedLimitsEnvironments) autoRefreshLimits();
    }, [showingLimits, connectedLimitsEnvironments]);
  
@@ -1149,7 +1154,7 @@ index 34517ffc0f90033995e73693673e3a13d9d2d932..cf31f5f2d52ec3476545fbe00bd88557
    const hours =
      shownWindow.sinceTime === undefined || shownWindow.untilTime === undefined
        ? []
-@@ -366,15 +367,17 @@ export function UsagePage() {
+@@ -376,15 +377,17 @@ export function UsagePage() {
      );
  
    const windowLabel =
@@ -1176,7 +1181,7 @@ index 34517ffc0f90033995e73693673e3a13d9d2d932..cf31f5f2d52ec3476545fbe00bd88557
    const windowOptionLabel = WINDOW_OPTIONS.find((option) => option.days === windowDays)?.label;
    const metricOptionLabel = METRIC_OPTIONS.find((option) => option.value === metric)?.label;
    const topbarContent = (
-@@ -422,8 +425,8 @@ export function UsagePage() {
+@@ -432,8 +435,8 @@ export function UsagePage() {
              variant="segmented"
              value={[String(windowDays)]}
              onValueChange={(next) => {
@@ -1187,7 +1192,7 @@ index 34517ffc0f90033995e73693673e3a13d9d2d932..cf31f5f2d52ec3476545fbe00bd88557
              }}
            >
              {WINDOW_OPTIONS.map((option) => (
-@@ -461,7 +464,13 @@ export function UsagePage() {
+@@ -471,7 +474,13 @@ export function UsagePage() {
        </div>
        <div className="ms-auto flex shrink-0 items-center justify-end gap-1 @4xl/usage-header:hidden">
          {showingLimits ? null : (
@@ -1341,10 +1346,10 @@ index 64a81e20a53e4c097382dcb3e75b948cf038f61c..0348b19cf5a64eedb542b361ea15c571
  export function resolveUsageShortcut(
    event: ShortcutEventLike & { target: EventTarget | null },
 diff --git a/docs/user/usage.md b/docs/user/usage.md
-index 9da54a1e0e370be2d46b4ffad0ac3e6abd0d069e..cca52f5d342ec6c61000e66737b913345879f018 100644
+index e7079a4837a465e77a61e2ce0523feb3252a5cee..8c33b30e6ba3f77f15d5817de50929db683b8bab 100644
 --- a/docs/user/usage.md
 +++ b/docs/user/usage.md
-@@ -3,13 +3,13 @@
+@@ -3,14 +3,14 @@
  Track token usage, cache hit rates, estimated API-equivalent costs, and pooled subscription quotas across all connected environments.
  
  - **Open Usage**: Click **Usage** in the sidebar, press `mod+u` (web/desktop outside terminals), or pick **Usage** on mobile.
@@ -1355,6 +1360,7 @@ index 9da54a1e0e370be2d46b4ffad0ac3e6abd0d069e..cca52f5d342ec6c61000e66737b91334
  
  Usage aggregates history across Codex, Claude Code, Grok Build, OpenCode, Antigravity, Pi, Muse Code, and Cursor from your selected environments. Estimates reflect API-equivalent rates (not your subscription bill); **Premium** shows Fast/Ultrafast surcharge, and **Other** shows unsplit provider-reported costs.
  
+ - **Usage access**: T3 Code reads an agent's local history only for agents you have turned on and allowed. The first time you open Usage, it asks which agents to include; change your answer per agent in **Settings → Providers → Usage access** (web/desktop). Grok and OpenCode Go limits, Claude reset credits, and matching Claude limits to your account read the agent's sign-in, so they also wait for this permission.
 -- **Retention**: Servers keep scanned usage history for **92 days** by default (preserving Claude history after Claude's 30-day cleanup). Change `usageHistoryRetentionDays` in `<t3-home>/userdata/settings.json` (e.g. `365` or `"unlimited"`; views show up to 90 days).
 +- **Retention**: Servers keep scanned usage history **indefinitely** by default, even after the original transcripts are deleted (preserving Claude history after Claude's 30-day cleanup). To limit it, set `usageHistoryRetentionDays` in `<t3-home>/userdata/settings.json` to a number of days (e.g. `365`; `"unlimited"` restores the default). Lowering it prunes older history on the next refresh.
  - **Custom data directories**: Honors `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `GROK_HOME`, `PI_CODING_AGENT_DIR` / `PI_CODING_AGENT_SESSION_DIR`, `OPENCODE_DATA_DIR`, `ANTIGRAVITY_DATA_DIR`, and `XDG_DATA_HOME` (Muse). Use absolute or `~/` paths. Set `T3CODE_HOST_ID` to pin a container's host identity.
