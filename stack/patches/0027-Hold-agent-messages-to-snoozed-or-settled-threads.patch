@@ -12,32 +12,56 @@ no longer wakes it. It waits in the queue, held, and runs with the next turn the
 starts for another reason: an owner message, a scheduled run, an unsnooze or unsettle by
 the owner, or the end of the snooze. The send result says it is held and why.
 
-Parent and child sends, owner messages, scheduled runs, steer and restart, and sends to a
-thread with a running turn are unchanged.
+Whether the message is held is decided when it is dispatched, under the thread's lock, from
+the thread's effective snooze. A send to a thread with a running turn is delivered as
+before, and the thread stays snoozed. Settling a thread keeps its held messages, a
+re-snooze moves the release to the new time, and a thread whose worktree setup failed keeps
+its held messages until the worktree is set.
+
+Parent and child sends, owner messages, scheduled runs, steer and restart are unchanged.
 ---
- .../src/mcp/OrchestratorMcpService.test.ts    | 197 +++++++++++
- apps/server/src/mcp/OrchestratorMcpService.ts |  79 +++++
+ .../src/mcp/OrchestratorMcpService.test.ts    | 207 +++++++
+ apps/server/src/mcp/OrchestratorMcpService.ts |  80 +++
  .../src/mcp/toolkits/orchestrator/tools.ts    |   2 +-
- .../src/orchestration-v2/Orchestrator.ts      | 159 +++++++--
- .../src/orchestration-v2/ProjectionStore.ts   |  46 +++
+ .../src/orchestration-v2/Orchestrator.ts      | 188 +++++-
+ .../src/orchestration-v2/ProjectionStore.ts   |  56 ++
  .../ProviderTurnControlService.test.ts        |   1 +
- .../orchestration-v2/RestHeldMessages.test.ts | 309 ++++++++++++++++++
- .../RestHeldQueueWorker.test.ts               |  67 ++++
- .../orchestration-v2/RestHeldQueueWorker.ts   |  68 ++++
- .../ThreadManagementService.ts                |   3 +
+ .../orchestration-v2/RestHeldMessages.test.ts | 556 ++++++++++++++++++
+ .../RestHeldQueueWorker.test.ts               |  67 +++
+ .../orchestration-v2/RestHeldQueueWorker.ts   |  68 +++
+ .../ThreadManagementService.ts                |   2 +
+ .../ThreadSettlementService.ts                |  36 +-
+ .../src/orchestration-v2/effectiveSnooze.ts   |  39 ++
  .../src/orchestration-v2/runtimeLayer.ts      |   4 +
+ apps/server/src/peer/PeerForwarding.test.ts   |   8 +-
  packages/contracts/src/orchestrationV2.ts     |   7 +
  packages/contracts/src/orchestratorMcp.ts     |   7 +
- 13 files changed, 926 insertions(+), 23 deletions(-)
+ 16 files changed, 1263 insertions(+), 65 deletions(-)
  create mode 100644 apps/server/src/orchestration-v2/RestHeldMessages.test.ts
  create mode 100644 apps/server/src/orchestration-v2/RestHeldQueueWorker.test.ts
  create mode 100644 apps/server/src/orchestration-v2/RestHeldQueueWorker.ts
+ create mode 100644 apps/server/src/orchestration-v2/effectiveSnooze.ts
 
 diff --git a/apps/server/src/mcp/OrchestratorMcpService.test.ts b/apps/server/src/mcp/OrchestratorMcpService.test.ts
-index 3ddb4cc33556d93d71cf54d6d905eb286113fec0..18f335b453af10099588b73e33b350fec1428fde 100644
+index 3ddb4cc33556d93d71cf54d6d905eb286113fec0..579083ebdeaf30def7dddcf694fc3c40df288828 100644
 --- a/apps/server/src/mcp/OrchestratorMcpService.test.ts
 +++ b/apps/server/src/mcp/OrchestratorMcpService.test.ts
-@@ -5690,6 +5690,203 @@ describe("OrchestratorMcpService thread lookup", () => {
+@@ -5670,11 +5670,14 @@ describe("OrchestratorMcpService thread lookup", () => {
+             Effect.provide(
+               service([target], sent, {
+                 getProjectThreadRecords: () => Effect.succeed(idleThreadProjection(target)),
++                getThreadRecords: () =>
++                  Effect.succeed({ ...idleThreadProjection(target), subagents: [] } as never),
+                 sendToThread: (input) => {
+                   inputs.push(input);
+                   return Effect.succeed({
+                     run: { id: RunId.make("run:sent"), status: "running" },
+                     delivery: "started",
++                    projection: idleThreadProjection(target),
+                   } as never);
+                 },
+               }),
+@@ -5690,6 +5693,210 @@ describe("OrchestratorMcpService thread lookup", () => {
      }),
    );
  
@@ -104,7 +128,11 @@ index 3ddb4cc33556d93d71cf54d6d905eb286113fec0..18f335b453af10099588b73e33b350fe
 +              },
 +              sendToThread: (input) => {
 +                inputs.push(input);
-+                const run = input.holdWhileSnoozedOrSettled
++                const held =
++                  input.holdWhileSnoozedOrSettled === true &&
++                  (target.settledOverride === "settled" ||
++                    (target.snoozedUntil != null && (target.pendingGuestMessageCount ?? 0) === 0));
++                const run = held
 +                  ? {
 +                      id: RunId.make("run:sent"),
 +                      status: "queued",
@@ -114,7 +142,7 @@ index 3ddb4cc33556d93d71cf54d6d905eb286113fec0..18f335b453af10099588b73e33b350fe
 +                  : { id: RunId.make("run:sent"), status: "running" };
 +                return Effect.succeed({
 +                  run,
-+                  delivery: input.holdWhileSnoozedOrSettled ? "queued" : "started",
++                  delivery: held ? "queued" : "started",
 +                  projection: idleThreadProjection(target),
 +                } as never);
 +              },
@@ -134,7 +162,7 @@ index 3ddb4cc33556d93d71cf54d6d905eb286113fec0..18f335b453af10099588b73e33b350fe
 +          assert.deepStrictEqual(result.held, {
 +            reason: "snoozed",
 +            until: "2026-12-01T08:00:00.000Z",
-+            note: "Held: the thread is snoozed until 2026-12-01T08:00:00.000Z. It reaches the thread when the owner or a schedule wakes it; tell the owner directly if it is urgent.",
++            note: "Held: the thread is snoozed until 2026-12-01T08:00:00.000Z. It runs when the snooze ends, the thread is woken, or it starts its next turn; tell the owner directly if it is urgent.",
 +          });
 +        }),
 +    );
@@ -145,18 +173,21 @@ index 3ddb4cc33556d93d71cf54d6d905eb286113fec0..18f335b453af10099588b73e33b350fe
 +        assert.isTrue(input?.holdWhileSnoozedOrSettled);
 +        assert.equal(result.held?.reason, "settled");
 +        assert.isUndefined(result.held?.until);
-+        assert.include(result.held?.note ?? "", "Held: the thread is settled.");
++        assert.equal(
++          result.held?.note,
++          "Held: the thread is settled. It runs when the thread is unsettled or starts its next turn; tell the owner directly if it is urgent.",
++        );
 +      }),
 +    );
 +
-+    it.effect("delivers to an awake thread or a snoozed thread a guest message woke", () =>
++    it.effect("leaves the rest to the orchestrator for an awake or guest-woken thread", () =>
 +      Effect.gen(function* () {
 +        for (const target of [
 +          resting("thread:awake", "awake"),
 +          resting("thread:woken", "snoozed", { pendingGuestMessageCount: 1 }),
 +        ]) {
 +          const { input, result } = yield* send(linkedScope, target);
-+          assert.isUndefined(input?.holdWhileSnoozedOrSettled);
++          assert.isTrue(input?.holdWhileSnoozedOrSettled);
 +          assert.isUndefined(result.held);
 +          assert.equal(result.delivery, "started");
 +        }
@@ -242,7 +273,7 @@ index 3ddb4cc33556d93d71cf54d6d905eb286113fec0..18f335b453af10099588b73e33b350fe
      Effect.gen(function* () {
        const sent = yield* Ref.make(0);
 diff --git a/apps/server/src/mcp/OrchestratorMcpService.ts b/apps/server/src/mcp/OrchestratorMcpService.ts
-index 12150884492541a7d4442742329079fba246cb99..08b4a7c3093800b0871df7a33f8badf13a674fa7 100644
+index 12150884492541a7d4442742329079fba246cb99..9e218c94bf73f9b6a28c3d77a3489fb6a19d845e 100644
 --- a/apps/server/src/mcp/OrchestratorMcpService.ts
 +++ b/apps/server/src/mcp/OrchestratorMcpService.ts
 @@ -8,6 +8,8 @@ import {
@@ -254,7 +285,7 @@ index 12150884492541a7d4442742329079fba246cb99..08b4a7c3093800b0871df7a33f8badf1
    type OrchestrationV2Run,
    type OrchestrationV2Subagent,
    type OrchestrationV2ThreadProjection,
-@@ -943,6 +945,49 @@ function threadSnooze(
+@@ -943,6 +945,60 @@ function threadSnooze(
    };
  }
  
@@ -277,77 +308,80 @@ index 12150884492541a7d4442742329079fba246cb99..08b4a7c3093800b0871df7a33f8badf1
 +  return other?.environmentId === sender.environmentId && other.threadId === sender.threadId;
 +}
 +
-+const HELD_SEND_WAKE_NOTE =
-+  "It reaches the thread when the owner or a schedule wakes it; tell the owner directly if it is urgent.";
++const HELD_SEND_URGENT_NOTE = "tell the owner directly if it is urgent.";
 +
-+function heldSendNotice(
-+  run: Pick<OrchestrationV2Run, "status" | "queueHeld" | "heldWhileSnoozedOrSettled">,
-+  thread: Pick<OrchestrationV2AppThread, "settledOverride" | "snoozedUntil">,
-+): OrchestratorMcpThreadSendResult["held"] {
++function heldSendNotice({
++  run,
++  projection,
++}: {
++  readonly run: Pick<OrchestrationV2Run, "status" | "queueHeld" | "heldWhileSnoozedOrSettled">;
++  readonly projection: {
++    readonly thread: Pick<OrchestrationV2AppThread, "settledOverride" | "snoozedUntil">;
++  };
++}): OrchestratorMcpThreadSendResult["held"] {
 +  if (run.status !== "queued" || run.queueHeld !== true || run.heldWhileSnoozedOrSettled !== true) {
 +    return undefined;
 +  }
++  const { thread } = projection;
 +  if (thread.settledOverride === "settled") {
-+    return { reason: "settled", note: `Held: the thread is settled. ${HELD_SEND_WAKE_NOTE}` };
++    return {
++      reason: "settled",
++      note: `Held: the thread is settled. It runs when the thread is unsettled or starts its next turn; ${HELD_SEND_URGENT_NOTE}`,
++    };
 +  }
 +  if (thread.snoozedUntil == null) {
-+    return { reason: "snoozed", note: `Held: the thread is snoozed. ${HELD_SEND_WAKE_NOTE}` };
++    return {
++      reason: "snoozed",
++      note: `Held: the thread is snoozed. It runs when the thread is woken or starts its next turn; ${HELD_SEND_URGENT_NOTE}`,
++    };
 +  }
 +  const until = DateTime.formatIso(thread.snoozedUntil);
 +  return {
 +    reason: "snoozed",
 +    until,
-+    note: `Held: the thread is snoozed until ${until}. ${HELD_SEND_WAKE_NOTE}`,
++    note: `Held: the thread is snoozed until ${until}. It runs when the snooze ends, the thread is woken, or it starts its next turn; ${HELD_SEND_URGENT_NOTE}`,
 +  };
 +}
 +
  // Provider-internal links (parentTaskId, providerInstanceId) stay out of agent results.
  function threadBackgroundWork(
    thread: Pick<OrchestrationV2ThreadShell, "blockedOnThreadWait" | "pendingBackgroundTasks">,
-@@ -1551,6 +1596,34 @@ const make = Effect.gen(function* () {
+@@ -1551,6 +1607,26 @@ const make = Effect.gen(function* () {
      return { ...caller, target } as const;
    });
  
 +  // Task results and a parent's own instructions must never stall, so only other threads' sends wait.
-+  const agentSendWaitsForOwner = Effect.fn("OrchestratorMcpService.agentSendWaitsForOwner")(
-+    function* (
-+      scope: McpInvocationScope,
-+      parent: Pick<OrchestrationV2ThreadProjection, "thread"> | undefined,
-+      target: OrchestrationV2AppThread,
++  const agentSendMayBeHeld = Effect.fn("OrchestratorMcpService.agentSendMayBeHeld")(function* (
++    scope: McpInvocationScope,
++    parent: Pick<OrchestrationV2ThreadProjection, "thread"> | undefined,
++    target: OrchestrationV2AppThread,
++  ) {
++    const linkedSender = parent === undefined ? scope.client?.senderThread : undefined;
++    if (parent === undefined && linkedSender === undefined) return false;
++    if (
++      parent !== undefined &&
++      (parent.thread.id === target.id || isTaskFamily(parent.thread, target))
 +    ) {
-+      const linkedSender = parent === undefined ? scope.client?.senderThread : undefined;
-+      if (parent === undefined && linkedSender === undefined) return false;
-+      if (
-+        parent !== undefined &&
-+        (parent.thread.id === target.id || isTaskFamily(parent.thread, target))
-+      ) {
-+        return false;
-+      }
-+      if (target.settledOverride !== "settled") {
-+        const shell = yield* threadManagement
-+          .getThreadShell(target.id)
-+          .pipe(Effect.mapError(threadManagementFailure));
-+        if (shell === null || !isSnoozed(shell, yield* Clock.currentTimeMillis)) return false;
-+      }
-+      if (linkedSender === undefined) return true;
-+      if (isSameLinkedThread(linkedSender, target.delegatedFrom)) return false;
-+      const { subagents } = yield* loadThreadRecords(target.id, ["subagents"]);
-+      return !subagents.some((task) => isSameLinkedThread(linkedSender, task.remoteChild));
-+    },
-+  );
++      return false;
++    }
++    if (linkedSender === undefined) return true;
++    if (isSameLinkedThread(linkedSender, target.delegatedFrom)) return false;
++    const { subagents } = yield* loadThreadRecords(target.id, ["subagents"]);
++    return !subagents.some((task) => isSameLinkedThread(linkedSender, task.remoteChild));
++  });
 +
    /** Cross-thread writes require a live caller run; stale session credentials cannot authorize them. */
    const assertLiveCallerForOtherThread = (
      scope: McpInvocationScope,
-@@ -3827,6 +3900,7 @@ const make = Effect.gen(function* () {
+@@ -3827,6 +3903,7 @@ const make = Effect.gen(function* () {
          requestKey: key,
          operation: "thread-send",
        });
-+      const holdWhileSnoozedOrSettled = yield* agentSendWaitsForOwner(scope, parent, target.thread);
++      const holdWhileSnoozedOrSettled = yield* agentSendMayBeHeld(scope, parent, target.thread);
        const result = yield* threadManagement
          .sendToThread({
            projectId: target.thread.projectId,
-@@ -3847,6 +3921,7 @@ const make = Effect.gen(function* () {
+@@ -3847,6 +3924,7 @@ const make = Effect.gen(function* () {
            mode,
            ...(input.freshContext ? { freshContext: true } : {}),
            ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
@@ -355,17 +389,15 @@ index 12150884492541a7d4442742329079fba246cb99..08b4a7c3093800b0871df7a33f8badf1
            createdBy: "agent",
            creationSource: "mcp",
          })
-@@ -3860,6 +3935,9 @@ const make = Effect.gen(function* () {
+@@ -3860,6 +3938,7 @@ const make = Effect.gen(function* () {
                  ),
            ),
          );
-+      const held = holdWhileSnoozedOrSettled
-+        ? heldSendNotice(result.run, result.projection.thread)
-+        : undefined;
++      const held = heldSendNotice(result);
        return {
          threadId: input.threadId,
          link: threadLinkFor(scope, input.threadId, target.thread.title),
-@@ -3868,6 +3946,7 @@ const make = Effect.gen(function* () {
+@@ -3868,6 +3947,7 @@ const make = Effect.gen(function* () {
          ...(result.run.delegatedTaskId === undefined ? {} : { taskId: result.run.delegatedTaskId }),
          status: result.run.status,
          delivery: result.delivery,
@@ -374,7 +406,7 @@ index 12150884492541a7d4442742329079fba246cb99..08b4a7c3093800b0871df7a33f8badf1
      }),
      waitForThread: Effect.fn("OrchestratorMcpService.waitForThread")(function* (scope, input) {
 diff --git a/apps/server/src/mcp/toolkits/orchestrator/tools.ts b/apps/server/src/mcp/toolkits/orchestrator/tools.ts
-index f617b61fabaa3467b1f36de1e163dca52f3234fd..e80d6903184e229fe2063a005eec6acd9b550c0d 100644
+index f617b61fabaa3467b1f36de1e163dca52f3234fd..573b52fb168ca603bc039e9e4236f5706081e27a 100644
 --- a/apps/server/src/mcp/toolkits/orchestrator/tools.ts
 +++ b/apps/server/src/mcp/toolkits/orchestrator/tools.ts
 @@ -283,7 +283,7 @@ const ThreadUpdateTool = Tool.make("t3_thread_update", {
@@ -382,15 +414,23 @@ index f617b61fabaa3467b1f36de1e163dca52f3234fd..e80d6903184e229fe2063a005eec6acd
  const ThreadSendTool = Tool.make("t3_thread_send", {
    description:
 -    "Send a message to any thread. The target cannot run with broader modes than yours. `mode:'auto'` starts an idle thread, steers a running turn, or queues. `queue`: new turn. `steer`: mid-turn update. `restart`: interrupt and restart. A send to a finished child thread starts a fresh task and returns its `taskId`. In your reply, name it as its `link` verbatim.",
-+    "Send a message to any thread. The target cannot run with broader modes than yours. `mode:'auto'` starts an idle thread, steers a running turn, or queues. `queue`: new turn. `steer`: mid-turn update. `restart`: interrupt and restart. A send to a finished child thread starts a fresh task and returns its `taskId`. A message to a snoozed or settled thread that is not your parent or child waits (`held`) until the owner or a schedule wakes it; take anything urgent to the owner instead. In your reply, name it as its `link` verbatim.",
++    "Send a message to any thread. The target cannot run with broader modes than yours. `mode:'auto'` starts an idle thread, steers a running turn, or queues. `queue`: new turn. `steer`: mid-turn update. `restart`: interrupt and restart. A send to a finished child thread starts a fresh task and returns its `taskId`. A message to a snoozed or settled thread that is not your parent or child waits (`held`) until the snooze ends, the thread is woken or unsettled, or it starts its next turn; take anything urgent to the owner instead. In your reply, name it as its `link` verbatim.",
    parameters: OrchestratorMcpThreadSendInput,
    success: OrchestratorMcpThreadSendResult,
    failure: OrchestratorMcpFailure,
 diff --git a/apps/server/src/orchestration-v2/Orchestrator.ts b/apps/server/src/orchestration-v2/Orchestrator.ts
-index 6c21663adf618c22c9183bcfb6113f0a027f77cc..fafc7bdfc9080e6e4bc0c3f430f3c63e2ca41a8b 100644
+index 6c21663adf618c22c9183bcfb6113f0a027f77cc..9789fb92a693d0711026a94589a860876e823568 100644
 --- a/apps/server/src/orchestration-v2/Orchestrator.ts
 +++ b/apps/server/src/orchestration-v2/Orchestrator.ts
-@@ -705,6 +705,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
+@@ -101,6 +101,7 @@ import {
+ import { isPlaceholderThreadTitle } from "./placeholderThreadTitle.ts";
+ import { combinePullRequestWatchWakes, type PullRequestWatchWake } from "./pullRequestWatch.ts";
+ import { outputRequestProblem } from "./runOutput.ts";
++import { isSnoozed } from "./effectiveSnooze.ts";
+ import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
+ import { recordThreadOpen } from "@t3tools/shared/paletteSearch";
+ import { isSlashCommand } from "@t3tools/shared/composerTrigger";
+@@ -705,6 +706,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
      case "queued-message.promote-to-steer":
      case "queued-run.start":
      case "queue.resume":
@@ -398,7 +438,7 @@ index 6c21663adf618c22c9183bcfb6113f0a027f77cc..fafc7bdfc9080e6e4bc0c3f430f3c63e
      case "queued-run.reorder":
      case "queued-run.cancel":
      case "queued-run.edit":
-@@ -1097,6 +1098,27 @@ function nextQueuedRun(
+@@ -1097,6 +1099,27 @@ function nextQueuedRun(
    return queuedRunsInDeliveryOrder(projection).find((run) => run.queueHeld !== true);
  }
  
@@ -426,14 +466,6 @@ index 6c21663adf618c22c9183bcfb6113f0a027f77cc..fafc7bdfc9080e6e4bc0c3f430f3c63e
  // Delegated completions, monitor notifications and queued messages that name no model never choose a
  // model, so a queued one runs on the thread's current pick rather than the one frozen at queue time.
  function followsCurrentConversation(
-@@ -3586,6 +3608,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
- 
-   // A hold waits for a person to review what they queued. Nobody reviews messages from agents,
-   // the server or scheduled tasks, so a later completed run releases those unless it was stopped.
-+  // A message held while the thread rests waits for the thread to wake instead.
-   const releaseUnattendedHolds = Effect.fn("Orchestrator.releaseUnattendedHolds")(function* (
-     threadId: ThreadId,
-     completedRunId: RunId,
 @@ -3616,7 +3639,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          .map((message) => message.id),
      );
@@ -445,7 +477,7 @@ index 6c21663adf618c22c9183bcfb6113f0a027f77cc..fafc7bdfc9080e6e4bc0c3f430f3c63e
      if (released.length === 0) return;
      yield* writeSystemEvents(
        released.map((run) => ({
-@@ -4583,6 +4608,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -4583,6 +4608,38 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
      return decided.success;
    });
  
@@ -458,6 +490,10 @@ index 6c21663adf618c22c9183bcfb6113f0a027f77cc..fafc7bdfc9080e6e4bc0c3f430f3c63e
 +    if (thread.archivedAt !== null || threadIsResting(thread, DateTime.toEpochMillis(now))) {
 +      return false;
 +    }
++    const { runs } = yield* projectionStore
++      .getThreadRecords(thread.id, ["runs"])
++      .pipe(mapDispatchError(command));
++    if (worktreeSetupPending({ thread, runs })) return false;
 +    const held = (yield* projectionStore
 +      .getHeldQueuedRuns(thread.id)
 +      .pipe(mapDispatchError(command))).filter(isHeldWhileResting);
@@ -480,7 +516,38 @@ index 6c21663adf618c22c9183bcfb6113f0a027f77cc..fafc7bdfc9080e6e4bc0c3f430f3c63e
    const dispatchThreadMutation = Effect.fn("orchestrationV2.dispatch.threadMutation")(function* (
      command: Extract<
        OrchestrationV2ServerCommand,
-@@ -5883,6 +5936,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -4876,13 +4933,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+           .map((message) => message.id),
+       );
+       const automaticQueuedRuns = projection.runs.filter(
+-        (run) => run.status === "queued" && automaticMessageIds.has(run.userMessageId),
++        (run) =>
++          run.status === "queued" &&
++          !isHeldWhileResting(run) &&
++          automaticMessageIds.has(run.userMessageId),
+       );
+       const runningRunExists = projection.runs.some((run) =>
+         ["preparing", "starting", "running", "waiting"].includes(run.status),
+       );
+       const queuedMessageExists = projection.runs.some(
+-        (run) => run.status === "queued" && !automaticQueuedRuns.includes(run),
++        (run) =>
++          run.status === "queued" && !isHeldWhileResting(run) && !automaticQueuedRuns.includes(run),
+       );
+       const pendingRequests = projection.runtimeRequests.filter(
+         (request) => request.status === "pending",
+@@ -5166,7 +5227,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+           cause: `Thread ${command.threadId} has a pending approval and cannot be snoozed.`,
+         });
+       }
+-      const queuedRuns = projection.runs.filter((run) => run.status === "queued");
++      const queuedRuns = projection.runs.filter(
++        (run) => run.status === "queued" && !isHeldWhileResting(run),
++      );
+       const queuedMessages =
+         queuedRuns.length === 0
+           ? []
+@@ -5883,6 +5946,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
      });
      // Archiving ends the guest share, so its waiting files go too.
      yield* releaseGuestAttachments(command, thread.guestShare, updatedThread.guestShare, effects);
@@ -494,46 +561,65 @@ index 6c21663adf618c22c9183bcfb6113f0a027f77cc..fafc7bdfc9080e6e4bc0c3f430f3c63e
  
      if (
        command.type === "thread.model-selection.set" &&
-@@ -7726,7 +7786,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -7726,7 +7796,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          : run.id === command.restartContinuationOfRunId,
      )?.delegatedTaskId;
  
 -    if (projection.thread.settledOverride !== null) {
-+    const holdsWhileResting =
++    const snoozedShell =
 +      command.holdWhileSnoozedOrSettled === true &&
-+      (command.dispatchMode.type === "start_immediately" ||
-+        command.dispatchMode.type === "queue_after_active") &&
-+      threadIsResting(projection.thread, DateTime.toEpochMillis(yield* DateTime.now)) &&
-+      !projection.runs.some(isActiveRun) &&
-+      latestExecutedRun(projection.runs) !== null &&
-+      parseGoalCommand(command) === null;
-+    if (projection.thread.settledOverride !== null && !holdsWhileResting) {
++      projection.thread.settledOverride !== "settled" &&
++      projection.thread.snoozedUntil != null
++        ? yield* projectionStore.getThreadShell(command.threadId).pipe(mapDispatchError(command))
++        : null;
++    const keepsRest =
++      command.holdWhileSnoozedOrSettled === true &&
++      (projection.thread.settledOverride === "settled" ||
++        (snoozedShell !== null &&
++          isSnoozed(snoozedShell, DateTime.toEpochMillis(yield* DateTime.now))));
++    if (projection.thread.settledOverride !== null && !keepsRest) {
        const now = yield* DateTime.now;
        const thread: OrchestrationV2AppThread = {
          ...projection.thread,
-@@ -7756,7 +7824,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -7756,7 +7837,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
        command.notification !== undefined ||
        command.delegatedCompletion !== undefined ||
        command.scheduledTaskId !== undefined;
 -    if (projection.thread.snoozedUntil != null && !automaticWake) {
-+    if (projection.thread.snoozedUntil != null && !automaticWake && !holdsWhileResting) {
++    if (projection.thread.snoozedUntil != null && !automaticWake && !keepsRest) {
        const now = yield* DateTime.now;
        const thread: OrchestrationV2AppThread = {
          ...projection.thread,
-@@ -8312,7 +8380,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
-       command.steerFollowUpOfRunId === undefined
-         ? undefined
-         : projection.runs.find((run) => run.id === command.steerFollowUpOfRunId);
--    const queueBehindRun = activeRun ?? worktreeMissingRun ?? steerFollowUpSource;
-+    const queueBehindRun =
-+      activeRun ??
-+      worktreeMissingRun ??
-+      steerFollowUpSource ??
-+      (holdsWhileResting ? (latestRun ?? undefined) : undefined);
-     const pendingMergeBackTransfers = pendingMergeBackTransfersForThread(projection);
-     const startsOrQueuesRun =
+@@ -8280,6 +8361,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+       freshContext,
+     );
+     const activeRun = projection.runs.find(isActiveRun);
++    const holdsWhileResting =
++      keepsRest &&
++      activeRun === undefined &&
++      (dispatchMode.type === "start_immediately" || dispatchMode.type === "queue_after_active");
+     // Messages after failed or stopped worktree setup must wait for a worktree,
+     // rather than start in the project checkout.
+     const latestRun = latestExecutedRun(projection.runs);
+@@ -8318,7 +8403,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
        dispatchMode.type === "defer_start" ||
-@@ -8351,10 +8423,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+       dispatchMode.type === "start_immediately" ||
+       dispatchMode.type === "queue_after_active";
+-    const shouldQueue = queueBehindRun !== undefined && startsOrQueuesRun;
++    const shouldQueue = startsOrQueuesRun && (queueBehindRun !== undefined || holdsWhileResting);
+     // An explicit pick queued ahead reaches the thread only when its run starts. A goal or
+     // restart command that stops the active run goes first, so nothing queued applies before it.
+     // Buffered provider wakes drain output their own provider already produced.
+@@ -8333,7 +8418,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+     if (
+       shouldQueue &&
+       // A steer whose run ended keeps the thread's selection, as it did before it queued.
+-      queueBehindRun !== steerFollowUpSource &&
++      (steerFollowUpSource === undefined || queueBehindRun !== steerFollowUpSource) &&
+       steerWhenReadyRunId === undefined &&
+       command.modelSelection === undefined &&
+       queuedRunStop === undefined &&
+@@ -8351,10 +8436,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
        command.createdBy === "user" &&
        (command.creationSource === "web" || command.creationSource === "mobile") &&
        command.scheduledTaskId === undefined;
@@ -541,7 +627,6 @@ index 6c21663adf618c22c9183bcfb6113f0a027f77cc..fafc7bdfc9080e6e4bc0c3f430f3c63e
 -      sentByUserFromClient && startsOrQueuesRun && !worktreeSetupUnresolved
 -        ? projection.runs.filter((run) => run.status === "queued" && run.queueHeld === true)
 -        : [];
-+    // A turn starting for any other reason delivers what waited for the thread to wake.
 +    const releasesHolds = startsOrQueuesRun && !worktreeSetupUnresolved && !holdsWhileResting;
 +    const heldRunsToRelease = projection.runs.filter(
 +      (run) =>
@@ -553,7 +638,7 @@ index 6c21663adf618c22c9183bcfb6113f0a027f77cc..fafc7bdfc9080e6e4bc0c3f430f3c63e
      const releasedAt = yield* DateTime.now;
      for (const held of heldRunsToRelease) {
        yield* emit(
-@@ -8366,7 +8443,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -8366,7 +8455,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          runId: held.id,
          providerInstanceId: held.providerInstanceId,
          occurredAt: releasedAt,
@@ -562,7 +647,38 @@ index 6c21663adf618c22c9183bcfb6113f0a027f77cc..fafc7bdfc9080e6e4bc0c3f430f3c63e
        });
      }
      if (shouldQueue) {
-@@ -8468,7 +8545,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -8380,9 +8469,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+       const queueProviderThread =
+         activeProviderThread ??
+         projection.providerThreads.find(
+-          (candidate) => candidate.id === queueBehindRun.providerThreadId,
++          (candidate) => candidate.id === queueBehindRun?.providerThreadId,
+         );
+-      if (queueProviderThread === undefined) {
++      if (queueBehindRun !== undefined && queueProviderThread === undefined) {
+         return yield* new OrchestratorDispatchError({
+           commandId: command.commandId,
+           commandType: command.type,
+@@ -8394,7 +8483,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+       const runId = idAllocator.derive.run({ threadId: command.threadId, ordinal });
+       const targetProviderThread = freshContext
+         ? undefined
+-        : modelSelection.instanceId === queueProviderThread.providerInstanceId
++        : queueProviderThread !== undefined &&
++            modelSelection.instanceId === queueProviderThread.providerInstanceId
+           ? queueProviderThread
+           : rootProviderThreadsForProvider(projection, modelSelection.instanceId)[0];
+       const queuedAdapter = yield* providerAdapters
+@@ -8441,7 +8531,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+       const attemptId = idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 });
+       const rootNodeId = idAllocator.derive.rootNode({ runId });
+       const checkpointScope =
+-        queueBehindRun.status === "preparing" || worktreeMissingRun !== undefined
++        queueBehindRun?.status === "preparing" || worktreeMissingRun !== undefined
+           ? null
+           : yield* runtimePolicy.resolve({ thread: projection.thread, modelSelection }).pipe(
+               Effect.flatMap((resolvedRuntimePolicy) =>
+@@ -8468,7 +8558,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                ),
              );
        const queueIsHeld = projection.runs.some(
@@ -574,7 +690,7 @@ index 6c21663adf618c22c9183bcfb6113f0a027f77cc..fafc7bdfc9080e6e4bc0c3f430f3c63e
        );
        // Buffered wakes need a T3 run for output the CLI already started producing.
        // Stop still holds wakes that arrive before the active run settles.
-@@ -8519,14 +8599,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -8519,14 +8612,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          ...(command.explicitQueue === true ? { explicitQueue: true as const } : {}),
          ...(steerWhenReadyRunId === undefined ? {} : { steerWhenReadyRunId }),
          // A restart cancels its run; nobody knows whether the provider read the steer, so a person decides.
@@ -599,7 +715,7 @@ index 6c21663adf618c22c9183bcfb6113f0a027f77cc..fafc7bdfc9080e6e4bc0c3f430f3c63e
          queuePosition:
            queuedRunStop !== undefined
              ? 1
-@@ -8643,8 +8725,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -8643,8 +8738,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
              providerInstanceId: queued.providerInstanceId,
              occurredAt: now,
              payload: {
@@ -609,7 +725,7 @@ index 6c21663adf618c22c9183bcfb6113f0a027f77cc..fafc7bdfc9080e6e4bc0c3f430f3c63e
                queuePosition: (queued.queuePosition ?? queued.ordinal) + 1,
              },
            });
-@@ -13468,7 +13549,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -13468,7 +13562,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          runId: run.id,
          providerInstanceId: run.providerInstanceId,
          occurredAt: now,
@@ -618,7 +734,7 @@ index 6c21663adf618c22c9183bcfb6113f0a027f77cc..fafc7bdfc9080e6e4bc0c3f430f3c63e
        });
      }
    });
-@@ -16778,7 +16859,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -16778,7 +16872,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
              runId: run.id,
              providerInstanceId: run.providerInstanceId,
              occurredAt: now,
@@ -627,7 +743,7 @@ index 6c21663adf618c22c9183bcfb6113f0a027f77cc..fafc7bdfc9080e6e4bc0c3f430f3c63e
            });
          }
          if (queued.length === 0) {
-@@ -16794,6 +16875,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -16794,6 +16888,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          }
          break;
        }
@@ -656,7 +772,7 @@ index 6c21663adf618c22c9183bcfb6113f0a027f77cc..fafc7bdfc9080e6e4bc0c3f430f3c63e
        case "queued-run.reorder":
          yield* dispatchQueuedRunReorder(command, events);
          break;
-@@ -16911,6 +17014,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -16911,6 +17027,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
            }),
        ),
      );
@@ -666,7 +782,7 @@ index 6c21663adf618c22c9183bcfb6113f0a027f77cc..fafc7bdfc9080e6e4bc0c3f430f3c63e
      if (command.type === "queue.resume" || command.type === "queued-run.start") {
        yield* mapDispatchError(command)(
          startNextQueuedRun(command.threadId, {
-@@ -17166,6 +17272,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -17166,6 +17285,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          commandThreadId: commandThreadId(command),
        });
      }
@@ -683,7 +799,7 @@ index 6c21663adf618c22c9183bcfb6113f0a027f77cc..fafc7bdfc9080e6e4bc0c3f430f3c63e
        command.type === "queue.resume" ||
        command.type === "queued-run.start" ||
 diff --git a/apps/server/src/orchestration-v2/ProjectionStore.ts b/apps/server/src/orchestration-v2/ProjectionStore.ts
-index a04f29c378a58ce2bc4b3aee20f15fb1bbb98d5d..ae222bedff9661c0cfcfdc242f0ee332620ceaad 100644
+index a04f29c378a58ce2bc4b3aee20f15fb1bbb98d5d..56429fb65e91969cd4d02f8af34e2c956d05ccda 100644
 --- a/apps/server/src/orchestration-v2/ProjectionStore.ts
 +++ b/apps/server/src/orchestration-v2/ProjectionStore.ts
 @@ -221,6 +221,12 @@ export type ProjectionLimitRecoveryCandidate = Pick<
@@ -703,7 +819,7 @@ index a04f29c378a58ce2bc4b3aee20f15fb1bbb98d5d..ae222bedff9661c0cfcfdc242f0ee332
    readonly getLimitRecoveryWakeAt: (
      now: DateTime.Utc,
    ) => Effect.Effect<number | null, ProjectionStoreV2Error>;
-+  /** Settled threads are left out: only the owner wakes them. */
++  /** Settled threads and threads whose worktree setup failed are left out: no timer wakes them. */
 +  readonly getRestHeldQueues: () => Effect.Effect<
 +    ReadonlyArray<ProjectionRestHeldQueue>,
 +    ProjectionStoreV2Error
@@ -711,7 +827,7 @@ index a04f29c378a58ce2bc4b3aee20f15fb1bbb98d5d..ae222bedff9661c0cfcfdc242f0ee332
    readonly getSettlementCandidates: (
      threadId?: ThreadId,
    ) => Effect.Effect<ReadonlyArray<ProjectionSettlementCandidate>, ProjectionStoreV2Error>;
-@@ -5392,6 +5403,40 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
+@@ -5392,6 +5403,50 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
        Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
      );
  
@@ -732,6 +848,16 @@ index a04f29c378a58ce2bc4b3aee20f15fb1bbb98d5d..ae222bedff9661c0cfcfdc242f0ee332
 +            AND t.archived_at IS NULL
 +            AND t.deleted_at IS NULL
 +            AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
++            AND NOT (
++              json_extract(t.payload_json, '$.worktreePath') IS NULL
++              AND EXISTS (
++                SELECT 1 FROM orchestration_v2_projection_runs AS f
++                WHERE f.thread_id = r.thread_id
++                  AND f.status IN ('failed', 'interrupted')
++                  AND json_extract(f.payload_json, '$.startedAt') IS NULL
++                  AND json_extract(f.payload_json, '$.workspacePreparation.type') = 'worktree'
++              )
++            )
 +          ORDER BY r.thread_id, r.ordinal
 +        `;
 +        const queues = new Map<string, ProjectionRestHeldQueue>();
@@ -752,7 +878,7 @@ index a04f29c378a58ce2bc4b3aee20f15fb1bbb98d5d..ae222bedff9661c0cfcfdc242f0ee332
      const getRecoveryThreadIds = Effect.fn("ProjectionStore.getRecoveryThreadIds")(
        function* (
          kind: ProjectionRecoveryKind,
-@@ -10460,6 +10505,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
+@@ -10460,6 +10515,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
        getProviderControlContext: readOnReader(getProviderControlContext),
        getLimitRecoveryCandidates: readOnReader(getLimitRecoveryCandidates),
        getLimitRecoveryWakeAt: readOnReader(getLimitRecoveryWakeAt),
@@ -774,10 +900,10 @@ index 6c8a9a33f99bb92ff0444836a2008f4e92650bc9..73cb174f57c7ddfa82b5dacd3f7ad4c5
        getShellSnapshot: () => Effect.die("unused getShellSnapshot"),
 diff --git a/apps/server/src/orchestration-v2/RestHeldMessages.test.ts b/apps/server/src/orchestration-v2/RestHeldMessages.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..1aba01b7fc83cc26d48dbefb5a086e65228bf9fc
+index 0000000000000000000000000000000000000000..7e8e9ea722cc0a64207501949fb8454dc7ed45ad
 --- /dev/null
 +++ b/apps/server/src/orchestration-v2/RestHeldMessages.test.ts
-@@ -0,0 +1,309 @@
+@@ -0,0 +1,556 @@
 +import { assert, it } from "@effect/vitest";
 +import {
 +  CommandId,
@@ -1057,34 +1183,281 @@ index 0000000000000000000000000000000000000000..1aba01b7fc83cc26d48dbefb5a086e65
 +    const queued = yield* runFor(running.threadId, "agent-note");
 +    assert.equal(queued.status, "queued");
 +    assertReleased(queued);
++    assert.isNotNull((yield* projections.getThread(running.threadId)).snoozedUntil);
 +  }).pipe(Effect.provide(layerTest)),
 +);
 +
-+it.effect("does not hold a message to a thread that never ran", () =>
++const createThread = Effect.fn("test.createThread")(function* (name: string) {
++  const orchestrator = yield* Orchestrator.OrchestratorV2;
++  const threadId = ThreadId.make(`thread:${name}`);
++  yield* orchestrator.dispatch({
++    type: "thread.create",
++    commandId: CommandId.make(`create-${name}`),
++    threadId,
++    projectId: ProjectId.make(`project:${name}`),
++    title: name,
++    modelSelection,
++    runtimeMode: "full-access",
++    interactionMode: "default",
++    branch: null,
++    worktreePath: null,
++    createdBy: "user",
++    creationSource: "web",
++  });
++  return threadId;
++});
++
++const runsFor = Effect.fn("test.runsFor")(function* (threadId: ThreadId, messageId: string) {
++  const projections = yield* ProjectionStore.ProjectionStoreV2;
++  return (yield* projections.getThreadProjection(threadId)).runs.filter(
++    (candidate) => candidate.userMessageId === MessageId.make(messageId),
++  );
++});
++
++it.effect("holds a message to a settled thread that never ran until it is unsettled", () =>
 +  Effect.gen(function* () {
 +    const orchestrator = yield* Orchestrator.OrchestratorV2;
-+    const threadId = ThreadId.make("thread:never-ran");
-+    yield* orchestrator.dispatch({
-+      type: "thread.create",
-+      commandId: CommandId.make("create-never-ran"),
-+      threadId,
-+      projectId: ProjectId.make("project:never-ran"),
-+      title: "Never ran",
-+      modelSelection,
-+      runtimeMode: "full-access",
-+      interactionMode: "default",
-+      branch: null,
-+      worktreePath: null,
-+      createdBy: "user",
-+      creationSource: "web",
-+    });
++    const threadId = yield* createThread("never-ran");
 +    yield* orchestrator.dispatch({
 +      type: "thread.settle",
 +      commandId: CommandId.make("settle-never-ran"),
 +      threadId,
 +    });
 +    yield* agentSend(threadId, "agent-note");
++    assertRestHeld(yield* runFor(threadId, "agent-note"));
++
++    yield* orchestrator.dispatch({
++      type: "thread.unsettle",
++      commandId: CommandId.make("unsettle-never-ran"),
++      threadId,
++      reason: "user",
++    });
++    const note = yield* runFor(threadId, "agent-note");
++    assert.equal(note.status, "starting");
++    assertReleased(note);
++  }).pipe(Effect.provide(layerTest)),
++);
++
++it.effect("holds a /goal message to an idle snoozed thread", () =>
++  Effect.gen(function* () {
++    const projections = yield* ProjectionStore.ProjectionStoreV2;
++    const { threadId, snoozedUntil } = yield* restingThread("goal-held", "snoozed");
++    yield* send(threadId, "agent-goal", {
++      holdWhileSnoozedOrSettled: true,
++      text: "/goal ship the release",
++    });
++    assertRestHeld(yield* runFor(threadId, "agent-goal"));
++    assert.deepEqual((yield* projections.getThread(threadId)).snoozedUntil, snoozedUntil);
++  }).pipe(Effect.provide(layerTest)),
++);
++
++it.effect("queues a message behind a running turn and keeps the thread snoozed", () =>
++  Effect.gen(function* () {
++    const projections = yield* ProjectionStore.ProjectionStoreV2;
++    const { threadId, snoozedUntil } = yield* restingThread("queue-running", "snoozed", {
++      turnRunning: true,
++    });
++    yield* send(threadId, "agent-queued", {
++      holdWhileSnoozedOrSettled: true,
++      dispatchMode: { type: "queue_after_active" },
++      explicitQueue: true,
++    });
++    const queued = yield* runFor(threadId, "agent-queued");
++    assert.equal(queued.status, "queued");
++    assertReleased(queued);
++    assert.deepEqual((yield* projections.getThread(threadId)).snoozedUntil, snoozedUntil);
++  }).pipe(Effect.provide(layerTest)),
++);
++
++it.effect("decides the rest when the message is dispatched, not when it was sent", () =>
++  Effect.gen(function* () {
++    const orchestrator = yield* Orchestrator.OrchestratorV2;
++    const projections = yield* ProjectionStore.ProjectionStoreV2;
++
++    const snoozedMeanwhile = yield* createThread("snoozed-meanwhile");
++    yield* orchestrator.dispatch({
++      type: "thread.snooze",
++      commandId: CommandId.make("snooze-meanwhile"),
++      threadId: snoozedMeanwhile,
++      snoozedUntil: DateTime.formatIso(DateTime.add(yield* DateTime.now, { minutes: 30 })),
++    });
++    yield* agentSend(snoozedMeanwhile, "note-snoozed-meanwhile");
++    assertRestHeld(yield* runFor(snoozedMeanwhile, "note-snoozed-meanwhile"));
++
++    const wokenMeanwhile = yield* restingThread("woken-meanwhile", "snoozed");
++    yield* orchestrator.dispatch({
++      type: "thread.unsnooze",
++      commandId: CommandId.make("unsnooze-meanwhile"),
++      threadId: wokenMeanwhile.threadId,
++      reason: "user",
++    });
++    yield* agentSend(wokenMeanwhile.threadId, "note-woken-meanwhile");
++    const delivered = yield* runFor(wokenMeanwhile.threadId, "note-woken-meanwhile");
++    assert.equal(delivered.status, "starting");
++    assertReleased(delivered);
++
++    const expired = yield* restingThread("snooze-expired", "snoozed");
++    yield* TestClock.adjust("31 minutes");
++    yield* agentSend(expired.threadId, "note-snooze-expired");
++    assert.equal((yield* runFor(expired.threadId, "note-snooze-expired")).status, "starting");
++    assert.isNull((yield* projections.getThread(expired.threadId)).snoozedUntil);
++  }).pipe(Effect.provide(layerTest)),
++);
++
++it.effect(
++  "keeps a held message when the snoozed thread is settled and starts it once on unsettle",
++  () =>
++    Effect.gen(function* () {
++      const orchestrator = yield* Orchestrator.OrchestratorV2;
++      const projections = yield* ProjectionStore.ProjectionStoreV2;
++      const { threadId } = yield* restingThread("settle-keeps", "snoozed");
++      yield* agentSend(threadId, "agent-note");
++      yield* orchestrator.dispatch({
++        type: "thread.settle",
++        commandId: CommandId.make("settle-keeps-settle"),
++        threadId,
++      });
++      assert.equal((yield* projections.getThread(threadId)).settledOverride, "settled");
++      assertRestHeld(yield* runFor(threadId, "agent-note"));
++
++      yield* orchestrator.dispatch({
++        type: "thread.unsettle",
++        commandId: CommandId.make("settle-keeps-unsettle"),
++        threadId,
++        reason: "user",
++      });
++      yield* orchestrator.dispatch({
++        type: "thread.unsnooze",
++        commandId: CommandId.make("settle-keeps-unsnooze"),
++        threadId,
++        reason: "user",
++      });
++      const runs = yield* runsFor(threadId, "agent-note");
++      assert.lengthOf(runs, 1);
++      assert.equal(runs[0]!.status, "starting");
++      assertReleased(runs[0]!);
++    }).pipe(Effect.provide(layerTest)),
++);
++
++it.effect("snoozes a thread with a held message again to a later time", () =>
++  Effect.gen(function* () {
++    const orchestrator = yield* Orchestrator.OrchestratorV2;
++    const projections = yield* ProjectionStore.ProjectionStoreV2;
++    const { threadId, snoozedUntil } = yield* restingThread("resnooze", "snoozed");
++    yield* agentSend(threadId, "agent-note");
++    const later = DateTime.add(snoozedUntil, { hours: 2 });
++    yield* orchestrator.dispatch({
++      type: "thread.snooze",
++      commandId: CommandId.make("resnooze-later"),
++      threadId,
++      snoozedUntil: DateTime.formatIso(later),
++    });
++    const note = yield* runFor(threadId, "agent-note");
++    assertRestHeld(note);
++    assert.deepEqual((yield* projections.getThread(threadId)).snoozedUntil, later);
++    assert.deepEqual(yield* projections.getRestHeldQueues(), [
++      { threadId, runId: note.id, snoozedUntilMs: DateTime.toEpochMillis(later) },
++    ]);
++  }).pipe(Effect.provide(layerTest)),
++);
++
++it.effect("keeps a held message waiting for a worktree after the snooze ends", () =>
++  Effect.gen(function* () {
++    const orchestrator = yield* Orchestrator.OrchestratorV2;
++    const projections = yield* ProjectionStore.ProjectionStoreV2;
++    const threadId = yield* createThread("worktree-failed");
++    yield* send(threadId, "first", {
++      createdBy: "user",
++      creationSource: "web",
++      dispatchMode: {
++        type: "defer_start",
++        workspaceStrategy: { type: "worktree", baseRef: "main" },
++      },
++    });
++    yield* orchestrator.dispatch({
++      type: "prepared-run.fail",
++      commandId: CommandId.make("worktree-failed-fail"),
++      threadId,
++      runId: (yield* runFor(threadId, "first")).id,
++      failure: {
++        class: "validation_error",
++        message: "Worktree setup failed",
++        code: null,
++        retryable: false,
++      },
++    });
++    yield* orchestrator.dispatch({
++      type: "thread.snooze",
++      commandId: CommandId.make("worktree-failed-snooze"),
++      threadId,
++      snoozedUntil: DateTime.formatIso(DateTime.add(yield* DateTime.now, { minutes: 30 })),
++    });
++    yield* agentSend(threadId, "agent-note");
++    assertRestHeld(yield* runFor(threadId, "agent-note"));
++
++    yield* TestClock.adjust("31 minutes");
++    assert.deepEqual(yield* projections.getRestHeldQueues(), []);
++    yield* orchestrator.dispatch({
++      type: "queue.wake",
++      commandId: CommandId.make("worktree-failed-wake"),
++      threadId,
++    });
++    const note = yield* runFor(threadId, "agent-note");
++    assertRestHeld(note);
++
++    yield* orchestrator.dispatch({
++      type: "thread.metadata.update",
++      commandId: CommandId.make("worktree-failed-bound"),
++      threadId,
++      worktreePath: process.cwd(),
++    });
++    const [queue] = yield* projections.getRestHeldQueues();
++    assert.equal(queue?.runId, note.id);
++    yield* orchestrator.dispatch({
++      type: "queue.wake",
++      commandId: CommandId.make("worktree-failed-wake-bound"),
++      threadId,
++    });
 +    assert.equal((yield* runFor(threadId, "agent-note")).status, "starting");
++  }).pipe(Effect.provide(layerTest)),
++);
++
++it.effect("delivers a held message exactly once across replays and repeated wakes", () =>
++  Effect.gen(function* () {
++    const orchestrator = yield* Orchestrator.OrchestratorV2;
++    const { threadId } = yield* restingThread("delivered-once", "snoozed");
++    yield* agentSend(threadId, "agent-note");
++    yield* send(threadId, "owner-message", { createdBy: "user", creationSource: "web" });
++    yield* orchestrator.dispatch({
++      type: "run.interrupt",
++      commandId: CommandId.make("delivered-once-interrupt"),
++      threadId,
++      runId: (yield* runFor(threadId, "owner-message")).id,
++    });
++    assert.equal((yield* runFor(threadId, "agent-note")).status, "queued");
++    yield* orchestrator.dispatch({
++      type: "queue.resume",
++      commandId: CommandId.make("delivered-once-resume"),
++      threadId,
++    });
++    const delivered = yield* runFor(threadId, "agent-note");
++    assert.equal(delivered.status, "starting");
++
++    yield* agentSend(threadId, "agent-note");
++    for (const id of ["delivered-once-wake", "delivered-once-wake", "delivered-once-wake-2"]) {
++      yield* orchestrator.dispatch({ type: "queue.wake", commandId: CommandId.make(id), threadId });
++    }
++    yield* TestClock.adjust("31 minutes");
++    yield* orchestrator.dispatch({
++      type: "queue.wake",
++      commandId: CommandId.make("delivered-once-wake-expired"),
++      threadId,
++    });
++    const runs = yield* runsFor(threadId, "agent-note");
++    assert.lengthOf(runs, 1);
++    assert.equal(runs[0]!.id, delivered.id);
++    assert.equal(runs[0]!.status, "starting");
++    assert.deepEqual(runs[0]!.startedAt, delivered.startedAt);
 +  }).pipe(Effect.provide(layerTest)),
 +);
 diff --git a/apps/server/src/orchestration-v2/RestHeldQueueWorker.test.ts b/apps/server/src/orchestration-v2/RestHeldQueueWorker.test.ts
@@ -1235,19 +1608,18 @@ index 0000000000000000000000000000000000000000..4be73a076325bd268a42372d782ba773
 +  }),
 +);
 diff --git a/apps/server/src/orchestration-v2/ThreadManagementService.ts b/apps/server/src/orchestration-v2/ThreadManagementService.ts
-index 0c63edd59cfed92ee3d4bdea6de9984e78916e38..9d5fd7c55ec4fefb820ef52d792a0c8c3c9338a0 100644
+index 0c63edd59cfed92ee3d4bdea6de9984e78916e38..26e4ab0bc4fc5d94dba487ed01a14abe1bd873d4 100644
 --- a/apps/server/src/orchestration-v2/ThreadManagementService.ts
 +++ b/apps/server/src/orchestration-v2/ThreadManagementService.ts
-@@ -175,6 +175,8 @@ export interface ThreadManagementSendInput {
+@@ -175,6 +175,7 @@ export interface ThreadManagementSendInput {
    readonly freshContext?: boolean;
    /** Ask the run for a result as data matching this JSON Schema; it is queued, never steered. */
    readonly outputSchema?: Readonly<Record<string, Schema.Json>>;
-+  /** Another thread's agent sent it: a snoozed or settled target keeps it until it wakes. */
 +  readonly holdWhileSnoozedOrSettled?: boolean;
    readonly createdBy: OrchestrationV2Actor;
    readonly creationSource: OrchestrationV2CreationSource;
  }
-@@ -1005,6 +1007,7 @@ const make = Effect.gen(function* () {
+@@ -1005,6 +1006,7 @@ const make = Effect.gen(function* () {
        dispatchMode,
        ...(mode === "auto" ? { deliveryIntent: "auto" } : {}),
        ...(mode === "queue" ? { explicitQueue: true as const } : {}),
@@ -1255,6 +1627,112 @@ index 0c63edd59cfed92ee3d4bdea6de9984e78916e38..9d5fd7c55ec4fefb820ef52d792a0c8c
        createdBy: input.createdBy,
        creationSource: input.creationSource,
      });
+diff --git a/apps/server/src/orchestration-v2/ThreadSettlementService.ts b/apps/server/src/orchestration-v2/ThreadSettlementService.ts
+index 04ccddec0bec841ae89dfaf7dcea3e4a283d677c..21bc7df4190a2e99b9fad0a92186b1c453742086 100644
+--- a/apps/server/src/orchestration-v2/ThreadSettlementService.ts
++++ b/apps/server/src/orchestration-v2/ThreadSettlementService.ts
+@@ -43,6 +43,7 @@ import {
+   legacyThreadPullRequestKey,
+   threadPullRequestKeyOf,
+ } from "../sourceControl/threadPullRequests.ts";
++import { isSnoozed } from "./effectiveSnooze.ts";
+ import { makeNoPullRequestRechecks } from "./noPullRequestRechecks.ts";
+ import * as Orchestrator from "./Orchestrator.ts";
+ import * as PendingSettleScripts from "./PendingSettleScripts.ts";
+@@ -50,6 +51,8 @@ import * as ProjectionStore from "./ProjectionStore.ts";
+ import * as ThreadManagement from "./ThreadManagementService.ts";
+ import { QUIET_AFTER_MS, QUIET_SYNC_INTERVAL_MS } from "./PullRequestSyncReactor.ts";
+ 
++export { isSnoozed };
++
+ export interface SettlementPullRequest {
+   readonly state: "open" | "closed" | "merged";
+   readonly closedAt?: string | null;
+@@ -227,39 +230,6 @@ function snoozeTimerPending(
+   return snoozedUntilMs !== null && snoozedUntilMs > nowMs;
+ }
+ 
+-/** Match client effectiveSnoozed so agents and sidebar agree. */
+-export function isSnoozed(
+-  thread: Pick<
+-    ProjectionStore.ProjectionSettlementCandidate,
+-    | "snoozedUntil"
+-    | "snoozedAt"
+-    | "latestRunCompletedAt"
+-    | "status"
+-    | "pendingRuntimeRequest"
+-    | "pendingGuestMessageCount"
+-  >,
+-  nowMs: number,
+-): boolean {
+-  const snoozedUntilMs = toMillis(thread.snoozedUntil);
+-  if (snoozedUntilMs === null || snoozedUntilMs <= nowMs) return false;
+-  // Same as the client: a waiting guest message wakes the thread, and the snooze stays stored.
+-  if ((thread.pendingGuestMessageCount ?? 0) > 0) return false;
+-  const snoozedAtMs = toMillis(thread.snoozedAt);
+-  if (
+-    thread.pendingRuntimeRequest !== null &&
+-    (thread.pendingRuntimeRequest.kind !== "user_input" ||
+-      snoozedAtMs === null ||
+-      DateTime.toEpochMillis(thread.pendingRuntimeRequest.createdAt) > snoozedAtMs)
+-  ) {
+-    return false;
+-  }
+-  const completedAtMs = toMillis(thread.latestRunCompletedAt);
+-  const wokeOnError =
+-    thread.status === "failed" &&
+-    (snoozedAtMs === null || (completedAtMs !== null && completedAtMs > snoozedAtMs));
+-  return !wokeOnError;
+-}
+-
+ export function resolveAutoSettlementAt(input: {
+   readonly thread: ProjectionStore.ProjectionSettlementCandidate;
+   readonly pullRequest: SettlementPullRequest | null;
+diff --git a/apps/server/src/orchestration-v2/effectiveSnooze.ts b/apps/server/src/orchestration-v2/effectiveSnooze.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e8bf22fda52827fd26949fdc094d13c5a534b95f
+--- /dev/null
++++ b/apps/server/src/orchestration-v2/effectiveSnooze.ts
+@@ -0,0 +1,39 @@
++import * as DateTime from "effect/DateTime";
++import type { ProjectionSettlementCandidate } from "./ProjectionStore.ts";
++
++function toMillis(value: DateTime.Utc | null | undefined): number | null {
++  return value == null ? null : DateTime.toEpochMillis(value);
++}
++
++/** Match client effectiveSnoozed so agents and sidebar agree. */
++export function isSnoozed(
++  thread: Pick<
++    ProjectionSettlementCandidate,
++    | "snoozedUntil"
++    | "snoozedAt"
++    | "latestRunCompletedAt"
++    | "status"
++    | "pendingRuntimeRequest"
++    | "pendingGuestMessageCount"
++  >,
++  nowMs: number,
++): boolean {
++  const snoozedUntilMs = toMillis(thread.snoozedUntil);
++  if (snoozedUntilMs === null || snoozedUntilMs <= nowMs) return false;
++  // Same as the client: a waiting guest message wakes the thread, and the snooze stays stored.
++  if ((thread.pendingGuestMessageCount ?? 0) > 0) return false;
++  const snoozedAtMs = toMillis(thread.snoozedAt);
++  if (
++    thread.pendingRuntimeRequest !== null &&
++    (thread.pendingRuntimeRequest.kind !== "user_input" ||
++      snoozedAtMs === null ||
++      DateTime.toEpochMillis(thread.pendingRuntimeRequest.createdAt) > snoozedAtMs)
++  ) {
++    return false;
++  }
++  const completedAtMs = toMillis(thread.latestRunCompletedAt);
++  const wokeOnError =
++    thread.status === "failed" &&
++    (snoozedAtMs === null || (completedAtMs !== null && completedAtMs > snoozedAtMs));
++  return !wokeOnError;
++}
 diff --git a/apps/server/src/orchestration-v2/runtimeLayer.ts b/apps/server/src/orchestration-v2/runtimeLayer.ts
 index 4015f7ddd2936e8b5cb1fd5863eeb90925b7a33a..44eae6096551d5cffc77534cb7aa1ab84da7d435 100644
 --- a/apps/server/src/orchestration-v2/runtimeLayer.ts
@@ -1276,6 +1754,25 @@ index 4015f7ddd2936e8b5cb1fd5863eeb90925b7a33a..44eae6096551d5cffc77534cb7aa1ab8
    layerProviderContinuationWorkerProvided,
    layerAgentSessionScannerProvided,
    layerAgentSessionImporterProvided,
+diff --git a/apps/server/src/peer/PeerForwarding.test.ts b/apps/server/src/peer/PeerForwarding.test.ts
+index 71fe71833461478804c9744bcf1220b5481603b1..1043392f18f14e2adaab19d96c3a0156e95cf177 100644
+--- a/apps/server/src/peer/PeerForwarding.test.ts
++++ b/apps/server/src/peer/PeerForwarding.test.ts
+@@ -105,7 +105,13 @@ const boxThreads = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) => {
+     shellOf(threadId).pipe(
+       Effect.map(
+         (thread) =>
+-          ({ thread, runs: [run("running")], runtimeRequests: [], providerTurns: [] }) as never,
++          ({
++            thread,
++            runs: [run("running")],
++            runtimeRequests: [],
++            providerTurns: [],
++            subagents: [],
++          }) as never,
+       ),
+     );
+   return Layer.mock(ThreadManagement.ThreadManagementService)({
 diff --git a/packages/contracts/src/orchestrationV2.ts b/packages/contracts/src/orchestrationV2.ts
 index 5e1f269377f2131ecd4db3c2628c414762158a5f..1307e649a2b65a65fde8b78d41567d19316e729f 100644
 --- a/packages/contracts/src/orchestrationV2.ts
