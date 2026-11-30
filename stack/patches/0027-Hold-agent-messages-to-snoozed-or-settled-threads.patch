@@ -1,0 +1,2763 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: chomamateusz-agent <chomamateusz-agent@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 10:56:36 +0100
+Subject: =?UTF-8?q?=F0=9F=94=95=20Hold=20agent=20messages=20to=20snoozed?=
+ =?UTF-8?q?=20or=20settled=20threads?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A message another thread's agent sends with t3_thread_send to a snoozed or settled thread
+no longer wakes it. It waits in the queue, held, and runs with the next turn the thread
+starts for another reason: an owner message, a scheduled run, an unsnooze or unsettle by
+the owner, or the end of the snooze. The send result says it is held and why, and stops
+saying so once the thread is awake again.
+
+Whether the message is held is decided when it is dispatched, under the thread's lock, from
+the thread's effective snooze. A message sent while a turn runs is held too, so it does not
+start when that turn ends; a restart request is held instead of stopping the turn, and a
+steer still joins the running turn without waking the thread when the provider can steer it
+in place; a steer the provider could only deliver by restarting the turn is held instead. A
+steer the turn never read keeps its hold when it is queued again, and is queued only once.
+A held message does not count as the thread's latest user message, so the thread can still
+be snoozed. Settling a thread keeps its held messages, a re-snooze moves the release to the
+new time, and a thread whose worktree setup failed keeps its held messages until the
+worktree is set.
+
+Parent and child sends, owner messages and scheduled runs are unchanged.
+---
+ .../src/mcp/OrchestratorMcpService.test.ts    | 232 +++++++
+ apps/server/src/mcp/OrchestratorMcpService.ts |  78 +++
+ .../src/mcp/toolkits/orchestrator/tools.ts    |   2 +-
+ .../src/orchestration-v2/EffectWorker.ts      |   7 +
+ .../src/orchestration-v2/Orchestrator.ts      | 228 ++++++-
+ .../src/orchestration-v2/ProjectionStore.ts   |  71 +-
+ .../ProviderTurnControlService.test.ts        |   1 +
+ .../orchestration-v2/RestHeldMessages.test.ts | 630 ++++++++++++++++++
+ .../RestHeldQueueWorker.test.ts               |  67 ++
+ .../orchestration-v2/RestHeldQueueWorker.ts   |  68 ++
+ .../RestHeldSteering.integration.test.ts      | 543 +++++++++++++++
+ .../ThreadManagementService.ts                |   2 +
+ .../ThreadSettlementService.ts                |  36 +-
+ .../src/orchestration-v2/effectiveSnooze.ts   |  39 ++
+ apps/server/src/orchestration-v2/restHold.ts  |  20 +
+ .../src/orchestration-v2/runtimeLayer.ts      |   4 +
+ apps/server/src/peer/PeerForwarding.test.ts   |   8 +-
+ packages/contracts/src/orchestrationV2.ts     |   8 +
+ packages/contracts/src/orchestratorMcp.ts     |   7 +
+ 19 files changed, 1978 insertions(+), 73 deletions(-)
+ create mode 100644 apps/server/src/orchestration-v2/RestHeldMessages.test.ts
+ create mode 100644 apps/server/src/orchestration-v2/RestHeldQueueWorker.test.ts
+ create mode 100644 apps/server/src/orchestration-v2/RestHeldQueueWorker.ts
+ create mode 100644 apps/server/src/orchestration-v2/RestHeldSteering.integration.test.ts
+ create mode 100644 apps/server/src/orchestration-v2/effectiveSnooze.ts
+ create mode 100644 apps/server/src/orchestration-v2/restHold.ts
+
+diff --git a/apps/server/src/mcp/OrchestratorMcpService.test.ts b/apps/server/src/mcp/OrchestratorMcpService.test.ts
+index 3ddb4cc33556d93d71cf54d6d905eb286113fec0..79350a99dd6f107e1f7d30daabdefd77f262d9e1 100644
+--- a/apps/server/src/mcp/OrchestratorMcpService.test.ts
++++ b/apps/server/src/mcp/OrchestratorMcpService.test.ts
+@@ -5670,11 +5670,14 @@ describe("OrchestratorMcpService thread lookup", () => {
+             Effect.provide(
+               service([target], sent, {
+                 getProjectThreadRecords: () => Effect.succeed(idleThreadProjection(target)),
++                getThreadRecords: () =>
++                  Effect.succeed({ ...idleThreadProjection(target), subagents: [] } as never),
+                 sendToThread: (input) => {
+                   inputs.push(input);
+                   return Effect.succeed({
+                     run: { id: RunId.make("run:sent"), status: "running" },
+                     delivery: "started",
++                    projection: idleThreadProjection(target),
+                   } as never);
+                 },
+               }),
+@@ -5690,6 +5693,235 @@ describe("OrchestratorMcpService thread lookup", () => {
+     }),
+   );
+ 
++  describe("agent sends to a resting thread", () => {
++    const sender = {
++      environmentId: EnvironmentId.make("environment:a"),
++      threadId: ThreadId.make("thread:orc"),
++      title: "orc lead",
++    };
++    const snoozedUntil = DateTime.makeUnsafe("2026-12-01T08:00:00.000Z");
++    const resting = (
++      id: string,
++      rest: "snoozed" | "settled" | "awake",
++      extra: Partial<OrchestrationV2ThreadShell> = {},
++    ): OrchestrationV2ThreadShell => ({
++      ...liveThreadShell(ThreadId.make(id), { activeRunId: null }),
++      ...(rest === "snoozed"
++        ? { snoozedUntil, snoozedAt: DateTime.makeUnsafe("2026-11-30T08:00:00.000Z") }
++        : {}),
++      ...(rest === "settled"
++        ? {
++            settledOverride: "settled" as const,
++            settledAt: DateTime.makeUnsafe("2026-11-30T08:00:00.000Z"),
++          }
++        : {}),
++      ...extra,
++    });
++    const linkedScope: McpInvocationScope = {
++      ...client,
++      client: {
++        sessionId: "link-a",
++        label: "A",
++        access: "full-access",
++        linked: true,
++        senderThread: sender,
++      },
++    };
++    const send = (
++      scope: McpInvocationScope,
++      target: OrchestrationV2ThreadShell,
++      options: {
++        readonly shells?: ReadonlyArray<OrchestrationV2ThreadShell>;
++        readonly subagents?: ReadonlyArray<unknown>;
++        readonly atDispatch?: OrchestrationV2ThreadShell;
++        readonly afterSend?: OrchestrationV2ThreadShell;
++      } = {},
++    ) =>
++      Effect.gen(function* () {
++        const inputs: Array<ThreadManagementService.ThreadManagementSendInput> = [];
++        const sent = yield* Ref.make(0);
++        const result = yield* Effect.gen(function* () {
++          const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
++          return yield* mcp.sendToThread(scope, { threadId: target.id, message: "hello" });
++        }).pipe(
++          Effect.provide(
++            service([target, ...(options.shells ?? [])], sent, {
++              getProjectThreadRecords: () => Effect.succeed(idleThreadProjection(target)),
++              getThreadRecords: (threadId) => {
++                const shell = [target, ...(options.shells ?? [])].find(
++                  (candidate) => candidate.id === threadId,
++                );
++                return Effect.succeed({
++                  ...idleThreadProjection(shell ?? target),
++                  subagents: threadId === target.id ? (options.subagents ?? []) : [],
++                } as never);
++              },
++              sendToThread: (input) => {
++                inputs.push(input);
++                const dispatched = options.atDispatch ?? target;
++                const held =
++                  input.holdWhileSnoozedOrSettled === true &&
++                  (dispatched.settledOverride === "settled" ||
++                    (dispatched.snoozedUntil != null &&
++                      (dispatched.pendingGuestMessageCount ?? 0) === 0));
++                const run = held
++                  ? {
++                      id: RunId.make("run:sent"),
++                      status: "queued",
++                      queueHeld: true,
++                      heldWhileSnoozedOrSettled: true,
++                    }
++                  : { id: RunId.make("run:sent"), status: "running" };
++                return Effect.succeed({
++                  run,
++                  delivery: held ? "queued" : "started",
++                  projection: idleThreadProjection(options.afterSend ?? dispatched),
++                } as never);
++              },
++            }),
++          ),
++        );
++        return { input: inputs[0], result };
++      });
++
++    it.effect(
++      "holds a linked agent's message while the thread is snoozed and says until when",
++      () =>
++        Effect.gen(function* () {
++          const { input, result } = yield* send(linkedScope, resting("thread:snoozed", "snoozed"));
++          assert.isTrue(input?.holdWhileSnoozedOrSettled);
++          assert.equal(result.delivery, "queued");
++          assert.deepStrictEqual(result.held, {
++            reason: "snoozed",
++            until: "2026-12-01T08:00:00.000Z",
++            note: "Held: the thread is snoozed until 2026-12-01T08:00:00.000Z. It runs when the snooze ends, the thread is woken, or it starts its next turn; tell the owner directly if it is urgent.",
++          });
++        }),
++    );
++
++    it.effect("reports no hold once the thread is awake but its run still waits", () =>
++      Effect.gen(function* () {
++        const { result } = yield* send(linkedScope, resting("thread:woken", "snoozed"), {
++          afterSend: resting("thread:woken", "awake"),
++        });
++        assert.equal(result.delivery, "queued");
++        assert.isUndefined(result.held);
++      }),
++    );
++
++    it.effect("holds and reports a send to a thread snoozed after the target was read", () =>
++      Effect.gen(function* () {
++        const { input, result } = yield* send(linkedScope, resting("thread:late", "awake"), {
++          atDispatch: resting("thread:late", "snoozed"),
++        });
++        assert.isTrue(input?.holdWhileSnoozedOrSettled);
++        assert.equal(result.delivery, "queued");
++        assert.equal(result.held?.reason, "snoozed");
++      }),
++    );
++
++    it.effect("holds a linked agent's message while the thread is settled", () =>
++      Effect.gen(function* () {
++        const { input, result } = yield* send(linkedScope, resting("thread:settled", "settled"));
++        assert.isTrue(input?.holdWhileSnoozedOrSettled);
++        assert.equal(result.held?.reason, "settled");
++        assert.isUndefined(result.held?.until);
++        assert.equal(
++          result.held?.note,
++          "Held: the thread is settled. It runs when the thread is unsettled or starts its next turn; tell the owner directly if it is urgent.",
++        );
++      }),
++    );
++
++    it.effect("leaves the rest to the orchestrator for an awake or guest-woken thread", () =>
++      Effect.gen(function* () {
++        for (const target of [
++          resting("thread:awake", "awake"),
++          resting("thread:woken", "snoozed", { pendingGuestMessageCount: 1 }),
++        ]) {
++          const { input, result } = yield* send(linkedScope, target);
++          assert.isTrue(input?.holdWhileSnoozedOrSettled);
++          assert.isUndefined(result.held);
++          assert.equal(result.delivery, "started");
++        }
++      }),
++    );
++
++    it.effect("delivers a linked parent's or child's message to a resting thread", () =>
++      Effect.gen(function* () {
++        const delegated = yield* send(
++          linkedScope,
++          resting("thread:delegated", "settled", { delegatedFrom: sender }),
++        );
++        assert.isUndefined(delegated.input?.holdWhileSnoozedOrSettled);
++        const parent = yield* send(linkedScope, resting("thread:parent", "snoozed"), {
++          subagents: [
++            {
++              id: NodeId.make("node:remote-task"),
++              remoteChild: {
++                environmentId: sender.environmentId,
++                threadId: sender.threadId,
++                label: "A",
++              },
++            },
++          ],
++        });
++        assert.isUndefined(parent.input?.holdWhileSnoozedOrSettled);
++        assert.isUndefined(parent.result.held);
++      }),
++    );
++
++    it.effect("holds a local agent's message but not its parent's or child's", () =>
++      Effect.gen(function* () {
++        const caller = liveThreadShell(ThreadId.make("thread:caller"));
++        const scope: McpInvocationScope = {
++          ...client,
++          thread: {
++            threadId: caller.id,
++            providerSessionId: "provider-session:caller",
++            providerInstanceId: caller.providerInstanceId,
++          },
++        };
++        const other = yield* send(scope, resting("thread:other", "snoozed"), { shells: [caller] });
++        assert.isTrue(other.input?.holdWhileSnoozedOrSettled);
++        assert.equal(other.result.held?.reason, "snoozed");
++
++        const child = yield* send(
++          scope,
++          resting("thread:child", "settled", {
++            lineage: {
++              rootThreadId: caller.id,
++              parentThreadId: caller.id,
++              relationshipToParent: "subagent",
++            },
++          }),
++          { shells: [caller] },
++        );
++        assert.isUndefined(child.input?.holdWhileSnoozedOrSettled);
++
++        const parentShell = resting("thread:caller-parent", "snoozed");
++        const childCaller = {
++          ...caller,
++          lineage: {
++            rootThreadId: parentShell.id,
++            parentThreadId: parentShell.id,
++            relationshipToParent: "subagent" as const,
++          },
++        };
++        const toParent = yield* send(scope, parentShell, { shells: [childCaller] });
++        assert.isUndefined(toParent.input?.holdWhileSnoozedOrSettled);
++      }),
++    );
++
++    it.effect("never holds a send from a client without a sender thread", () =>
++      Effect.gen(function* () {
++        const { input, result } = yield* send(client, resting("thread:snoozed", "snoozed"));
++        assert.isUndefined(input?.holdWhileSnoozedOrSettled);
++        assert.isUndefined(result.held);
++      }),
++    );
++  });
++
+   it.effect("refuses waiting without orchestration capability before reading the target", () =>
+     Effect.gen(function* () {
+       const sent = yield* Ref.make(0);
+diff --git a/apps/server/src/mcp/OrchestratorMcpService.ts b/apps/server/src/mcp/OrchestratorMcpService.ts
+index 12150884492541a7d4442742329079fba246cb99..d4a8c160a0f921be0d87077ed60067610d43a6c0 100644
+--- a/apps/server/src/mcp/OrchestratorMcpService.ts
++++ b/apps/server/src/mcp/OrchestratorMcpService.ts
+@@ -8,6 +8,8 @@ import {
+   NodeId,
+   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
+   TurnItemId,
++  type OrchestrationV2AppThread,
++  type OrchestrationV2LinkedSender,
+   type OrchestrationV2Run,
+   type OrchestrationV2Subagent,
+   type OrchestrationV2ThreadProjection,
+@@ -119,6 +121,7 @@ import { firstLineTitle } from "./firstLineTitle.ts";
+ import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
+ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+ import { isSnoozed } from "../orchestration-v2/ThreadSettlementService.ts";
++import { isHeldWhileResting, threadIsResting } from "../orchestration-v2/restHold.ts";
+ import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
+ import * as ProjectService from "../project/ProjectService.ts";
+ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+@@ -943,6 +946,57 @@ function threadSnooze(
+   };
+ }
+ 
++function isTaskFamily(
++  sender: Pick<OrchestrationV2AppThread, "id" | "lineage">,
++  target: Pick<OrchestrationV2AppThread, "id" | "lineage">,
++): boolean {
++  return (
++    (target.lineage.relationshipToParent === "subagent" &&
++      target.lineage.parentThreadId === sender.id) ||
++    (sender.lineage.relationshipToParent === "subagent" &&
++      sender.lineage.parentThreadId === target.id)
++  );
++}
++
++function isSameLinkedThread(
++  sender: OrchestrationV2LinkedSender,
++  other: { readonly environmentId: string; readonly threadId: ThreadId } | null | undefined,
++): boolean {
++  return other?.environmentId === sender.environmentId && other.threadId === sender.threadId;
++}
++
++const HELD_SEND_URGENT_NOTE = "tell the owner directly if it is urgent.";
++
++function heldSendNotice(
++  {
++    run,
++    projection,
++  }: {
++    readonly run: Pick<OrchestrationV2Run, "status" | "queueHeld" | "heldWhileSnoozedOrSettled">;
++    readonly projection: {
++      readonly thread: Pick<OrchestrationV2AppThread, "settledOverride" | "snoozedUntil">;
++    };
++  },
++  nowMs: number,
++): OrchestratorMcpThreadSendResult["held"] {
++  if (!isHeldWhileResting(run)) return undefined;
++  const { thread } = projection;
++  if (!threadIsResting(thread, nowMs)) return undefined;
++  if (thread.settledOverride === "settled") {
++    return {
++      reason: "settled",
++      note: `Held: the thread is settled. It runs when the thread is unsettled or starts its next turn; ${HELD_SEND_URGENT_NOTE}`,
++    };
++  }
++  if (thread.snoozedUntil == null) return undefined;
++  const until = DateTime.formatIso(thread.snoozedUntil);
++  return {
++    reason: "snoozed",
++    until,
++    note: `Held: the thread is snoozed until ${until}. It runs when the snooze ends, the thread is woken, or it starts its next turn; ${HELD_SEND_URGENT_NOTE}`,
++  };
++}
++
+ // Provider-internal links (parentTaskId, providerInstanceId) stay out of agent results.
+ function threadBackgroundWork(
+   thread: Pick<OrchestrationV2ThreadShell, "blockedOnThreadWait" | "pendingBackgroundTasks">,
+@@ -1551,6 +1605,26 @@ const make = Effect.gen(function* () {
+     return { ...caller, target } as const;
+   });
+ 
++  // Task results and a parent's own instructions must never stall, so only other threads' sends wait.
++  const agentSendMayBeHeld = Effect.fn("OrchestratorMcpService.agentSendMayBeHeld")(function* (
++    scope: McpInvocationScope,
++    parent: Pick<OrchestrationV2ThreadProjection, "thread"> | undefined,
++    target: OrchestrationV2AppThread,
++  ) {
++    const linkedSender = parent === undefined ? scope.client?.senderThread : undefined;
++    if (parent === undefined && linkedSender === undefined) return false;
++    if (
++      parent !== undefined &&
++      (parent.thread.id === target.id || isTaskFamily(parent.thread, target))
++    ) {
++      return false;
++    }
++    if (linkedSender === undefined) return true;
++    if (isSameLinkedThread(linkedSender, target.delegatedFrom)) return false;
++    const { subagents } = yield* loadThreadRecords(target.id, ["subagents"]);
++    return !subagents.some((task) => isSameLinkedThread(linkedSender, task.remoteChild));
++  });
++
+   /** Cross-thread writes require a live caller run; stale session credentials cannot authorize them. */
+   const assertLiveCallerForOtherThread = (
+     scope: McpInvocationScope,
+@@ -3827,6 +3901,7 @@ const make = Effect.gen(function* () {
+         requestKey: key,
+         operation: "thread-send",
+       });
++      const holdWhileSnoozedOrSettled = yield* agentSendMayBeHeld(scope, parent, target.thread);
+       const result = yield* threadManagement
+         .sendToThread({
+           projectId: target.thread.projectId,
+@@ -3847,6 +3922,7 @@ const make = Effect.gen(function* () {
+           mode,
+           ...(input.freshContext ? { freshContext: true } : {}),
+           ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
++          ...(holdWhileSnoozedOrSettled ? { holdWhileSnoozedOrSettled: true } : {}),
+           createdBy: "agent",
+           creationSource: "mcp",
+         })
+@@ -3860,6 +3936,7 @@ const make = Effect.gen(function* () {
+                 ),
+           ),
+         );
++      const held = heldSendNotice(result, DateTime.toEpochMillis(yield* DateTime.now));
+       return {
+         threadId: input.threadId,
+         link: threadLinkFor(scope, input.threadId, target.thread.title),
+@@ -3868,6 +3945,7 @@ const make = Effect.gen(function* () {
+         ...(result.run.delegatedTaskId === undefined ? {} : { taskId: result.run.delegatedTaskId }),
+         status: result.run.status,
+         delivery: result.delivery,
++        ...(held === undefined ? {} : { held }),
+       } satisfies OrchestratorMcpThreadSendResult;
+     }),
+     waitForThread: Effect.fn("OrchestratorMcpService.waitForThread")(function* (scope, input) {
+diff --git a/apps/server/src/mcp/toolkits/orchestrator/tools.ts b/apps/server/src/mcp/toolkits/orchestrator/tools.ts
+index f617b61fabaa3467b1f36de1e163dca52f3234fd..22efe876c9467f2e86b3bfa3f89e87b8fdd57f6a 100644
+--- a/apps/server/src/mcp/toolkits/orchestrator/tools.ts
++++ b/apps/server/src/mcp/toolkits/orchestrator/tools.ts
+@@ -283,7 +283,7 @@ const ThreadUpdateTool = Tool.make("t3_thread_update", {
+ 
+ const ThreadSendTool = Tool.make("t3_thread_send", {
+   description:
+-    "Send a message to any thread. The target cannot run with broader modes than yours. `mode:'auto'` starts an idle thread, steers a running turn, or queues. `queue`: new turn. `steer`: mid-turn update. `restart`: interrupt and restart. A send to a finished child thread starts a fresh task and returns its `taskId`. In your reply, name it as its `link` verbatim.",
++    "Send a message to any thread. The target cannot run with broader modes than yours. `mode:'auto'` starts an idle thread, steers a running turn, or queues. `queue`: new turn. `steer`: mid-turn update. `restart`: interrupt and restart. A send to a finished child thread starts a fresh task and returns its `taskId`. On a snoozed or settled thread that is not your parent or child, a message that needs a new turn waits (`held`) until the snooze ends, the thread is woken or unsettled, or it starts its next turn; a steer the running turn can take directly joins it, and `restart` never interrupts it. Take anything urgent to the owner instead. In your reply, name it as its `link` verbatim.",
+   parameters: OrchestratorMcpThreadSendInput,
+   success: OrchestratorMcpThreadSendResult,
+   failure: OrchestratorMcpFailure,
+diff --git a/apps/server/src/orchestration-v2/EffectWorker.ts b/apps/server/src/orchestration-v2/EffectWorker.ts
+index 8987fb1f7b9276a93bc2b859bc79dad5a313ce97..4f642453a51e7383db4839207cf7cabafb295e65 100644
+--- a/apps/server/src/orchestration-v2/EffectWorker.ts
++++ b/apps/server/src/orchestration-v2/EffectWorker.ts
+@@ -414,6 +414,10 @@ export const layerExecutor: Layer.Layer<
+                     const message = projection.messages.find((item) => item.id === messageId);
+                     const run = projection.runs.find((item) => item.id === message?.runId);
+                     if (message === undefined || run === undefined) return yield* error;
++                    const requeuedByRunEnd =
++                      effect.request.steerFollowUpAfterRunOrdinal !== undefined &&
++                      run.ordinal > effect.request.steerFollowUpAfterRunOrdinal;
++                    if (requeuedByRunEnd) return;
+                     // Notifications must be queued messages.
+                     const queued =
+                       message.delegatedCompletion !== undefined ||
+@@ -461,6 +465,9 @@ export const layerExecutor: Layer.Layer<
+                         ...(message.linkedSender === undefined
+                           ? {}
+                           : { linkedSender: message.linkedSender }),
++                        ...(message.holdWhileSnoozedOrSettled === true
++                          ? { holdWhileSnoozedOrSettled: true as const }
++                          : {}),
+                       })
+                       .pipe(
+                         // A disabled instance cannot retry this completed turn; its result stands.
+diff --git a/apps/server/src/orchestration-v2/Orchestrator.ts b/apps/server/src/orchestration-v2/Orchestrator.ts
+index 6c21663adf618c22c9183bcfb6113f0a027f77cc..ef4d23e9d4548fd022eb655b8dc3460de2f1dd42 100644
+--- a/apps/server/src/orchestration-v2/Orchestrator.ts
++++ b/apps/server/src/orchestration-v2/Orchestrator.ts
+@@ -101,6 +101,7 @@ import {
+ import { isPlaceholderThreadTitle } from "./placeholderThreadTitle.ts";
+ import { combinePullRequestWatchWakes, type PullRequestWatchWake } from "./pullRequestWatch.ts";
+ import { outputRequestProblem } from "./runOutput.ts";
++import { isSnoozed } from "./effectiveSnooze.ts";
+ import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
+ import { recordThreadOpen } from "@t3tools/shared/paletteSearch";
+ import { isSlashCommand } from "@t3tools/shared/composerTrigger";
+@@ -234,6 +235,7 @@ import {
+ } from "./ThreadForkService.ts";
+ import { isLinkedQuestionsOff, linkedQuestionsSetReceiptType } from "./linkedQuestionsOff.ts";
+ import { planThreadDeletion } from "./ThreadDeletion.ts";
++import { isHeldWhileResting, threadIsResting } from "./restHold.ts";
+ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+ import * as ServerSettings from "../serverSettings.ts";
+ 
+@@ -705,6 +707,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
+     case "queued-message.promote-to-steer":
+     case "queued-run.start":
+     case "queue.resume":
++    case "queue.wake":
+     case "queued-run.reorder":
+     case "queued-run.cancel":
+     case "queued-run.edit":
+@@ -1097,6 +1100,11 @@ function nextQueuedRun(
+   return queuedRunsInDeliveryOrder(projection).find((run) => run.queueHeld !== true);
+ }
+ 
++function releasedQueuedRun(run: OrchestrationV2Run): OrchestrationV2Run {
++  const { heldWhileSnoozedOrSettled: _heldWhileResting, ...released } = run;
++  return { ...released, queueHeld: false };
++}
++
+ // Delegated completions, monitor notifications and queued messages that name no model never choose a
+ // model, so a queued one runs on the thread's current pick rather than the one frozen at queue time.
+ function followsCurrentConversation(
+@@ -3616,7 +3624,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         .map((message) => message.id),
+     );
+     const now = yield* DateTime.now;
+-    const released = held.filter((run) => unattended.has(run.userMessageId));
++    const released = held.filter(
++      (run) => unattended.has(run.userMessageId) && run.heldWhileSnoozedOrSettled !== true,
++    );
+     if (released.length === 0) return;
+     yield* writeSystemEvents(
+       released.map((run) => ({
+@@ -3795,6 +3805,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+           : { scheduledTaskId: message.scheduledTaskId }),
+         ...(message.senderThreadId === undefined ? {} : { senderThreadId: message.senderThreadId }),
+         ...(message.linkedSender === undefined ? {} : { linkedSender: message.linkedSender }),
++        ...(message.holdWhileSnoozedOrSettled === true
++          ? { holdWhileSnoozedOrSettled: true as const }
++          : {}),
+       }).pipe(
+         Effect.catchCause((cause) =>
+           Effect.logWarning("Failed to requeue an unread steer", {
+@@ -4583,6 +4596,38 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+     return decided.success;
+   });
+ 
++  const releaseHoldsOfAwakeThread = Effect.fn("Orchestrator.releaseHoldsOfAwakeThread")(function* (
++    command: OrchestrationV2ServerCommand,
++    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
++    thread: OrchestrationV2AppThread,
++    now: DateTime.Utc,
++  ) {
++    if (thread.archivedAt !== null || threadIsResting(thread, DateTime.toEpochMillis(now))) {
++      return false;
++    }
++    const { runs } = yield* projectionStore
++      .getThreadRecords(thread.id, ["runs"])
++      .pipe(mapDispatchError(command));
++    if (worktreeSetupPending({ thread, runs })) return false;
++    const held = (yield* projectionStore
++      .getHeldQueuedRuns(thread.id)
++      .pipe(mapDispatchError(command))).filter(isHeldWhileResting);
++    for (const run of held) {
++      yield* emit(
++        events,
++        command,
++      )({
++        type: "run.updated",
++        threadId: thread.id,
++        runId: run.id,
++        providerInstanceId: run.providerInstanceId,
++        occurredAt: now,
++        payload: releasedQueuedRun(run),
++      });
++    }
++    return held.length > 0;
++  });
++
+   const dispatchThreadMutation = Effect.fn("orchestrationV2.dispatch.threadMutation")(function* (
+     command: Extract<
+       OrchestrationV2ServerCommand,
+@@ -4876,13 +4921,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+           .map((message) => message.id),
+       );
+       const automaticQueuedRuns = projection.runs.filter(
+-        (run) => run.status === "queued" && automaticMessageIds.has(run.userMessageId),
++        (run) =>
++          run.status === "queued" &&
++          !isHeldWhileResting(run) &&
++          automaticMessageIds.has(run.userMessageId),
+       );
+       const runningRunExists = projection.runs.some((run) =>
+         ["preparing", "starting", "running", "waiting"].includes(run.status),
+       );
+       const queuedMessageExists = projection.runs.some(
+-        (run) => run.status === "queued" && !automaticQueuedRuns.includes(run),
++        (run) =>
++          run.status === "queued" && !isHeldWhileResting(run) && !automaticQueuedRuns.includes(run),
+       );
+       const pendingRequests = projection.runtimeRequests.filter(
+         (request) => request.status === "pending",
+@@ -5166,7 +5215,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+           cause: `Thread ${command.threadId} has a pending approval and cannot be snoozed.`,
+         });
+       }
+-      const queuedRuns = projection.runs.filter((run) => run.status === "queued");
++      const queuedRuns = projection.runs.filter(
++        (run) => run.status === "queued" && !isHeldWhileResting(run),
++      );
+       const queuedMessages =
+         queuedRuns.length === 0
+           ? []
+@@ -5883,6 +5934,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+     });
+     // Archiving ends the guest share, so its waiting files go too.
+     yield* releaseGuestAttachments(command, thread.guestShare, updatedThread.guestShare, effects);
++    if (
++      command.type === "thread.unsnooze" ||
++      command.type === "thread.unsettle" ||
++      command.type === "thread.pin"
++    ) {
++      yield* releaseHoldsOfAwakeThread(command, events, updatedThread, now);
++    }
+ 
+     if (
+       command.type === "thread.model-selection.set" &&
+@@ -6689,9 +6747,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+     readonly senderThreadId?: OrchestrationV2ConversationMessage["senderThreadId"];
+     readonly linkedSender?: OrchestrationV2ConversationMessage["linkedSender"];
+     readonly idleCompaction?: OrchestrationV2ConversationMessage["idleCompaction"];
++    readonly holdWhileSnoozedOrSettled?: true;
+     readonly delegatedCompletion?: OrchestrationV2ConversationMessage["delegatedCompletion"];
+     readonly notification?: OrchestrationV2ConversationMessage["notification"];
+     readonly forceRestart: boolean;
++    readonly queueInsteadOfRestart?: true;
+   }) {
+     const targetRun = input.projection.runs.find((candidate) => candidate.id === input.targetRunId);
+     if (targetRun === undefined) {
+@@ -6844,6 +6904,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+           ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
+           ...(input.linkedSender === undefined ? {} : { linkedSender: input.linkedSender }),
+           ...(input.idleCompaction === undefined ? {} : { idleCompaction: input.idleCompaction }),
++          ...(input.holdWhileSnoozedOrSettled === true
++            ? { holdWhileSnoozedOrSettled: true as const }
++            : {}),
+           id: input.messageId,
+           threadId: input.command.threadId,
+           runId: messageInput.runId,
+@@ -6926,13 +6989,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+     const attachmentsNeedRestart =
+       input.attachments.length > 0 &&
+       session.providerSession.capabilities.turns.activeSteeringAcceptsAttachments === false;
++    const forceRestart = input.forceRestart || selectionMustApplyNow || attachmentsNeedRestart;
++    if (
++      input.queueInsteadOfRestart === true &&
++      (forceRestart || !session.providerSession.capabilities.turns.supportsActiveSteering)
++    ) {
++      return "queue" as const;
++    }
+     const steeringPolicy = yield* mapDispatchError(input.command)(
+       commandPolicy.decideSteeringExecution({
+         commandId: input.command.commandId,
+         threadId: input.command.threadId,
+         providerInstanceId: targetRun.providerInstanceId,
+         capabilities: session.providerSession.capabilities,
+-        forceRestart: input.forceRestart || selectionMustApplyNow || attachmentsNeedRestart,
++        forceRestart,
+       }),
+     );
+ 
+@@ -7726,7 +7796,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         : run.id === command.restartContinuationOfRunId,
+     )?.delegatedTaskId;
+ 
+-    if (projection.thread.settledOverride !== null) {
++    const snoozedShell =
++      command.holdWhileSnoozedOrSettled === true &&
++      projection.thread.settledOverride !== "settled" &&
++      projection.thread.snoozedUntil != null
++        ? yield* projectionStore.getThreadShell(command.threadId).pipe(mapDispatchError(command))
++        : null;
++    const keepsRest =
++      command.holdWhileSnoozedOrSettled === true &&
++      (projection.thread.settledOverride === "settled" ||
++        (snoozedShell !== null &&
++          isSnoozed(snoozedShell, DateTime.toEpochMillis(yield* DateTime.now))));
++    if (projection.thread.settledOverride !== null && !keepsRest) {
+       const now = yield* DateTime.now;
+       const thread: OrchestrationV2AppThread = {
+         ...projection.thread,
+@@ -7756,7 +7837,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+       command.notification !== undefined ||
+       command.delegatedCompletion !== undefined ||
+       command.scheduledTaskId !== undefined;
+-    if (projection.thread.snoozedUntil != null && !automaticWake) {
++    if (projection.thread.snoozedUntil != null && !automaticWake && !keepsRest) {
+       const now = yield* DateTime.now;
+       const thread: OrchestrationV2AppThread = {
+         ...projection.thread,
+@@ -7951,6 +8032,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+     ) {
+       dispatchMode = { type: "queue_after_active" };
+     }
++    if (keepsRest && dispatchMode.type === "restart_active") {
++      dispatchMode = { type: "queue_after_active" };
++    }
+     let queuedRunStop:
+       | { readonly runId: RunId; readonly reason: string; readonly skipsHeldQueue?: true }
+       | undefined;
+@@ -7974,6 +8058,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+           (message) => message.id === target.userMessageId,
+         );
+         if (
++          !keepsRest &&
+           isLiveRun(target) &&
+           goalCommandStopsActiveRun(goalCommand, goal?.status ?? null) &&
+           (targetMessage === undefined || !isNativeMaintenanceCommand(targetMessage)) &&
+@@ -8228,7 +8313,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+             .get(target.providerInstanceId)
+             .pipe(mapDispatchError(command));
+           const capabilities = yield* adapter.getCapabilities().pipe(mapDispatchError(command));
+-          yield* commandPolicy
++          const steeringPolicy = yield* commandPolicy
+             .decideSteeringExecution({
+               commandId: command.commandId,
+               threadId: command.threadId,
+@@ -8237,14 +8322,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+             })
+             .pipe(mapDispatchError(command));
+           yield* ensureSteeringMessage(command, command);
+-          steerWhenReadyRunId = target.id;
++          const parkedSteerRestarts =
++            steeringPolicy !== "active_steering" ||
++            (command.attachments.length > 0 &&
++              capabilities.turns.activeSteeringAcceptsAttachments === false);
++          if (!keepsRest || !parkedSteerRestarts) steerWhenReadyRunId = target.id;
+           dispatchMode = { type: "queue_after_active" };
+         }
+       }
+     }
+     if (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") {
+       yield* ensureGoalCommandSupported(command, command, modelSelection.instanceId);
+-      yield* dispatchSteerIntoRun({
++      const { targetRunId } = dispatchMode;
++      const steered = yield* dispatchSteerIntoRun({
+         command,
+         events,
+         effects,
+@@ -8252,11 +8342,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         modelSelection:
+           delegatedCompletion === undefined && notification === undefined
+             ? modelSelection
+-            : (projection.runs.find((run) => run.id === dispatchMode.targetRunId)?.modelSelection ??
++            : (projection.runs.find((run) => run.id === targetRunId)?.modelSelection ??
+               modelSelection),
+         delegatedCompletion,
+         ...(notification === undefined ? {} : { notification }),
+-        targetRunId: dispatchMode.targetRunId,
++        targetRunId,
+         messageId: command.messageId,
+         text: dispatchText,
+         ...(command.context ? { context: command.context } : {}),
+@@ -8269,9 +8359,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         ...(command.senderThreadId === undefined ? {} : { senderThreadId: command.senderThreadId }),
+         ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
+         ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
++        ...(command.holdWhileSnoozedOrSettled === true
++          ? { holdWhileSnoozedOrSettled: true as const }
++          : {}),
+         forceRestart: dispatchMode.type === "restart_active",
++        ...(keepsRest ? { queueInsteadOfRestart: true as const } : {}),
+       });
+-      return;
++      if (steered !== "queue") return;
++      dispatchMode = { type: "queue_after_active" };
+     }
+ 
+     const activeProviderThread = dispatchProviderThread(
+@@ -8280,6 +8375,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+       freshContext,
+     );
+     const activeRun = projection.runs.find(isActiveRun);
++    const holdsWhileResting =
++      keepsRest &&
++      steerWhenReadyRunId === undefined &&
++      (dispatchMode.type === "start_immediately" || dispatchMode.type === "queue_after_active");
+     // Messages after failed or stopped worktree setup must wait for a worktree,
+     // rather than start in the project checkout.
+     const latestRun = latestExecutedRun(projection.runs);
+@@ -8318,7 +8417,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+       dispatchMode.type === "defer_start" ||
+       dispatchMode.type === "start_immediately" ||
+       dispatchMode.type === "queue_after_active";
+-    const shouldQueue = queueBehindRun !== undefined && startsOrQueuesRun;
++    const shouldQueue = startsOrQueuesRun && (queueBehindRun !== undefined || holdsWhileResting);
+     // An explicit pick queued ahead reaches the thread only when its run starts. A goal or
+     // restart command that stops the active run goes first, so nothing queued applies before it.
+     // Buffered provider wakes drain output their own provider already produced.
+@@ -8333,7 +8432,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+     if (
+       shouldQueue &&
+       // A steer whose run ended keeps the thread's selection, as it did before it queued.
+-      queueBehindRun !== steerFollowUpSource &&
++      (steerFollowUpSource === undefined || queueBehindRun !== steerFollowUpSource) &&
+       steerWhenReadyRunId === undefined &&
+       command.modelSelection === undefined &&
+       queuedRunStop === undefined &&
+@@ -8351,10 +8450,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+       command.createdBy === "user" &&
+       (command.creationSource === "web" || command.creationSource === "mobile") &&
+       command.scheduledTaskId === undefined;
+-    const heldRunsToRelease =
+-      sentByUserFromClient && startsOrQueuesRun && !worktreeSetupUnresolved
+-        ? projection.runs.filter((run) => run.status === "queued" && run.queueHeld === true)
+-        : [];
++    const releasesHolds = startsOrQueuesRun && !worktreeSetupUnresolved && !keepsRest;
++    const heldRunsToRelease = projection.runs.filter(
++      (run) =>
++        run.status === "queued" &&
++        run.queueHeld === true &&
++        releasesHolds &&
++        (sentByUserFromClient || run.heldWhileSnoozedOrSettled === true),
++    );
+     const releasedAt = yield* DateTime.now;
+     for (const held of heldRunsToRelease) {
+       yield* emit(
+@@ -8366,7 +8469,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         runId: held.id,
+         providerInstanceId: held.providerInstanceId,
+         occurredAt: releasedAt,
+-        payload: { ...held, queueHeld: false },
++        payload: releasedQueuedRun(held),
+       });
+     }
+     if (shouldQueue) {
+@@ -8380,9 +8483,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+       const queueProviderThread =
+         activeProviderThread ??
+         projection.providerThreads.find(
+-          (candidate) => candidate.id === queueBehindRun.providerThreadId,
++          (candidate) => candidate.id === queueBehindRun?.providerThreadId,
+         );
+-      if (queueProviderThread === undefined) {
++      if (queueBehindRun !== undefined && queueProviderThread === undefined) {
+         return yield* new OrchestratorDispatchError({
+           commandId: command.commandId,
+           commandType: command.type,
+@@ -8394,7 +8497,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+       const runId = idAllocator.derive.run({ threadId: command.threadId, ordinal });
+       const targetProviderThread = freshContext
+         ? undefined
+-        : modelSelection.instanceId === queueProviderThread.providerInstanceId
++        : queueProviderThread !== undefined &&
++            modelSelection.instanceId === queueProviderThread.providerInstanceId
+           ? queueProviderThread
+           : rootProviderThreadsForProvider(projection, modelSelection.instanceId)[0];
+       const queuedAdapter = yield* providerAdapters
+@@ -8441,7 +8545,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+       const attemptId = idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 });
+       const rootNodeId = idAllocator.derive.rootNode({ runId });
+       const checkpointScope =
+-        queueBehindRun.status === "preparing" || worktreeMissingRun !== undefined
++        queueBehindRun?.status === "preparing" || worktreeMissingRun !== undefined
+           ? null
+           : yield* runtimePolicy.resolve({ thread: projection.thread, modelSelection }).pipe(
+               Effect.flatMap((resolvedRuntimePolicy) =>
+@@ -8468,7 +8572,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+               ),
+             );
+       const queueIsHeld = projection.runs.some(
+-        (candidate) => candidate.status === "queued" && candidate.queueHeld === true,
++        (candidate) =>
++          candidate.status === "queued" &&
++          candidate.queueHeld === true &&
++          candidate.heldWhileSnoozedOrSettled !== true,
+       );
+       // Buffered wakes need a T3 run for output the CLI already started producing.
+       // Stop still holds wakes that arrive before the active run settles.
+@@ -8519,14 +8626,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         ...(command.explicitQueue === true ? { explicitQueue: true as const } : {}),
+         ...(steerWhenReadyRunId === undefined ? {} : { steerWhenReadyRunId }),
+         // A restart cancels its run; nobody knows whether the provider read the steer, so a person decides.
+-        ...(worktreeMissingRun !== undefined ||
+-        steerFollowUpSource?.status === "cancelled" ||
+-        (heldRunsToRelease.length === 0 &&
+-          queueIsHeld &&
+-          !wakeSkipsHold &&
+-          queuedRunStop?.skipsHeldQueue !== true)
+-          ? { queueHeld: true }
+-          : {}),
++        ...(holdsWhileResting && steerFollowUpSource?.status !== "cancelled"
++          ? { queueHeld: true, heldWhileSnoozedOrSettled: true as const }
++          : worktreeMissingRun !== undefined ||
++              steerFollowUpSource?.status === "cancelled" ||
++              (!heldRunsToRelease.some((run) => run.heldWhileSnoozedOrSettled !== true) &&
++                queueIsHeld &&
++                !wakeSkipsHold &&
++                queuedRunStop?.skipsHeldQueue !== true)
++            ? { queueHeld: true }
++            : {}),
+         queuePosition:
+           queuedRunStop !== undefined
+             ? 1
+@@ -8595,6 +8704,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         ...(command.senderThreadId === undefined ? {} : { senderThreadId: command.senderThreadId }),
+         ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
+         ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
++        ...(command.holdWhileSnoozedOrSettled === true
++          ? { holdWhileSnoozedOrSettled: true as const }
++          : {}),
+         ...(followsThreadSelection ? { followsThreadSelection: true as const } : {}),
+         id: command.messageId,
+         threadId: command.threadId,
+@@ -8643,8 +8755,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+             providerInstanceId: queued.providerInstanceId,
+             occurredAt: now,
+             payload: {
+-              ...queued,
+-              ...(heldRunsToRelease.includes(queued) ? { queueHeld: false } : {}),
++              ...(heldRunsToRelease.includes(queued) ? releasedQueuedRun(queued) : queued),
+               queuePosition: (queued.queuePosition ?? queued.ordinal) + 1,
+             },
+           });
+@@ -9028,6 +9139,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
+         ...(command.linkOrigin === undefined ? {} : { linkOrigin: command.linkOrigin }),
+         ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
++        ...(command.holdWhileSnoozedOrSettled === true
++          ? { holdWhileSnoozedOrSettled: true as const }
++          : {}),
+         ...(followsThreadSelection ? { followsThreadSelection: true as const } : {}),
+         id: command.messageId,
+         threadId: command.threadId,
+@@ -9851,6 +9965,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+       ...(command.senderThreadId === undefined ? {} : { senderThreadId: command.senderThreadId }),
+       ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
+       ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
++      ...(command.holdWhileSnoozedOrSettled === true
++        ? { holdWhileSnoozedOrSettled: true as const }
++        : {}),
+       id: command.messageId,
+       threadId: command.threadId,
+       runId,
+@@ -12634,6 +12751,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+       ...(queuedMessage.idleCompaction === undefined
+         ? {}
+         : { idleCompaction: queuedMessage.idleCompaction }),
++      ...(queuedMessage.holdWhileSnoozedOrSettled === true
++        ? { holdWhileSnoozedOrSettled: true as const }
++        : {}),
+       forceRestart: false,
+     });
+   });
+@@ -13468,7 +13588,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         runId: run.id,
+         providerInstanceId: run.providerInstanceId,
+         occurredAt: now,
+-        payload: { ...run, queueHeld: false },
++        payload: releasedQueuedRun(run),
+       });
+     }
+   });
+@@ -16778,7 +16898,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+             runId: run.id,
+             providerInstanceId: run.providerInstanceId,
+             occurredAt: now,
+-            payload: { ...run, queueHeld: false },
++            payload: releasedQueuedRun(run),
+           });
+         }
+         if (queued.length === 0) {
+@@ -16794,6 +16914,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         }
+         break;
+       }
++      case "queue.wake": {
++        const thread = yield* projectionStore
++          .getThread(command.threadId)
++          .pipe(mapDispatchError(command));
++        const now = yield* DateTime.now;
++        if (
++          thread.deletedAt === null &&
++          (yield* releaseHoldsOfAwakeThread(command, events, thread, now))
++        ) {
++          break;
++        }
++        yield* emit(
++          events,
++          command,
++        )({
++          type: "thread.metadata-updated",
++          threadId: command.threadId,
++          occurredAt: now,
++          payload: thread,
++        });
++        break;
++      }
+       case "queued-run.reorder":
+         yield* dispatchQueuedRunReorder(command, events);
+         break;
+@@ -16911,6 +17053,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+           }),
+       ),
+     );
++    if (command.type === "queue.wake") {
++      yield* mapDispatchError(command)(startNextQueuedRun(command.threadId));
++    }
+     if (command.type === "queue.resume" || command.type === "queued-run.start") {
+       yield* mapDispatchError(command)(
+         startNextQueuedRun(command.threadId, {
+@@ -17166,6 +17311,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         commandThreadId: commandThreadId(command),
+       });
+     }
++    if (
++      command.type === "queue.wake" ||
++      ((command.type === "thread.unsnooze" ||
++        command.type === "thread.unsettle" ||
++        command.type === "thread.pin") &&
++        committed.storedEvents.some(({ event }) => event.type === "run.updated"))
++    ) {
++      yield* mapDispatchError(command)(startNextQueuedRun(command.threadId));
++    }
+     if (
+       command.type === "queue.resume" ||
+       command.type === "queued-run.start" ||
+diff --git a/apps/server/src/orchestration-v2/ProjectionStore.ts b/apps/server/src/orchestration-v2/ProjectionStore.ts
+index a04f29c378a58ce2bc4b3aee20f15fb1bbb98d5d..878f81905663831d39ff31c26bc67566319361ce 100644
+--- a/apps/server/src/orchestration-v2/ProjectionStore.ts
++++ b/apps/server/src/orchestration-v2/ProjectionStore.ts
+@@ -120,6 +120,7 @@ import {
+ } from "./deferredCommandMessage.ts";
+ import { readableSearchText } from "./messageSearchIndex.ts";
+ import { LINKED_QUESTIONS_SET_RECEIPT_TYPES } from "./linkedQuestionsOff.ts";
++import { isHeldWhileResting } from "./restHold.ts";
+ import {
+   isFoldableWorkItem,
+   isThreadHistoryUserTurn,
+@@ -221,6 +222,12 @@ export type ProjectionLimitRecoveryCandidate = Pick<
+   | "snoozedUntil"
+ >;
+ 
++export interface ProjectionRestHeldQueue {
++  readonly threadId: ThreadId;
++  readonly runId: RunId;
++  readonly snoozedUntilMs: number | null;
++}
++
+ export interface LinkedQuestionCandidate extends LinkedQuestionsThread {
+   readonly threadId: ThreadId;
+   readonly projectId: ProjectId;
+@@ -728,6 +735,10 @@ export interface ProjectionStoreV2Shape {
+   readonly getLimitRecoveryWakeAt: (
+     now: DateTime.Utc,
+   ) => Effect.Effect<number | null, ProjectionStoreV2Error>;
++  readonly getRestHeldQueues: () => Effect.Effect<
++    ReadonlyArray<ProjectionRestHeldQueue>,
++    ProjectionStoreV2Error
++  >;
+   readonly getSettlementCandidates: (
+     threadId?: ThreadId,
+   ) => Effect.Effect<ReadonlyArray<ProjectionSettlementCandidate>, ProjectionStoreV2Error>;
+@@ -1998,7 +2009,10 @@ export function threadShellFromProjection(
+       pendingRuntimeRequest = waitingCard;
+     }
+   }
+-  const latestUserMessage = userMessages[0] ?? null;
++  const restHeldRunIds = new Set(projection.runs.filter(isHeldWhileResting).map((run) => run.id));
++  const latestUserMessage =
++    userMessages.find((message) => message.runId === null || !restHeldRunIds.has(message.runId)) ??
++    null;
+   const pendingBackgroundTasks = derivePendingBackgroundWork({
+     latestRun,
+     providerThreads: projection.providerThreads,
+@@ -5392,6 +5406,50 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
+       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+     );
+ 
++    const getRestHeldQueues = Effect.fn("ProjectionStore.getRestHeldQueues")(
++      function* () {
++        const rows = yield* sql<{
++          readonly thread_id: string;
++          readonly run_id: string;
++          readonly snoozed_until: string | null;
++        }>`
++          SELECT r.thread_id, r.run_id,
++            json_extract(t.payload_json, '$.snoozedUntil') AS snoozed_until
++          FROM orchestration_v2_projection_runs AS r
++          JOIN orchestration_v2_projection_threads AS t ON t.thread_id = r.thread_id
++          WHERE r.status = 'queued'
++            AND json_extract(r.payload_json, '$.queueHeld') IS 1
++            AND json_extract(r.payload_json, '$.heldWhileSnoozedOrSettled') IS 1
++            AND t.archived_at IS NULL
++            AND t.deleted_at IS NULL
++            AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
++            AND NOT (
++              json_extract(t.payload_json, '$.worktreePath') IS NULL
++              AND EXISTS (
++                SELECT 1 FROM orchestration_v2_projection_runs AS f
++                WHERE f.thread_id = r.thread_id
++                  AND f.status IN ('failed', 'interrupted')
++                  AND json_extract(f.payload_json, '$.startedAt') IS NULL
++                  AND json_extract(f.payload_json, '$.workspacePreparation.type') = 'worktree'
++              )
++            )
++          ORDER BY r.thread_id, r.ordinal
++        `;
++        const queues = new Map<string, ProjectionRestHeldQueue>();
++        for (const row of rows) {
++          if (queues.has(row.thread_id)) continue;
++          const snoozedUntilMs = row.snoozed_until === null ? NaN : Date.parse(row.snoozed_until);
++          queues.set(row.thread_id, {
++            threadId: ThreadId.make(row.thread_id),
++            runId: RunId.make(row.run_id),
++            snoozedUntilMs: Number.isFinite(snoozedUntilMs) ? snoozedUntilMs : null,
++          });
++        }
++        return [...queues.values()];
++      },
++      Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
++    );
++
+     const getRecoveryThreadIds = Effect.fn("ProjectionStore.getRecoveryThreadIds")(
+       function* (
+         kind: ProjectionRecoveryKind,
+@@ -8640,6 +8698,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
+         )
+       )`;
+     };
++    const isRestHeldMessage = (alias: string) =>
++      sql`EXISTS (
++        SELECT 1 FROM orchestration_v2_projection_runs held
++        WHERE held.run_id = ${sql.literal(`${alias}.run_id`)}
++          AND held.status = 'queued'
++          AND json_extract(held.payload_json, '$.queueHeld') IS 1
++          AND json_extract(held.payload_json, '$.heldWhileSnoozedOrSettled') IS 1
++      )`;
+     // Mirrors isSilentRunForShell.
+     const isSilentShellRun = (alias: string) => {
+       const run = sql.literal(alias);
+@@ -8864,6 +8930,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
+                 WHERE message.thread_id = t.thread_id
+                   AND message.role = 'user'
+                   AND NOT ${isIdleCompactionMessage("message")}
++                  AND NOT ${isRestHeldMessage("message")}
+                 ORDER BY message.updated_at DESC, message.message_id DESC
+                 LIMIT 1
+               ) AS latest_user_message_at,
+@@ -9206,6 +9273,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
+                 FROM orchestration_v2_projection_messages message
+                 WHERE message.thread_id = t.thread_id AND message.role = 'user'
+                   AND NOT ${isIdleCompactionMessage("message")}
++                  AND NOT ${isRestHeldMessage("message")}
+                 ORDER BY message.updated_at DESC, message.message_id DESC
+                 LIMIT 1
+               ) AS latest_user_message_at,
+@@ -10460,6 +10528,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
+       getProviderControlContext: readOnReader(getProviderControlContext),
+       getLimitRecoveryCandidates: readOnReader(getLimitRecoveryCandidates),
+       getLimitRecoveryWakeAt: readOnReader(getLimitRecoveryWakeAt),
++      getRestHeldQueues: readOnReader(getRestHeldQueues),
+       getRecoveryThreadIds: readOnReader(getRecoveryThreadIds),
+       getUnreadableThreadIds: readOnReader(getUnreadableThreadIds),
+       getThreadSnapshot: readOnReader(getThreadSnapshot),
+diff --git a/apps/server/src/orchestration-v2/ProviderTurnControlService.test.ts b/apps/server/src/orchestration-v2/ProviderTurnControlService.test.ts
+index 6c8a9a33f99bb92ff0444836a2008f4e92650bc9..73cb174f57c7ddfa82b5dacd3f7ad4c55add4922 100644
+--- a/apps/server/src/orchestration-v2/ProviderTurnControlService.test.ts
++++ b/apps/server/src/orchestration-v2/ProviderTurnControlService.test.ts
+@@ -135,6 +135,7 @@ function layerProjectionStore(
+       apply: () => Effect.void,
+       getLimitRecoveryCandidates: () => Effect.die("unused getLimitRecoveryCandidates"),
+       getLimitRecoveryWakeAt: () => Effect.die("unused getLimitRecoveryWakeAt"),
++      getRestHeldQueues: () => Effect.die("unused getRestHeldQueues"),
+       getOpenRemoteDelegatedTasks: Effect.die("unused getOpenRemoteDelegatedTasks"),
+       getAgentAwarenessSnapshot: () => Effect.die("unused awareness snapshot"),
+       getShellSnapshot: () => Effect.die("unused getShellSnapshot"),
+diff --git a/apps/server/src/orchestration-v2/RestHeldMessages.test.ts b/apps/server/src/orchestration-v2/RestHeldMessages.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0ecefb625a6456ab0a23b4f2e9f95ed1c605c4c1
+--- /dev/null
++++ b/apps/server/src/orchestration-v2/RestHeldMessages.test.ts
+@@ -0,0 +1,630 @@
++import { assert, it } from "@effect/vitest";
++import {
++  CommandId,
++  MessageId,
++  type OrchestrationV2Command,
++  type OrchestrationV2Run,
++  ProjectId,
++  ProviderDriverKind,
++  ProviderInstanceId,
++  ScheduledTaskId,
++  ThreadId,
++} from "@t3tools/contracts";
++import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
++import * as DateTime from "effect/DateTime";
++import * as Effect from "effect/Effect";
++import * as Layer from "effect/Layer";
++import * as TestClock from "effect/testing/TestClock";
++import * as SqlitePersistence from "../persistence/Sqlite.ts";
++import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
++import * as EffectOutbox from "./EffectOutbox.ts";
++import * as Orchestrator from "./Orchestrator.ts";
++import * as ProjectionStore from "./ProjectionStore.ts";
++import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
++import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
++import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
++
++const instanceId = ProviderInstanceId.make("codex");
++const modelSelection = { instanceId, model: "gpt-5.1-codex" };
++const adapter = {
++  instanceId,
++  driver: ProviderDriverKind.make("codex"),
++  getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
++  planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
++  openSession: () => Effect.die("No provider process needed"),
++} as ProviderAdapter.ProviderAdapterV2["Service"];
++const layerDatabase = SqlitePersistence.layerMemory;
++const layerTest = Layer.mergeAll(
++  layerDatabase,
++  ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest), Layer.provide(layerDatabase)),
++  EffectOutbox.layer.pipe(Layer.provide(layerDatabase)),
++  ProviderReplayHarness.layerWithRegistry(
++    { name: "rest-held" },
++    ProviderAdapterRegistry.layerFromAdapters([adapter]),
++    { databaseLayer: layerDatabase, runEffectWorker: false },
++  ),
++);
++
++type MessageDispatch = Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>;
++
++const restingThread = Effect.fn("test.restingThread")(function* (
++  name: string,
++  rest: "snoozed" | "settled",
++  options: { readonly turnRunning?: boolean } = {},
++) {
++  const orchestrator = yield* Orchestrator.OrchestratorV2;
++  const projections = yield* ProjectionStore.ProjectionStoreV2;
++  const threadId = ThreadId.make(`thread:${name}`);
++  yield* orchestrator.dispatch({
++    type: "thread.create",
++    commandId: CommandId.make(`create-${name}`),
++    threadId,
++    projectId: ProjectId.make(`project:${name}`),
++    title: name,
++    modelSelection,
++    runtimeMode: "full-access",
++    interactionMode: "default",
++    branch: null,
++    worktreePath: null,
++    createdBy: "user",
++    creationSource: "web",
++  });
++  yield* orchestrator.dispatch({
++    type: "message.dispatch",
++    commandId: CommandId.make(`first-${name}`),
++    threadId,
++    messageId: MessageId.make(`first-${name}`),
++    text: "First turn",
++    attachments: [],
++    dispatchMode: { type: "start_immediately" },
++    createdBy: "user",
++    creationSource: "web",
++  });
++  if (options.turnRunning !== true) {
++    yield* orchestrator.dispatch({
++      type: "run.interrupt",
++      commandId: CommandId.make(`interrupt-${name}`),
++      threadId,
++      runId: (yield* projections.getThreadProjection(threadId)).runs[0]!.id,
++    });
++  }
++  yield* TestClock.adjust("1 second");
++  const snoozedUntil = DateTime.add(yield* DateTime.now, { minutes: 30 });
++  yield* orchestrator.dispatch(
++    rest === "snoozed"
++      ? {
++          type: "thread.snooze",
++          commandId: CommandId.make(`snooze-${name}`),
++          threadId,
++          snoozedUntil: DateTime.formatIso(snoozedUntil),
++        }
++      : { type: "thread.settle", commandId: CommandId.make(`settle-${name}`), threadId },
++  );
++  return { threadId, snoozedUntil };
++});
++
++const send = Effect.fn("test.send")(function* (
++  threadId: ThreadId,
++  id: string,
++  overrides: Partial<MessageDispatch> = {},
++) {
++  const orchestrator = yield* Orchestrator.OrchestratorV2;
++  return yield* orchestrator.dispatch({
++    type: "message.dispatch",
++    commandId: CommandId.make(id),
++    threadId,
++    messageId: MessageId.make(id),
++    text: id,
++    attachments: [],
++    dispatchMode: { type: "start_immediately" },
++    createdBy: "agent",
++    creationSource: "mcp",
++    ...overrides,
++  } as MessageDispatch);
++});
++
++const agentSend = (threadId: ThreadId, id: string) =>
++  send(threadId, id, { holdWhileSnoozedOrSettled: true });
++
++const runFor = Effect.fn("test.runFor")(function* (threadId: ThreadId, messageId: string) {
++  const projections = yield* ProjectionStore.ProjectionStoreV2;
++  const run = (yield* projections.getThreadProjection(threadId)).runs.find(
++    (candidate) => candidate.userMessageId === MessageId.make(messageId),
++  );
++  assert.ok(run);
++  return run;
++});
++
++const assertRestHeld = (run: OrchestrationV2Run) => {
++  assert.equal(run.status, "queued");
++  assert.isTrue(run.queueHeld);
++  assert.isTrue(run.heldWhileSnoozedOrSettled);
++};
++
++const assertReleased = (run: OrchestrationV2Run) => {
++  assert.notEqual(run.queueHeld, true);
++  assert.isUndefined(run.heldWhileSnoozedOrSettled);
++};
++
++it.effect("holds an agent message to a snoozed thread without waking it", () =>
++  Effect.gen(function* () {
++    const projections = yield* ProjectionStore.ProjectionStoreV2;
++    const { threadId, snoozedUntil } = yield* restingThread("held-snoozed", "snoozed");
++    yield* agentSend(threadId, "agent-note");
++    assertRestHeld(yield* runFor(threadId, "agent-note"));
++    const thread = yield* projections.getThread(threadId);
++    assert.deepEqual(thread.snoozedUntil, snoozedUntil);
++    assert.isFalse(
++      (yield* projections.getThreadProjection(threadId)).runs.some(
++        (run) => run.status === "starting" || run.status === "running",
++      ),
++    );
++    assert.deepEqual(yield* projections.getRestHeldQueues(), [
++      {
++        threadId,
++        runId: (yield* runFor(threadId, "agent-note")).id,
++        snoozedUntilMs: DateTime.toEpochMillis(snoozedUntil),
++      },
++    ]);
++  }).pipe(Effect.provide(layerTest)),
++);
++
++it.effect("holds an agent message to a settled thread without unsettling it", () =>
++  Effect.gen(function* () {
++    const projections = yield* ProjectionStore.ProjectionStoreV2;
++    const { threadId } = yield* restingThread("held-settled", "settled");
++    yield* agentSend(threadId, "agent-note");
++    assertRestHeld(yield* runFor(threadId, "agent-note"));
++    assert.equal((yield* projections.getThread(threadId)).settledOverride, "settled");
++    assert.deepEqual(yield* projections.getRestHeldQueues(), []);
++  }).pipe(Effect.provide(layerTest)),
++);
++
++it.effect("delivers a held message after the owner's next message", () =>
++  Effect.gen(function* () {
++    const { threadId } = yield* restingThread("owner-wakes", "snoozed");
++    yield* agentSend(threadId, "agent-note");
++    yield* send(threadId, "owner-message", { createdBy: "user", creationSource: "web" });
++    const owner = yield* runFor(threadId, "owner-message");
++    const note = yield* runFor(threadId, "agent-note");
++    assert.equal(owner.status, "starting");
++    assert.equal(note.status, "queued");
++    assertReleased(note);
++  }).pipe(Effect.provide(layerTest)),
++);
++
++it.effect("delivers a held message after a scheduled run", () =>
++  Effect.gen(function* () {
++    const projections = yield* ProjectionStore.ProjectionStoreV2;
++    const { threadId } = yield* restingThread("schedule-wakes", "settled");
++    yield* agentSend(threadId, "agent-note");
++    yield* send(threadId, "scheduled", {
++      createdBy: "user",
++      creationSource: "web",
++      scheduledTaskId: ScheduledTaskId.make("scheduled-task:wake"),
++      dispatchMode: { type: "queue_after_active" },
++      explicitQueue: true,
++    });
++    const scheduled = yield* runFor(threadId, "scheduled");
++    const note = yield* runFor(threadId, "agent-note");
++    assert.equal(scheduled.status, "starting");
++    assert.equal(note.status, "queued");
++    assertReleased(note);
++    assert.isNull((yield* projections.getThread(threadId)).settledOverride);
++  }).pipe(Effect.provide(layerTest)),
++);
++
++it.effect.each(["thread.unsnooze", "thread.unsettle"] as const)(
++  "starts a held message when the owner runs %s",
++  (type) =>
++    Effect.gen(function* () {
++      const orchestrator = yield* Orchestrator.OrchestratorV2;
++      const { threadId } = yield* restingThread(
++        `wake-${type}`,
++        type === "thread.unsnooze" ? "snoozed" : "settled",
++      );
++      yield* agentSend(threadId, "agent-note");
++      yield* orchestrator.dispatch({
++        type,
++        commandId: CommandId.make(`wake-${type}`),
++        threadId,
++        reason: "user",
++      });
++      const note = yield* runFor(threadId, "agent-note");
++      assert.equal(note.status, "starting");
++      assertReleased(note);
++    }).pipe(Effect.provide(layerTest)),
++);
++
++it.effect("starts a held message once the snooze expires", () =>
++  Effect.gen(function* () {
++    const orchestrator = yield* Orchestrator.OrchestratorV2;
++    const projections = yield* ProjectionStore.ProjectionStoreV2;
++    const { threadId } = yield* restingThread("snooze-expires", "snoozed");
++    yield* agentSend(threadId, "agent-note");
++    const wake = {
++      type: "queue.wake" as const,
++      commandId: CommandId.make("wake-early"),
++      threadId,
++    };
++    yield* orchestrator.dispatch(wake);
++    assertRestHeld(yield* runFor(threadId, "agent-note"));
++
++    yield* TestClock.adjust("31 minutes");
++    yield* orchestrator.dispatch({ ...wake, commandId: CommandId.make("wake-expired") });
++    const note = yield* runFor(threadId, "agent-note");
++    assert.equal(note.status, "starting");
++    assertReleased(note);
++    assert.deepEqual(yield* projections.getRestHeldQueues(), []);
++  }).pipe(Effect.provide(layerTest)),
++);
++
++it.effect("keeps the old behaviour for owner and family sends", () =>
++  Effect.gen(function* () {
++    const projections = yield* ProjectionStore.ProjectionStoreV2;
++    const owner = yield* restingThread("owner-unchanged", "snoozed");
++    yield* send(owner.threadId, "owner-message", { createdBy: "user", creationSource: "web" });
++    assert.equal((yield* runFor(owner.threadId, "owner-message")).status, "starting");
++    assert.isNull((yield* projections.getThread(owner.threadId)).snoozedUntil);
++
++    const family = yield* restingThread("family-unchanged", "settled");
++    yield* send(family.threadId, "parent-message");
++    assert.equal((yield* runFor(family.threadId, "parent-message")).status, "starting");
++    assert.isNull((yield* projections.getThread(family.threadId)).settledOverride);
++  }).pipe(Effect.provide(layerTest)),
++);
++
++const createThread = Effect.fn("test.createThread")(function* (name: string) {
++  const orchestrator = yield* Orchestrator.OrchestratorV2;
++  const threadId = ThreadId.make(`thread:${name}`);
++  yield* orchestrator.dispatch({
++    type: "thread.create",
++    commandId: CommandId.make(`create-${name}`),
++    threadId,
++    projectId: ProjectId.make(`project:${name}`),
++    title: name,
++    modelSelection,
++    runtimeMode: "full-access",
++    interactionMode: "default",
++    branch: null,
++    worktreePath: null,
++    createdBy: "user",
++    creationSource: "web",
++  });
++  return threadId;
++});
++
++const runsFor = Effect.fn("test.runsFor")(function* (threadId: ThreadId, messageId: string) {
++  const projections = yield* ProjectionStore.ProjectionStoreV2;
++  return (yield* projections.getThreadProjection(threadId)).runs.filter(
++    (candidate) => candidate.userMessageId === MessageId.make(messageId),
++  );
++});
++
++it.effect("holds a message to a settled thread that never ran until it is unsettled", () =>
++  Effect.gen(function* () {
++    const orchestrator = yield* Orchestrator.OrchestratorV2;
++    const threadId = yield* createThread("never-ran");
++    yield* orchestrator.dispatch({
++      type: "thread.settle",
++      commandId: CommandId.make("settle-never-ran"),
++      threadId,
++    });
++    yield* agentSend(threadId, "agent-note");
++    assertRestHeld(yield* runFor(threadId, "agent-note"));
++
++    yield* orchestrator.dispatch({
++      type: "thread.unsettle",
++      commandId: CommandId.make("unsettle-never-ran"),
++      threadId,
++      reason: "user",
++    });
++    const note = yield* runFor(threadId, "agent-note");
++    assert.equal(note.status, "starting");
++    assertReleased(note);
++  }).pipe(Effect.provide(layerTest)),
++);
++
++it.effect("holds a /goal message to an idle snoozed thread", () =>
++  Effect.gen(function* () {
++    const projections = yield* ProjectionStore.ProjectionStoreV2;
++    const { threadId, snoozedUntil } = yield* restingThread("goal-held", "snoozed");
++    yield* send(threadId, "agent-goal", {
++      holdWhileSnoozedOrSettled: true,
++      text: "/goal ship the release",
++    });
++    assertRestHeld(yield* runFor(threadId, "agent-goal"));
++    assert.deepEqual((yield* projections.getThread(threadId)).snoozedUntil, snoozedUntil);
++  }).pipe(Effect.provide(layerTest)),
++);
++
++it.effect("holds a message sent during a running turn until the snooze ends", () =>
++  Effect.gen(function* () {
++    const orchestrator = yield* Orchestrator.OrchestratorV2;
++    const projections = yield* ProjectionStore.ProjectionStoreV2;
++    const { threadId, snoozedUntil } = yield* restingThread("queue-running", "snoozed", {
++      turnRunning: true,
++    });
++    const firstRun = yield* runFor(threadId, "first-queue-running");
++    yield* send(threadId, "agent-queued", {
++      holdWhileSnoozedOrSettled: true,
++      dispatchMode: { type: "queue_after_active" },
++      explicitQueue: true,
++    });
++    yield* send(threadId, "agent-restart", {
++      holdWhileSnoozedOrSettled: true,
++      deliveryIntent: "restart",
++    });
++    assertRestHeld(yield* runFor(threadId, "agent-queued"));
++    assertRestHeld(yield* runFor(threadId, "agent-restart"));
++    assert.equal((yield* runFor(threadId, "first-queue-running")).status, firstRun.status);
++
++    yield* orchestrator.dispatch({
++      type: "run.interrupt",
++      commandId: CommandId.make("queue-running-interrupt"),
++      threadId,
++      runId: firstRun.id,
++    });
++    assertRestHeld(yield* runFor(threadId, "agent-queued"));
++    assertRestHeld(yield* runFor(threadId, "agent-restart"));
++    assert.deepEqual((yield* projections.getThread(threadId)).snoozedUntil, snoozedUntil);
++
++    yield* TestClock.adjust("31 minutes");
++    for (const id of ["queue-running-wake", "queue-running-wake-again"]) {
++      yield* orchestrator.dispatch({ type: "queue.wake", commandId: CommandId.make(id), threadId });
++    }
++    const runs = yield* runsFor(threadId, "agent-queued");
++    assert.lengthOf(runs, 1);
++    assert.equal(runs[0]!.status, "starting");
++    assertReleased(runs[0]!);
++  }).pipe(Effect.provide(layerTest)),
++);
++
++it.effect("keeps a requeued steer of a resting thread held", () =>
++  Effect.gen(function* () {
++    const projections = yield* ProjectionStore.ProjectionStoreV2;
++    const { threadId, snoozedUntil } = yield* restingThread("steer-requeue", "snoozed", {
++      turnRunning: true,
++    });
++    const firstRun = yield* runFor(threadId, "first-steer-requeue");
++    yield* agentSend(threadId, "agent-note");
++    const message = (yield* projections.getThreadProjection(threadId)).messages.find(
++      (candidate) => candidate.id === MessageId.make("agent-note"),
++    );
++    assert.isTrue(message?.holdWhileSnoozedOrSettled);
++
++    yield* send(threadId, "first-steer-requeue", {
++      commandId: CommandId.make("steer-requeue-follow-up"),
++      text: "First turn",
++      createdBy: "user",
++      creationSource: "web",
++      holdWhileSnoozedOrSettled: message?.holdWhileSnoozedOrSettled,
++      steerFollowUpOfRunId: firstRun.id,
++      dispatchMode: { type: "queue_after_active" },
++    });
++    const requeued = (yield* runsFor(threadId, "first-steer-requeue")).find(
++      (run) => run.id !== firstRun.id,
++    );
++    assert.ok(requeued);
++    assertRestHeld(requeued);
++    assert.deepEqual((yield* projections.getThread(threadId)).snoozedUntil, snoozedUntil);
++  }).pipe(Effect.provide(layerTest)),
++);
++
++it.effect("leaves a held message out of the thread's latest user message", () =>
++  Effect.gen(function* () {
++    const projections = yield* ProjectionStore.ProjectionStoreV2;
++    const { threadId } = yield* restingThread("latest-message", "snoozed");
++    const first = (yield* projections.getThreadProjection(threadId)).messages.find(
++      (candidate) => candidate.id === MessageId.make("first-latest-message"),
++    );
++    assert.ok(first);
++    yield* TestClock.adjust("1 second");
++    yield* agentSend(threadId, "agent-note");
++    assertRestHeld(yield* runFor(threadId, "agent-note"));
++
++    const projection = yield* projections.getThreadProjection(threadId);
++    assert.deepEqual(
++      ProjectionStore.threadShellFromProjection(projection).latestUserMessageAt,
++      first.updatedAt,
++    );
++    assert.deepEqual(
++      (yield* projections.getThreadShell(threadId))?.latestUserMessageAt,
++      first.updatedAt,
++    );
++    const [candidate] = yield* projections.getSettlementCandidates(threadId);
++    assert.deepEqual(candidate?.latestUserMessageAt, first.updatedAt);
++  }).pipe(Effect.provide(layerTest)),
++);
++
++it.effect("decides the rest when the message is dispatched, not when it was sent", () =>
++  Effect.gen(function* () {
++    const orchestrator = yield* Orchestrator.OrchestratorV2;
++    const projections = yield* ProjectionStore.ProjectionStoreV2;
++
++    const snoozedMeanwhile = yield* createThread("snoozed-meanwhile");
++    yield* orchestrator.dispatch({
++      type: "thread.snooze",
++      commandId: CommandId.make("snooze-meanwhile"),
++      threadId: snoozedMeanwhile,
++      snoozedUntil: DateTime.formatIso(DateTime.add(yield* DateTime.now, { minutes: 30 })),
++    });
++    yield* agentSend(snoozedMeanwhile, "note-snoozed-meanwhile");
++    assertRestHeld(yield* runFor(snoozedMeanwhile, "note-snoozed-meanwhile"));
++
++    const wokenMeanwhile = yield* restingThread("woken-meanwhile", "snoozed");
++    yield* orchestrator.dispatch({
++      type: "thread.unsnooze",
++      commandId: CommandId.make("unsnooze-meanwhile"),
++      threadId: wokenMeanwhile.threadId,
++      reason: "user",
++    });
++    yield* agentSend(wokenMeanwhile.threadId, "note-woken-meanwhile");
++    const delivered = yield* runFor(wokenMeanwhile.threadId, "note-woken-meanwhile");
++    assert.equal(delivered.status, "starting");
++    assertReleased(delivered);
++
++    const expired = yield* restingThread("snooze-expired", "snoozed");
++    yield* TestClock.adjust("31 minutes");
++    yield* agentSend(expired.threadId, "note-snooze-expired");
++    assert.equal((yield* runFor(expired.threadId, "note-snooze-expired")).status, "starting");
++    assert.isNull((yield* projections.getThread(expired.threadId)).snoozedUntil);
++  }).pipe(Effect.provide(layerTest)),
++);
++
++it.effect(
++  "keeps a held message when the snoozed thread is settled and starts it once on unsettle",
++  () =>
++    Effect.gen(function* () {
++      const orchestrator = yield* Orchestrator.OrchestratorV2;
++      const projections = yield* ProjectionStore.ProjectionStoreV2;
++      const { threadId } = yield* restingThread("settle-keeps", "snoozed");
++      yield* agentSend(threadId, "agent-note");
++      yield* orchestrator.dispatch({
++        type: "thread.settle",
++        commandId: CommandId.make("settle-keeps-settle"),
++        threadId,
++      });
++      assert.equal((yield* projections.getThread(threadId)).settledOverride, "settled");
++      assertRestHeld(yield* runFor(threadId, "agent-note"));
++
++      yield* orchestrator.dispatch({
++        type: "thread.unsettle",
++        commandId: CommandId.make("settle-keeps-unsettle"),
++        threadId,
++        reason: "user",
++      });
++      yield* orchestrator.dispatch({
++        type: "thread.unsnooze",
++        commandId: CommandId.make("settle-keeps-unsnooze"),
++        threadId,
++        reason: "user",
++      });
++      const runs = yield* runsFor(threadId, "agent-note");
++      assert.lengthOf(runs, 1);
++      assert.equal(runs[0]!.status, "starting");
++      assertReleased(runs[0]!);
++    }).pipe(Effect.provide(layerTest)),
++);
++
++it.effect("snoozes a thread with a held message again to a later time", () =>
++  Effect.gen(function* () {
++    const orchestrator = yield* Orchestrator.OrchestratorV2;
++    const projections = yield* ProjectionStore.ProjectionStoreV2;
++    const { threadId, snoozedUntil } = yield* restingThread("resnooze", "snoozed");
++    yield* agentSend(threadId, "agent-note");
++    const later = DateTime.add(snoozedUntil, { hours: 2 });
++    yield* orchestrator.dispatch({
++      type: "thread.snooze",
++      commandId: CommandId.make("resnooze-later"),
++      threadId,
++      snoozedUntil: DateTime.formatIso(later),
++    });
++    const note = yield* runFor(threadId, "agent-note");
++    assertRestHeld(note);
++    assert.deepEqual((yield* projections.getThread(threadId)).snoozedUntil, later);
++    assert.deepEqual(yield* projections.getRestHeldQueues(), [
++      { threadId, runId: note.id, snoozedUntilMs: DateTime.toEpochMillis(later) },
++    ]);
++  }).pipe(Effect.provide(layerTest)),
++);
++
++it.effect("keeps a held message waiting for a worktree after the snooze ends", () =>
++  Effect.gen(function* () {
++    const orchestrator = yield* Orchestrator.OrchestratorV2;
++    const projections = yield* ProjectionStore.ProjectionStoreV2;
++    const threadId = yield* createThread("worktree-failed");
++    yield* send(threadId, "first", {
++      createdBy: "user",
++      creationSource: "web",
++      dispatchMode: {
++        type: "defer_start",
++        workspaceStrategy: { type: "worktree", baseRef: "main" },
++      },
++    });
++    yield* orchestrator.dispatch({
++      type: "prepared-run.fail",
++      commandId: CommandId.make("worktree-failed-fail"),
++      threadId,
++      runId: (yield* runFor(threadId, "first")).id,
++      failure: {
++        class: "validation_error",
++        message: "Worktree setup failed",
++        code: null,
++        retryable: false,
++      },
++    });
++    yield* orchestrator.dispatch({
++      type: "thread.snooze",
++      commandId: CommandId.make("worktree-failed-snooze"),
++      threadId,
++      snoozedUntil: DateTime.formatIso(DateTime.add(yield* DateTime.now, { minutes: 30 })),
++    });
++    yield* agentSend(threadId, "agent-note");
++    assertRestHeld(yield* runFor(threadId, "agent-note"));
++
++    yield* TestClock.adjust("31 minutes");
++    assert.deepEqual(yield* projections.getRestHeldQueues(), []);
++    yield* orchestrator.dispatch({
++      type: "queue.wake",
++      commandId: CommandId.make("worktree-failed-wake"),
++      threadId,
++    });
++    const note = yield* runFor(threadId, "agent-note");
++    assertRestHeld(note);
++
++    yield* orchestrator.dispatch({
++      type: "thread.metadata.update",
++      commandId: CommandId.make("worktree-failed-bound"),
++      threadId,
++      worktreePath: process.cwd(),
++    });
++    const [queue] = yield* projections.getRestHeldQueues();
++    assert.equal(queue?.runId, note.id);
++    yield* orchestrator.dispatch({
++      type: "queue.wake",
++      commandId: CommandId.make("worktree-failed-wake-bound"),
++      threadId,
++    });
++    assert.equal((yield* runFor(threadId, "agent-note")).status, "starting");
++  }).pipe(Effect.provide(layerTest)),
++);
++
++it.effect("delivers a held message exactly once across replays and repeated wakes", () =>
++  Effect.gen(function* () {
++    const orchestrator = yield* Orchestrator.OrchestratorV2;
++    const { threadId } = yield* restingThread("delivered-once", "snoozed");
++    yield* agentSend(threadId, "agent-note");
++    yield* send(threadId, "owner-message", { createdBy: "user", creationSource: "web" });
++    yield* orchestrator.dispatch({
++      type: "run.interrupt",
++      commandId: CommandId.make("delivered-once-interrupt"),
++      threadId,
++      runId: (yield* runFor(threadId, "owner-message")).id,
++    });
++    assert.equal((yield* runFor(threadId, "agent-note")).status, "queued");
++    yield* orchestrator.dispatch({
++      type: "queue.resume",
++      commandId: CommandId.make("delivered-once-resume"),
++      threadId,
++    });
++    const delivered = yield* runFor(threadId, "agent-note");
++    assert.equal(delivered.status, "starting");
++
++    yield* agentSend(threadId, "agent-note");
++    for (const id of ["delivered-once-wake", "delivered-once-wake", "delivered-once-wake-2"]) {
++      yield* orchestrator.dispatch({ type: "queue.wake", commandId: CommandId.make(id), threadId });
++    }
++    yield* TestClock.adjust("31 minutes");
++    yield* orchestrator.dispatch({
++      type: "queue.wake",
++      commandId: CommandId.make("delivered-once-wake-expired"),
++      threadId,
++    });
++    const runs = yield* runsFor(threadId, "agent-note");
++    assert.lengthOf(runs, 1);
++    assert.equal(runs[0]!.id, delivered.id);
++    assert.equal(runs[0]!.status, "starting");
++    assert.deepEqual(runs[0]!.startedAt, delivered.startedAt);
++  }).pipe(Effect.provide(layerTest)),
++);
+diff --git a/apps/server/src/orchestration-v2/RestHeldQueueWorker.test.ts b/apps/server/src/orchestration-v2/RestHeldQueueWorker.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..34ba87de45d6e2cd9a7508a2e489f447adc557ba
+--- /dev/null
++++ b/apps/server/src/orchestration-v2/RestHeldQueueWorker.test.ts
+@@ -0,0 +1,67 @@
++import { assert, it } from "@effect/vitest";
++import { type OrchestrationV2DomainEvent, RunId, ThreadId } from "@t3tools/contracts";
++import * as Effect from "effect/Effect";
++import * as Layer from "effect/Layer";
++import * as Option from "effect/Option";
++import * as Queue from "effect/Queue";
++import * as Stream from "effect/Stream";
++import * as TestClock from "effect/testing/TestClock";
++
++import * as Scheduler from "../scheduling/Scheduler.ts";
++import * as Orchestrator from "./Orchestrator.ts";
++import * as ProjectionStore from "./ProjectionStore.ts";
++import * as RestHeldQueueWorker from "./RestHeldQueueWorker.ts";
++
++it.effect("wakes an awake thread's held queue now and a snoozed one when the snooze ends", () =>
++  Effect.gen(function* () {
++    const startMs = Date.parse("2026-11-30T09:00:00.000Z");
++    yield* TestClock.setTime(startMs);
++    const awake: ProjectionStore.ProjectionRestHeldQueue = {
++      threadId: ThreadId.make("thread:awake"),
++      runId: RunId.make("run:awake"),
++      snoozedUntilMs: null,
++    };
++    const snoozed: ProjectionStore.ProjectionRestHeldQueue = {
++      threadId: ThreadId.make("thread:snoozed"),
++      runId: RunId.make("run:snoozed"),
++      snoozedUntilMs: startMs + 60_000,
++    };
++    let queues = [awake, snoozed];
++    const wakes = yield* Queue.unbounded<unknown>();
++    const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
++    const layer = RestHeldQueueWorker.layer.pipe(
++      Layer.provide(
++        Layer.mergeAll(
++          Scheduler.layer,
++          Layer.mock(ProjectionStore.ProjectionStoreV2)({
++            getRestHeldQueues: () => Effect.sync(() => queues),
++          }),
++          Layer.mock(Orchestrator.OrchestratorV2)({
++            streamDomainEvents: Stream.fromQueue(events),
++            dispatch: (command) =>
++              Effect.sync(() => {
++                queues = queues.filter(
++                  (queue) => !("threadId" in command && queue.threadId === command.threadId),
++                );
++              }).pipe(Effect.andThen(Queue.offer(wakes, command)), Effect.as({} as never)),
++          }),
++        ),
++      ),
++    );
++    yield* Effect.gen(function* () {
++      assert.deepEqual(yield* Queue.take(wakes), {
++        type: "queue.wake",
++        commandId: RestHeldQueueWorker.queueWakeCommandId(awake),
++        threadId: awake.threadId,
++      });
++      yield* TestClock.adjust("55 seconds");
++      assert.isTrue(Option.isNone(yield* Queue.poll(wakes)));
++      yield* TestClock.adjust("5 seconds");
++      assert.deepEqual(yield* Queue.take(wakes), {
++        type: "queue.wake",
++        commandId: RestHeldQueueWorker.queueWakeCommandId(snoozed),
++        threadId: snoozed.threadId,
++      });
++    }).pipe(Effect.provide(layer));
++  }),
++);
+diff --git a/apps/server/src/orchestration-v2/RestHeldQueueWorker.ts b/apps/server/src/orchestration-v2/RestHeldQueueWorker.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..4be73a076325bd268a42372d782ba773e6ae770e
+--- /dev/null
++++ b/apps/server/src/orchestration-v2/RestHeldQueueWorker.ts
+@@ -0,0 +1,68 @@
++import { CommandId, type OrchestrationV2DomainEvent } from "@t3tools/contracts";
++import * as DateTime from "effect/DateTime";
++import * as Effect from "effect/Effect";
++import * as Layer from "effect/Layer";
++import * as Stream from "effect/Stream";
++import { routineSpan } from "@t3tools/shared/observability";
++import * as DueHint from "../scheduling/DueHint.ts";
++import * as Scheduler from "../scheduling/Scheduler.ts";
++import { forkParked } from "../serverActivation.ts";
++import * as Orchestrator from "./Orchestrator.ts";
++import * as ProjectionStore from "./ProjectionStore.ts";
++
++// The snooze end is part of the id: a thread snoozed again before the wake landed gets a new one.
++export const queueWakeCommandId = (queue: ProjectionStore.ProjectionRestHeldQueue) =>
++  CommandId.make(`queue-wake:${queue.threadId}:${queue.runId}:${queue.snoozedUntilMs ?? "awake"}`);
++
++const affectsRestHeldQueues = (event: OrchestrationV2DomainEvent) =>
++  event.type.startsWith("thread.") || event.type === "run.created" || event.type === "run.updated";
++
++const makeSweep = Effect.gen(function* () {
++  const projections = yield* ProjectionStore.ProjectionStoreV2;
++  const orchestrator = yield* Orchestrator.OrchestratorV2;
++  const due = DueHint.make();
++  yield* forkParked(
++    Stream.runForEach(orchestrator.streamDomainEvents, (event) =>
++      affectsRestHeldQueues(event) ? due.invalidate : Effect.void,
++    ),
++  );
++  return Effect.fn("RestHeldQueueWorker.sweep", { attributes: routineSpan })(function* () {
++    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
++    if (yield* due.isIdle(nowMs)) return;
++    const readVersion = yield* due.version;
++    const queues = yield* projections.getRestHeldQueues();
++    let wakeAt = Infinity;
++    let acted = false;
++    for (const queue of queues) {
++      if (queue.snoozedUntilMs !== null && queue.snoozedUntilMs > nowMs) {
++        wakeAt = Math.min(wakeAt, queue.snoozedUntilMs);
++        continue;
++      }
++      acted = true;
++      yield* orchestrator
++        .dispatch({
++          type: "queue.wake",
++          commandId: queueWakeCommandId(queue),
++          threadId: queue.threadId,
++        })
++        .pipe(
++          Effect.catchCause((cause) =>
++            Effect.logWarning("orchestration-v2.rest-held-queue.wake-failed", {
++              threadId: queue.threadId,
++              cause,
++            }),
++          ),
++        );
++    }
++    if (acted) return;
++    yield* due.record(readVersion, wakeAt, nowMs);
++  });
++});
++
++export const layer = Layer.effectDiscard(
++  Effect.gen(function* () {
++    const sweep = yield* makeSweep;
++    const scheduler = yield* Scheduler.Scheduler;
++    yield* scheduler.register("rest-held-queue-wake", sweep());
++  }),
++);
+diff --git a/apps/server/src/orchestration-v2/RestHeldSteering.integration.test.ts b/apps/server/src/orchestration-v2/RestHeldSteering.integration.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..f203dcd8cbae33cc32ac2aaa11c544e193e1b608
+--- /dev/null
++++ b/apps/server/src/orchestration-v2/RestHeldSteering.integration.test.ts
+@@ -0,0 +1,543 @@
++import { assert, it } from "@effect/vitest";
++import {
++  CommandId,
++  MessageId,
++  ProjectId,
++  ProviderDriverKind,
++  ProviderInstanceId,
++  ProviderThreadId,
++  ProviderTurnId,
++  ThreadId,
++  type OrchestrationV2Command,
++  type OrchestrationV2DomainEvent,
++} from "@t3tools/contracts";
++import * as DateTime from "effect/DateTime";
++import * as Deferred from "effect/Deferred";
++import * as Effect from "effect/Effect";
++import * as Fiber from "effect/Fiber";
++import * as Queue from "effect/Queue";
++import * as Stream from "effect/Stream";
++import * as TestClock from "effect/testing/TestClock";
++import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
++import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
++import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
++import * as EffectWorker from "./EffectWorker.ts";
++import * as Orchestrator from "./Orchestrator.ts";
++import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
++import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
++
++const driver = ProviderDriverKind.make("codex");
++const instanceId = ProviderInstanceId.make("codex");
++const modelSelection = { instanceId, model: "test-model" };
++
++type MessageDispatch = Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>;
++
++interface ProviderOptions {
++  readonly supportsActiveSteering: boolean;
++  readonly steerEntered?: Deferred.Deferred<void>;
++  readonly steerRejected?: Deferred.Deferred<void>;
++}
++
++const withProvider = <A, E, R>(
++  name: string,
++  options: ProviderOptions,
++  body: (provider: {
++    readonly started: ReadonlyArray<ProviderAdapter.ProviderAdapterV2TurnInput>;
++    readonly interrupts: () => number;
++    readonly steers: () => number;
++    readonly events: Queue.Queue<ProviderAdapter.ProviderAdapterV2Event>;
++  }) => Effect.Effect<A, E, R>,
++) =>
++  Effect.gen(function* () {
++    const cwd = yield* checkpointWorkspace(`rest-held-${name}`);
++    const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
++    const started: Array<ProviderAdapter.ProviderAdapterV2TurnInput> = [];
++    let interrupts = 0;
++    let steers = 0;
++    const capabilities = {
++      ...CodexProviderCapabilitiesV2,
++      turns: {
++        ...CodexProviderCapabilitiesV2.turns,
++        supportsActiveSteering: options.supportsActiveSteering,
++      },
++    };
++    const adapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
++      instanceId,
++      driver,
++      getCapabilities: () => Effect.succeed(capabilities),
++      planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
++      openSession: (input) =>
++        Effect.gen(function* () {
++          const now = yield* DateTime.now;
++          return {
++            instanceId,
++            driver,
++            providerSessionId: input.providerSessionId,
++            providerSession: {
++              id: input.providerSessionId,
++              driver,
++              providerInstanceId: instanceId,
++              status: "ready",
++              cwd,
++              model: modelSelection.model,
++              capabilities,
++              createdAt: now,
++              updatedAt: now,
++              lastError: null,
++            },
++            events: Stream.fromQueue(events),
++            ensureThread: ({ threadId }) =>
++              Effect.succeed({
++                id: ProviderThreadId.make(`provider-thread:${threadId}`),
++                driver,
++                providerInstanceId: instanceId,
++                providerSessionId: input.providerSessionId,
++                appThreadId: threadId,
++                ownerNodeId: null,
++                nativeThreadRef: { driver, nativeId: "native-thread", strength: "strong" },
++                nativeConversationHeadRef: null,
++                status: "idle",
++                firstRunOrdinal: null,
++                lastRunOrdinal: null,
++                handoffIds: [],
++                forkedFrom: null,
++                createdAt: now,
++                updatedAt: now,
++              }),
++            resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
++            startTurn: (turn) =>
++              Effect.gen(function* () {
++                started.push(turn);
++                yield* Queue.offer(events, {
++                  type: "provider_turn.updated",
++                  driver,
++                  providerTurn: {
++                    id: ProviderTurnId.make(`provider-turn:${turn.attemptId}`),
++                    providerThreadId: turn.providerThread.id,
++                    nodeId: turn.rootNodeId,
++                    runAttemptId: turn.attemptId,
++                    nativeTurnRef: {
++                      driver,
++                      nativeId: `native:${turn.attemptId}`,
++                      strength: "strong",
++                    },
++                    ordinal: turn.providerTurnOrdinal,
++                    status: "running",
++                    startedAt: now,
++                    completedAt: null,
++                  },
++                });
++              }),
++            steerTurn: (turn) =>
++              Effect.gen(function* () {
++                steers += 1;
++                if (options.steerEntered === undefined || options.steerRejected === undefined) {
++                  return;
++                }
++                yield* Deferred.succeed(options.steerEntered, undefined);
++                yield* Deferred.await(options.steerRejected);
++                return yield* new ProviderAdapter.ProviderAdapterSteerRunError({
++                  driver,
++                  providerThreadId: turn.providerThread.id,
++                  providerTurnId: turn.providerTurnId,
++                  cause: "turn already completed",
++                });
++              }),
++            interruptTurn: () =>
++              Effect.sync(() => {
++                interrupts += 1;
++              }),
++            respondToRuntimeRequest: () => Effect.void,
++            readThreadSnapshot: () => Effect.die("unused"),
++            rollbackThread: () => Effect.die("unused"),
++            forkThread: () => Effect.die("unused"),
++          };
++        }),
++    };
++    return yield* body({
++      started,
++      interrupts: () => interrupts,
++      steers: () => steers,
++      events,
++    }).pipe(
++      Effect.provide(
++        ProviderReplayHarness.layerWithRegistry(
++          { name: `rest-held-${name}` },
++          ProviderAdapterRegistry.layerSingle(adapter),
++          { runEffectWorker: false },
++        ),
++      ),
++    );
++  });
++
++const watch = (predicate: (event: OrchestrationV2DomainEvent) => boolean) =>
++  Effect.gen(function* () {
++    const orchestrator = yield* Orchestrator.OrchestratorV2;
++    return yield* orchestrator.streamDomainEvents.pipe(
++      Stream.filter(predicate),
++      Stream.take(1),
++      Stream.runDrain,
++      Effect.forkScoped,
++    );
++  });
++
++const startSnoozedTurn = Effect.fn("test.startSnoozedTurn")(function* (threadId: ThreadId) {
++  const orchestrator = yield* Orchestrator.OrchestratorV2;
++  const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
++  yield* orchestrator.dispatch({
++    type: "thread.create",
++    commandId: CommandId.make(`create-${threadId}`),
++    threadId,
++    projectId: ProjectId.make(`project:${threadId}`),
++    title: "Resting",
++    modelSelection,
++    runtimeMode: "full-access",
++    interactionMode: "default",
++    branch: null,
++    worktreePath: null,
++    createdBy: "user",
++    creationSource: "web",
++  });
++  yield* orchestrator.dispatch({
++    type: "message.dispatch",
++    commandId: CommandId.make(`owner-${threadId}`),
++    threadId,
++    messageId: MessageId.make(`owner-${threadId}`),
++    text: "Owner turn",
++    attachments: [],
++    dispatchMode: { type: "start_immediately" },
++    createdBy: "user",
++    creationSource: "web",
++  });
++  const running = yield* watch(
++    (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
++  );
++  yield* worker.drain();
++  yield* Fiber.join(running);
++  yield* orchestrator.dispatch({
++    type: "thread.snooze",
++    commandId: CommandId.make(`snooze-${threadId}`),
++    threadId,
++    snoozedUntil: DateTime.formatIso(DateTime.add(yield* DateTime.now, { minutes: 30 })),
++  });
++  return (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
++});
++
++const completeTurn = Effect.fn("test.completeTurn")(function* (
++  threadId: ThreadId,
++  events: Queue.Queue<ProviderAdapter.ProviderAdapterV2Event>,
++) {
++  const orchestrator = yield* Orchestrator.OrchestratorV2;
++  const projection = yield* orchestrator.getThreadProjection(threadId);
++  const run = projection.runs.find((candidate) => candidate.status === "running")!;
++  const turn = projection.providerTurns.find(
++    (candidate) => candidate.runAttemptId === run.activeAttemptId,
++  )!;
++  const completed = yield* watch(
++    (event) =>
++      event.type === "run.updated" &&
++      event.payload.id === run.id &&
++      event.payload.status === "completed",
++  );
++  yield* Queue.offer(events, {
++    type: "provider_turn.updated",
++    driver,
++    providerTurn: { ...turn, status: "completed", completedAt: yield* DateTime.now },
++  });
++  yield* Queue.offer(events, {
++    type: "turn.terminal",
++    driver,
++    providerThreadId: turn.providerThreadId,
++    providerTurnId: turn.id,
++    runOrdinal: run.ordinal,
++    status: "completed",
++    failure: null,
++    threadDisposition: "reusable",
++  });
++  yield* Fiber.join(completed);
++});
++
++const agentSend = (threadId: ThreadId, id: string, overrides: Partial<MessageDispatch> = {}) =>
++  Effect.gen(function* () {
++    const orchestrator = yield* Orchestrator.OrchestratorV2;
++    return yield* orchestrator.dispatch({
++      type: "message.dispatch",
++      commandId: CommandId.make(id),
++      threadId,
++      messageId: MessageId.make(id),
++      text: id,
++      attachments: [],
++      dispatchMode: { type: "start_immediately" },
++      createdBy: "agent",
++      creationSource: "mcp",
++      holdWhileSnoozedOrSettled: true,
++      ...overrides,
++    } as MessageDispatch);
++  });
++
++const deliveriesOf = (
++  started: ReadonlyArray<ProviderAdapter.ProviderAdapterV2TurnInput>,
++  messageId: string,
++) => started.filter((turn) => turn.message.messageId === MessageId.make(messageId)).length;
++
++it.effect("holds a steer the provider could only deliver by restarting the running turn", () =>
++  withProvider("restart-steer", { supportsActiveSteering: false }, (provider) =>
++    Effect.gen(function* () {
++      const orchestrator = yield* Orchestrator.OrchestratorV2;
++      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
++      const threadId = ThreadId.make("thread:restart-steer");
++      const ownerRun = yield* startSnoozedTurn(threadId);
++
++      yield* agentSend(threadId, "agent-steer", {
++        dispatchMode: { type: "steer_active", targetRunId: ownerRun.id },
++      });
++      yield* worker.drain();
++
++      const projection = yield* orchestrator.getThreadProjection(threadId);
++      const held = projection.runs.find(
++        (run) => run.userMessageId === MessageId.make("agent-steer"),
++      );
++      assert.equal(held?.status, "queued");
++      assert.isTrue(held?.heldWhileSnoozedOrSettled);
++      assert.equal(projection.runs.find((run) => run.id === ownerRun.id)?.status, "running");
++      assert.equal(provider.interrupts(), 0);
++      assert.equal(provider.steers(), 0);
++      assert.lengthOf(provider.started, 1);
++      assert.isNotNull(projection.thread.snoozedUntil);
++    }),
++  ),
++);
++
++it.effect("holds a steer to a starting turn the provider could only join by restarting it", () =>
++  withProvider("parked-restart-steer", { supportsActiveSteering: false }, (provider) =>
++    Effect.gen(function* () {
++      const orchestrator = yield* Orchestrator.OrchestratorV2;
++      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
++      const threadId = ThreadId.make("thread:parked-restart-steer");
++      yield* orchestrator.dispatch({
++        type: "thread.create",
++        commandId: CommandId.make(`create-${threadId}`),
++        threadId,
++        projectId: ProjectId.make(`project:${threadId}`),
++        title: "Resting",
++        modelSelection,
++        runtimeMode: "full-access",
++        interactionMode: "default",
++        branch: null,
++        worktreePath: null,
++        createdBy: "user",
++        creationSource: "web",
++      });
++      yield* orchestrator.dispatch({
++        type: "message.dispatch",
++        commandId: CommandId.make(`owner-${threadId}`),
++        threadId,
++        messageId: MessageId.make(`owner-${threadId}`),
++        text: "Owner turn",
++        attachments: [],
++        dispatchMode: { type: "start_immediately" },
++        createdBy: "user",
++        creationSource: "web",
++      });
++      yield* orchestrator.dispatch({
++        type: "thread.snooze",
++        commandId: CommandId.make(`snooze-${threadId}`),
++        threadId,
++        snoozedUntil: DateTime.formatIso(DateTime.add(yield* DateTime.now, { minutes: 30 })),
++      });
++      const ownerRun = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
++
++      yield* agentSend(threadId, "agent-steer", {
++        dispatchMode: { type: "steer_active", targetRunId: ownerRun.id },
++      });
++      const running = yield* watch(
++        (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
++      );
++      yield* worker.drain();
++      yield* Fiber.join(running);
++      yield* worker.drain();
++
++      const projection = yield* orchestrator.getThreadProjection(threadId);
++      const held = projection.runs.find(
++        (run) => run.userMessageId === MessageId.make("agent-steer"),
++      );
++      assert.equal(held?.status, "queued");
++      assert.isTrue(held?.heldWhileSnoozedOrSettled);
++      assert.isUndefined(held?.steerWhenReadyRunId ?? undefined);
++      assert.equal(projection.runs.find((run) => run.id === ownerRun.id)?.status, "running");
++      assert.equal(provider.interrupts(), 0);
++      assert.lengthOf(provider.started, 1);
++    }),
++  ),
++);
++
++it.effect("still steers the running turn of a resting thread when the provider can", () =>
++  withProvider("native-steer", { supportsActiveSteering: true }, (provider) =>
++    Effect.gen(function* () {
++      const orchestrator = yield* Orchestrator.OrchestratorV2;
++      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
++      const threadId = ThreadId.make("thread:native-steer");
++      const ownerRun = yield* startSnoozedTurn(threadId);
++
++      yield* agentSend(threadId, "agent-steer", {
++        dispatchMode: { type: "steer_active", targetRunId: ownerRun.id },
++      });
++      yield* worker.drain();
++
++      const projection = yield* orchestrator.getThreadProjection(threadId);
++      assert.equal(
++        projection.messages.find((message) => message.id === MessageId.make("agent-steer"))?.runId,
++        ownerRun.id,
++      );
++      assert.equal(provider.steers(), 1);
++      assert.equal(provider.interrupts(), 0);
++      assert.isNotNull(projection.thread.snoozedUntil);
++    }),
++  ),
++);
++
++it.effect.each(["before", "during", "after the requeue"] as const)(
++  "delivers a steer the turn ended %s delivering once after the thread wakes",
++  (timing) =>
++    Effect.gen(function* () {
++      const steerEntered = yield* Deferred.make<void>();
++      const steerRejected = yield* Deferred.make<void>();
++      return yield* withProvider(
++        `missed-steer-${timing}`,
++        { supportsActiveSteering: true, steerEntered, steerRejected },
++        (provider) =>
++          Effect.gen(function* () {
++            const orchestrator = yield* Orchestrator.OrchestratorV2;
++            const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
++            const threadId = ThreadId.make(`thread:missed-steer-${timing}`);
++            const steerId = MessageId.make("agent-steer");
++            const ownerRun = yield* startSnoozedTurn(threadId);
++
++            yield* agentSend(threadId, "agent-steer", {
++              dispatchMode: { type: "steer_active", targetRunId: ownerRun.id },
++            });
++            const requeued = yield* watch(
++              (event) => event.type === "run.created" && event.payload.userMessageId === steerId,
++            );
++            if (timing === "after the requeue") {
++              yield* completeTurn(threadId, provider.events);
++              const message = (yield* orchestrator.getThreadProjection(threadId)).messages.find(
++                (candidate) => candidate.id === steerId,
++              )!;
++              yield* agentSend(threadId, "agent-steer", {
++                commandId: CommandId.make("command:unread-steer:agent-steer"),
++                steerFollowUpOfRunId: ownerRun.id,
++                steerFollowUpAfterRunOrdinal: ownerRun.ordinal,
++                dispatchMode: { type: "queue_after_active" },
++                text: message.text,
++              });
++            } else if (timing === "during") {
++              const delivery = yield* worker.runOnce().pipe(Effect.forkScoped);
++              yield* Deferred.await(steerEntered);
++              yield* completeTurn(threadId, provider.events);
++              yield* Deferred.succeed(steerRejected, undefined);
++              yield* Fiber.join(delivery);
++            } else {
++              yield* completeTurn(threadId, provider.events);
++            }
++            yield* worker.drain();
++            yield* Fiber.join(requeued);
++            yield* worker.drain();
++
++            const heldRuns = (yield* orchestrator.getThreadProjection(threadId)).runs.filter(
++              (run) => run.userMessageId === steerId,
++            );
++            assert.lengthOf(heldRuns, 1);
++            assert.isTrue(heldRuns[0]!.heldWhileSnoozedOrSettled);
++            assert.equal(deliveriesOf(provider.started, "agent-steer"), 0);
++
++            const woken = yield* watch(
++              (event) =>
++                event.type === "run.updated" &&
++                event.payload.userMessageId === steerId &&
++                event.payload.status === "running",
++            );
++            yield* orchestrator.dispatch({
++              type: "thread.unsnooze",
++              commandId: CommandId.make(`unsnooze-missed-steer-${timing}`),
++              threadId,
++              reason: "user",
++            });
++            yield* worker.drain();
++            yield* Fiber.join(woken);
++            yield* worker.drain();
++            assert.equal(deliveriesOf(provider.started, "agent-steer"), 1);
++            assert.lengthOf(
++              (yield* orchestrator.getThreadProjection(threadId)).runs.filter(
++                (run) => run.userMessageId === steerId,
++              ),
++              1,
++            );
++          }),
++      );
++    }),
++);
++
++it.effect("delivers a held message once after the owner's turn ends normally", () =>
++  withProvider("normal-drain", { supportsActiveSteering: true }, (provider) =>
++    Effect.gen(function* () {
++      const orchestrator = yield* Orchestrator.OrchestratorV2;
++      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
++      const threadId = ThreadId.make("thread:normal-drain");
++      yield* startSnoozedTurn(threadId);
++      yield* completeTurn(threadId, provider.events);
++      yield* worker.drain();
++
++      yield* agentSend(threadId, "agent-note");
++      yield* worker.drain();
++      assert.equal(deliveriesOf(provider.started, "agent-note"), 0);
++
++      yield* orchestrator.dispatch({
++        type: "message.dispatch",
++        commandId: CommandId.make("owner-next"),
++        threadId,
++        messageId: MessageId.make("owner-next"),
++        text: "Owner again",
++        attachments: [],
++        dispatchMode: { type: "start_immediately" },
++        createdBy: "user",
++        creationSource: "web",
++      });
++      const ownerRunning = yield* watch(
++        (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
++      );
++      yield* worker.drain();
++      yield* Fiber.join(ownerRunning);
++      assert.equal(deliveriesOf(provider.started, "agent-note"), 0);
++
++      const noteStarted = yield* watch(
++        (event) =>
++          event.type === "run.updated" &&
++          event.payload.userMessageId === MessageId.make("agent-note") &&
++          event.payload.status === "starting",
++      );
++      yield* completeTurn(threadId, provider.events);
++      yield* worker.drain();
++      yield* Fiber.join(noteStarted);
++      yield* worker.drain();
++      assert.equal(deliveriesOf(provider.started, "agent-note"), 1);
++
++      yield* agentSend(threadId, "agent-note");
++      for (const id of ["normal-drain-wake", "normal-drain-wake", "normal-drain-wake-2"]) {
++        yield* orchestrator.dispatch({
++          type: "queue.wake",
++          commandId: CommandId.make(id),
++          threadId,
++        });
++      }
++      yield* TestClock.adjust("31 minutes");
++      yield* orchestrator.dispatch({
++        type: "queue.wake",
++        commandId: CommandId.make("normal-drain-wake-expired"),
++        threadId,
++      });
++      yield* worker.drain();
++      assert.equal(deliveriesOf(provider.started, "agent-note"), 1);
++    }),
++  ),
++);
+diff --git a/apps/server/src/orchestration-v2/ThreadManagementService.ts b/apps/server/src/orchestration-v2/ThreadManagementService.ts
+index 0c63edd59cfed92ee3d4bdea6de9984e78916e38..26e4ab0bc4fc5d94dba487ed01a14abe1bd873d4 100644
+--- a/apps/server/src/orchestration-v2/ThreadManagementService.ts
++++ b/apps/server/src/orchestration-v2/ThreadManagementService.ts
+@@ -175,6 +175,7 @@ export interface ThreadManagementSendInput {
+   readonly freshContext?: boolean;
+   /** Ask the run for a result as data matching this JSON Schema; it is queued, never steered. */
+   readonly outputSchema?: Readonly<Record<string, Schema.Json>>;
++  readonly holdWhileSnoozedOrSettled?: boolean;
+   readonly createdBy: OrchestrationV2Actor;
+   readonly creationSource: OrchestrationV2CreationSource;
+ }
+@@ -1005,6 +1006,7 @@ const make = Effect.gen(function* () {
+       dispatchMode,
+       ...(mode === "auto" ? { deliveryIntent: "auto" } : {}),
+       ...(mode === "queue" ? { explicitQueue: true as const } : {}),
++      ...(input.holdWhileSnoozedOrSettled ? { holdWhileSnoozedOrSettled: true as const } : {}),
+       createdBy: input.createdBy,
+       creationSource: input.creationSource,
+     });
+diff --git a/apps/server/src/orchestration-v2/ThreadSettlementService.ts b/apps/server/src/orchestration-v2/ThreadSettlementService.ts
+index 04ccddec0bec841ae89dfaf7dcea3e4a283d677c..21bc7df4190a2e99b9fad0a92186b1c453742086 100644
+--- a/apps/server/src/orchestration-v2/ThreadSettlementService.ts
++++ b/apps/server/src/orchestration-v2/ThreadSettlementService.ts
+@@ -43,6 +43,7 @@ import {
+   legacyThreadPullRequestKey,
+   threadPullRequestKeyOf,
+ } from "../sourceControl/threadPullRequests.ts";
++import { isSnoozed } from "./effectiveSnooze.ts";
+ import { makeNoPullRequestRechecks } from "./noPullRequestRechecks.ts";
+ import * as Orchestrator from "./Orchestrator.ts";
+ import * as PendingSettleScripts from "./PendingSettleScripts.ts";
+@@ -50,6 +51,8 @@ import * as ProjectionStore from "./ProjectionStore.ts";
+ import * as ThreadManagement from "./ThreadManagementService.ts";
+ import { QUIET_AFTER_MS, QUIET_SYNC_INTERVAL_MS } from "./PullRequestSyncReactor.ts";
+ 
++export { isSnoozed };
++
+ export interface SettlementPullRequest {
+   readonly state: "open" | "closed" | "merged";
+   readonly closedAt?: string | null;
+@@ -227,39 +230,6 @@ function snoozeTimerPending(
+   return snoozedUntilMs !== null && snoozedUntilMs > nowMs;
+ }
+ 
+-/** Match client effectiveSnoozed so agents and sidebar agree. */
+-export function isSnoozed(
+-  thread: Pick<
+-    ProjectionStore.ProjectionSettlementCandidate,
+-    | "snoozedUntil"
+-    | "snoozedAt"
+-    | "latestRunCompletedAt"
+-    | "status"
+-    | "pendingRuntimeRequest"
+-    | "pendingGuestMessageCount"
+-  >,
+-  nowMs: number,
+-): boolean {
+-  const snoozedUntilMs = toMillis(thread.snoozedUntil);
+-  if (snoozedUntilMs === null || snoozedUntilMs <= nowMs) return false;
+-  // Same as the client: a waiting guest message wakes the thread, and the snooze stays stored.
+-  if ((thread.pendingGuestMessageCount ?? 0) > 0) return false;
+-  const snoozedAtMs = toMillis(thread.snoozedAt);
+-  if (
+-    thread.pendingRuntimeRequest !== null &&
+-    (thread.pendingRuntimeRequest.kind !== "user_input" ||
+-      snoozedAtMs === null ||
+-      DateTime.toEpochMillis(thread.pendingRuntimeRequest.createdAt) > snoozedAtMs)
+-  ) {
+-    return false;
+-  }
+-  const completedAtMs = toMillis(thread.latestRunCompletedAt);
+-  const wokeOnError =
+-    thread.status === "failed" &&
+-    (snoozedAtMs === null || (completedAtMs !== null && completedAtMs > snoozedAtMs));
+-  return !wokeOnError;
+-}
+-
+ export function resolveAutoSettlementAt(input: {
+   readonly thread: ProjectionStore.ProjectionSettlementCandidate;
+   readonly pullRequest: SettlementPullRequest | null;
+diff --git a/apps/server/src/orchestration-v2/effectiveSnooze.ts b/apps/server/src/orchestration-v2/effectiveSnooze.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e8bf22fda52827fd26949fdc094d13c5a534b95f
+--- /dev/null
++++ b/apps/server/src/orchestration-v2/effectiveSnooze.ts
+@@ -0,0 +1,39 @@
++import * as DateTime from "effect/DateTime";
++import type { ProjectionSettlementCandidate } from "./ProjectionStore.ts";
++
++function toMillis(value: DateTime.Utc | null | undefined): number | null {
++  return value == null ? null : DateTime.toEpochMillis(value);
++}
++
++/** Match client effectiveSnoozed so agents and sidebar agree. */
++export function isSnoozed(
++  thread: Pick<
++    ProjectionSettlementCandidate,
++    | "snoozedUntil"
++    | "snoozedAt"
++    | "latestRunCompletedAt"
++    | "status"
++    | "pendingRuntimeRequest"
++    | "pendingGuestMessageCount"
++  >,
++  nowMs: number,
++): boolean {
++  const snoozedUntilMs = toMillis(thread.snoozedUntil);
++  if (snoozedUntilMs === null || snoozedUntilMs <= nowMs) return false;
++  // Same as the client: a waiting guest message wakes the thread, and the snooze stays stored.
++  if ((thread.pendingGuestMessageCount ?? 0) > 0) return false;
++  const snoozedAtMs = toMillis(thread.snoozedAt);
++  if (
++    thread.pendingRuntimeRequest !== null &&
++    (thread.pendingRuntimeRequest.kind !== "user_input" ||
++      snoozedAtMs === null ||
++      DateTime.toEpochMillis(thread.pendingRuntimeRequest.createdAt) > snoozedAtMs)
++  ) {
++    return false;
++  }
++  const completedAtMs = toMillis(thread.latestRunCompletedAt);
++  const wokeOnError =
++    thread.status === "failed" &&
++    (snoozedAtMs === null || (completedAtMs !== null && completedAtMs > snoozedAtMs));
++  return !wokeOnError;
++}
+diff --git a/apps/server/src/orchestration-v2/restHold.ts b/apps/server/src/orchestration-v2/restHold.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..4fa6c52736fb7fa0aa3469589e9bbd0b53f8ff11
+--- /dev/null
++++ b/apps/server/src/orchestration-v2/restHold.ts
+@@ -0,0 +1,20 @@
++import type { OrchestrationV2AppThread, OrchestrationV2Run } from "@t3tools/contracts";
++import * as DateTime from "effect/DateTime";
++
++export function threadIsResting(
++  thread: Pick<OrchestrationV2AppThread, "settledOverride" | "snoozedUntil">,
++  nowMs: number,
++): boolean {
++  return (
++    thread.settledOverride === "settled" ||
++    (thread.snoozedUntil != null && DateTime.toEpochMillis(thread.snoozedUntil) > nowMs)
++  );
++}
++
++export function isHeldWhileResting(
++  run: Pick<OrchestrationV2Run, "status" | "queueHeld" | "heldWhileSnoozedOrSettled">,
++): boolean {
++  return (
++    run.status === "queued" && run.queueHeld === true && run.heldWhileSnoozedOrSettled === true
++  );
++}
+diff --git a/apps/server/src/orchestration-v2/runtimeLayer.ts b/apps/server/src/orchestration-v2/runtimeLayer.ts
+index 4015f7ddd2936e8b5cb1fd5863eeb90925b7a33a..44eae6096551d5cffc77534cb7aa1ab84da7d435 100644
+--- a/apps/server/src/orchestration-v2/runtimeLayer.ts
++++ b/apps/server/src/orchestration-v2/runtimeLayer.ts
+@@ -1,5 +1,6 @@
+ import * as WorktreeBranchSync from "./WorktreeBranchSync.ts";
+ import * as GuestShareService from "../guest/GuestShareService.ts";
++import * as RestHeldQueueWorker from "./RestHeldQueueWorker.ts";
+ import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
+ import * as Scheduler from "../scheduling/Scheduler.ts";
+ import * as Layer from "effect/Layer";
+@@ -460,6 +461,9 @@ export const layerProduction = Layer.mergeAll(
+       ),
+     ),
+   ),
++  RestHeldQueueWorker.layer.pipe(
++    Layer.provide(Layer.merge(ProjectionStore.layer, layerOrchestratorProvided)),
++  ),
+   layerProviderContinuationWorkerProvided,
+   layerAgentSessionScannerProvided,
+   layerAgentSessionImporterProvided,
+diff --git a/apps/server/src/peer/PeerForwarding.test.ts b/apps/server/src/peer/PeerForwarding.test.ts
+index 71fe71833461478804c9744bcf1220b5481603b1..1043392f18f14e2adaab19d96c3a0156e95cf177 100644
+--- a/apps/server/src/peer/PeerForwarding.test.ts
++++ b/apps/server/src/peer/PeerForwarding.test.ts
+@@ -105,7 +105,13 @@ const boxThreads = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) => {
+     shellOf(threadId).pipe(
+       Effect.map(
+         (thread) =>
+-          ({ thread, runs: [run("running")], runtimeRequests: [], providerTurns: [] }) as never,
++          ({
++            thread,
++            runs: [run("running")],
++            runtimeRequests: [],
++            providerTurns: [],
++            subagents: [],
++          }) as never,
+       ),
+     );
+   return Layer.mock(ThreadManagement.ThreadManagementService)({
+diff --git a/packages/contracts/src/orchestrationV2.ts b/packages/contracts/src/orchestrationV2.ts
+index 5e1f269377f2131ecd4db3c2628c414762158a5f..64d1452a63462bdf5693fb82302a914b7ddaeae7 100644
+--- a/packages/contracts/src/orchestrationV2.ts
++++ b/packages/contracts/src/orchestrationV2.ts
+@@ -857,6 +857,7 @@ export const OrchestrationV2Run = Schema.Struct({
+   status: OrchestrationV2RunStatus,
+   queuePosition: Schema.optional(Schema.NullOr(PositiveInt)),
+   queueHeld: Schema.optional(Schema.Boolean),
++  heldWhileSnoozedOrSettled: Schema.optional(Schema.Literal(true)),
+   /** The sender asked for a separate turn; it is not an ordering barrier for a later auto send. */
+   explicitQueue: Schema.optional(Schema.Literal(true)),
+   steerWhenReadyRunId: Schema.optional(RunId),
+@@ -1567,6 +1568,7 @@ export const OrchestrationV2ConversationMessage = Schema.Struct({
+   /** A linked machine's question; only the server sets it. */
+   linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
+   idleCompaction: Schema.optional(OrchestrationV2IdleCompaction),
++  holdWhileSnoozedOrSettled: Schema.optional(Schema.Literal(true)),
+   /**
+    * The message is the script a provider-native workflow run executes, not prose. Clients show
+    * the workflow's opening instead and keep the script behind a disclosure.
+@@ -3712,6 +3714,7 @@ export const OrchestrationV2Command = Schema.Union([
+     usageLimitRecoveryRequestId: Schema.optional(CommandId),
+     deliveryIntent: Schema.optional(Schema.Literals(["auto", "steer", "restart"])),
+     explicitQueue: Schema.optional(Schema.Literal(true)),
++    holdWhileSnoozedOrSettled: Schema.optional(Schema.Literal(true)),
+     delegatedCompletion: Schema.optional(
+       Schema.Struct({
+         parentRunId: RunId,
+@@ -3928,6 +3931,11 @@ export type OrchestrationV2Command = typeof OrchestrationV2Command.Type;
+ 
+ // Excluded from dispatchCommand so only the server can send these.
+ const OrchestrationV2InternalCommand = Schema.Union([
++  Schema.Struct({
++    type: Schema.Literal("queue.wake"),
++    commandId: CommandId,
++    threadId: ThreadId,
++  }),
+   // The server issues this after checking the value against the run's declared schema.
+   Schema.Struct({
+     type: Schema.Literal("run.output.submit"),
+diff --git a/packages/contracts/src/orchestratorMcp.ts b/packages/contracts/src/orchestratorMcp.ts
+index 405e7f30283240fd9eea81c374f12f18fbd6d87f..ccf03f0a162a985fa8454d22a7626d4ecce50bc9 100644
+--- a/packages/contracts/src/orchestratorMcp.ts
++++ b/packages/contracts/src/orchestratorMcp.ts
+@@ -579,6 +579,13 @@ export const OrchestratorMcpThreadSendResult = Schema.Struct({
+   taskId: Schema.optional(NodeId),
+   status: OrchestrationV2RunStatus,
+   delivery: Schema.Literals(["started", "queued", "steered", "restarted"]),
++  held: Schema.optional(
++    Schema.Struct({
++      reason: Schema.Literals(["snoozed", "settled"]),
++      until: Schema.optional(Schema.String),
++      note: Schema.String,
++    }),
++  ),
+ });
+ export type OrchestratorMcpThreadSendResult = typeof OrchestratorMcpThreadSendResult.Type;
+ 
