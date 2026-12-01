@@ -82,6 +82,8 @@ Port to 4c8a324e8f: upstream a03c43363b (#43206) rewrote docs/user/thread-sideba
 
 Port to 46c0db9b27: upstream d4b5a16af3 (#25471) adds connecting, reconnecting and offline thread statuses that SidebarThreadRow showed through a new connection top status; that computation now lives in this commit's SIDEBAR_TOP_STATUS (msg("Connecting"), msg("Reconnecting"), msg("Offline"), the connection icon, muted colour) and the project badges skip those statuses like waiting. Upstream 4ef322d6dc (#44648) gives project favicons their nested members as fallbacks; the project row and +N popup pass groupIconFallbacks like the header combobox it replaces, and Sidebar.tsx keeps upstream a9f5749484's useSidebarMobile.
 
+Port to 97811c91c1: upstream 3085f80ccb (#46290) keeps shortcut hints until both modifier keys are released by tracking held key codes inside createShortcutModifierStore; createHeldKeyStore now takes a tracker (stateAfterKeyboardEvent plus an optional reset), the shortcut modifier store passes upstream's held-code logic and clears the codes on every reset and when tracking stops, and the left-Alt store passes only its state function. Upstream 571203911c (#44775) hides a moved thread's source in filterSidebarV2VisibleThreads, which keeps its movedThreadCopyKeys step after this series' scope filter while isInSidebarScope delegates to isInSidebarProjectScope; Sidebar.logic.test.ts keeps upstream's filterSidebarV2VisibleThreads import, and Sidebar.tsx keeps upstream a2c0901b08's (#45886) isInsideConfirmation import while the combobox imports go.
+
 Files:
 apps/web:
 - apps/web/src/components/ProjectComboboxRow.tsx
@@ -160,7 +162,7 @@ Model/harness: GPT-6 / Codex; badge legend follow-up: Claude Opus 5.5 / Claude C
  .../sidebar/SidebarThreadHeader.tsx           |  17 +-
  .../components/sidebar/SidebarThreadRow.tsx   |  95 +--
  .../web/src/hooks/useSidebarProjectRowData.ts | 156 ++++
- apps/web/src/shortcutModifierState.ts         |  66 +-
+ apps/web/src/shortcutModifierState.ts         | 103 ++-
  apps/web/src/sidebarEnvironmentScope.ts       |   6 +
  apps/web/src/sidebarProjectRow.test.ts        | 796 ++++++++++++++++++
  apps/web/src/sidebarProjectRow.ts             | 459 ++++++++++
@@ -168,7 +170,7 @@ Model/harness: GPT-6 / Codex; badge legend follow-up: Claude Opus 5.5 / Claude C
  apps/web/src/uiStateStore.ts                  | 223 ++++-
  docs/user/thread-sidebar.md                   |  13 +
  .../add-project-tab-reaches-submit.e2e.ts     |   3 +-
- 24 files changed, 4851 insertions(+), 613 deletions(-)
+ 24 files changed, 4875 insertions(+), 626 deletions(-)
  delete mode 100644 apps/web/src/components/ProjectComboboxRow.tsx
  create mode 100644 apps/web/src/components/settings/ProjectManualOrderList.browser.test.tsx
  create mode 100644 apps/web/src/components/settings/ProjectManualOrderList.tsx
@@ -220,7 +222,7 @@ index 68bf17b43f160a8222ec2e1a0118f7c933c57cde..9a3c0f505384cf823e3861f72c780c33
    // A removed row fades out as a clone without its test id, so match the live row only.
    const secondRow = page.getByTestId("sidebar-row-folder").filter({ hasText: second.title });
 diff --git a/apps/web/src/components/Sidebar.logic.test.ts b/apps/web/src/components/Sidebar.logic.test.ts
-index bb3428fce51fcc9ad11c417f8c72451c2af0de4f..13554c7cb7f708844f70d19baf02defd425d8d7e 100644
+index 94d9466e8676c5b82ff0567129dc063cae948671..1e4e79b2584addfaca2d23479e6aaf8e0072d45d 100644
 --- a/apps/web/src/components/Sidebar.logic.test.ts
 +++ b/apps/web/src/components/Sidebar.logic.test.ts
 @@ -3,12 +3,10 @@ import { threadKey } from "@t3tools/client-runtime/state/entities";
@@ -235,10 +237,10 @@ index bb3428fce51fcc9ad11c417f8c72451c2af0de4f..13554c7cb7f708844f70d19baf02defd
  import {
 -  ADD_PROJECT_SCOPE_ITEM_VALUE,
 -  filterSidebarProjectScopeItems,
+   filterSidebarV2VisibleThreads,
    shouldCreateNewThreadInCurrentProject,
    resolveScopedNewThreadProjectRef,
-   deleteSelectedThreadEntries,
-@@ -19,6 +17,12 @@ import {
+@@ -20,6 +18,12 @@ import {
    resolveSidebarSweepKeys,
    resolveSidebarRowStatus,
    resolveSidebarThreadStatus,
@@ -251,7 +253,7 @@ index bb3428fce51fcc9ad11c417f8c72451c2af0de4f..13554c7cb7f708844f70d19baf02defd
    resolveThreadStatusPill,
    resolveWindowTitleThreadStatus,
    resolveWorkingStartedAt,
-@@ -49,7 +53,14 @@ import {
+@@ -50,7 +54,14 @@ import {
  } from "@t3tools/client-runtime/state/thread-sort";
  import { resolveProjectExpanded } from "../uiStateStore";
  import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-search";
@@ -267,7 +269,7 @@ index bb3428fce51fcc9ad11c417f8c72451c2af0de4f..13554c7cb7f708844f70d19baf02defd
  
  import {
    DEFAULT_INTERACTION_MODE,
-@@ -1949,21 +1960,368 @@ describe("resolveScopedNewThreadProjectRef", () => {
+@@ -1950,22 +1961,369 @@ describe("resolveScopedNewThreadProjectRef", () => {
    });
  });
  
@@ -651,11 +653,12 @@ index bb3428fce51fcc9ad11c417f8c72451c2af0de4f..13554c7cb7f708844f70d19baf02defd
 +    }
    });
  });
+ 
 diff --git a/apps/web/src/components/Sidebar.logic.ts b/apps/web/src/components/Sidebar.logic.ts
-index 42e439f83419a8218872641bf2e89e3ef54f8276..ed266795e5ead01d21d1637a5cd11d7dbf923bf4 100644
+index dbc09de390521971f5a20d4dadb9431f27668e26..02b67e457e3095cbe418b702b7274a887c86c960 100644
 --- a/apps/web/src/components/Sidebar.logic.ts
 +++ b/apps/web/src/components/Sidebar.logic.ts
-@@ -33,6 +33,7 @@ import type { AsyncResult } from "effect/reactivity";
+@@ -34,6 +34,7 @@ import type { AsyncResult } from "effect/reactivity";
  import {
    effectiveSnoozed,
    hasUnseenRunFailure,
@@ -663,7 +666,7 @@ index 42e439f83419a8218872641bf2e89e3ef54f8276..ed266795e5ead01d21d1637a5cd11d7d
    type ThreadSnoozeShell,
  } from "@t3tools/client-runtime/state/thread-settled";
  import {
-@@ -58,6 +59,8 @@ import { isModelPickerOpen, subscribeToModelPickerVisibility } from "../modelPic
+@@ -59,6 +60,8 @@ import { isModelPickerOpen, subscribeToModelPickerVisibility } from "../modelPic
  import { shortcutModifierStore } from "../shortcutModifierState";
  import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../terminalUiStateStore";
  import { selectActiveRightPanel, useRightPanelStore } from "../rightPanelStore";
@@ -672,7 +675,7 @@ index 42e439f83419a8218872641bf2e89e3ef54f8276..ed266795e5ead01d21d1637a5cd11d7d
  
  export function shouldNavigateAfterThreadPark(input: {
    readonly threadKey: string;
-@@ -624,10 +627,7 @@ export function isInSidebarScope(
+@@ -634,10 +637,7 @@ export function isInSidebarScope(
    scopedProjectKeys: ReadonlySet<string> | null,
    scopedEnvironmentIds: ReadonlySet<string> | null,
  ): boolean {
@@ -684,7 +687,7 @@ index 42e439f83419a8218872641bf2e89e3ef54f8276..ed266795e5ead01d21d1637a5cd11d7d
  }
  
  export function buildBulkTitleRegenerationContextMenuItem(input: {
-@@ -1048,6 +1048,337 @@ export function resolveWindowTitleThreadStatus(
+@@ -1061,6 +1061,337 @@ export function resolveWindowTitleThreadStatus(
    }
  }
  
@@ -1022,7 +1025,7 @@ index 42e439f83419a8218872641bf2e89e3ef54f8276..ed266795e5ead01d21d1637a5cd11d7d
  /**
   * The dot on a closed boring-sidebar folder: the most urgent state among its
   * hidden threads. Waiting threads stay quiet, like their rows.
-@@ -1206,47 +1537,6 @@ export function pullRequestMatchesSearchQuery(
+@@ -1219,47 +1550,6 @@ export function pullRequestMatchesSearchQuery(
    return normalizedQuery.split(" ").every((token) => haystack.includes(token));
  }
  
@@ -1071,7 +1074,7 @@ index 42e439f83419a8218872641bf2e89e3ef54f8276..ed266795e5ead01d21d1637a5cd11d7d
    thread: Pick<SidebarThreadSummary, "latestRun" | "runtime">,
  ): string | null {
 diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
-index 7a41993b0dbba1cd04a97f685c76a046b54ab4ef..c549c209d24a3c3d1fed1a9c0be2ee6093cffb3c 100644
+index b72f883567a748675537e342e36241fb522dc841..ad0826ff427306c760a1d11f046e9beb38edd6f5 100644
 --- a/apps/web/src/components/Sidebar.tsx
 +++ b/apps/web/src/components/Sidebar.tsx
 @@ -68,18 +68,10 @@ import {
@@ -1139,7 +1142,7 @@ index 7a41993b0dbba1cd04a97f685c76a046b54ab4ef..c549c209d24a3c3d1fed1a9c0be2ee60
  import { useProjectPin } from "../hooks/useProjectGroupUpdate";
  import { useSidebarProjectGroups } from "../hooks/useSidebarProjectGroups";
  import { isCommandPaletteOpen, openCommandPalette } from "../commandPaletteBus";
-@@ -183,8 +181,6 @@ import {
+@@ -185,8 +183,6 @@ import {
  import type { SidebarThreadSummary } from "../types";
  import { resolveSidebarRowLayout } from "./sidebar/sidebarRowLayout";
  import { cn } from "~/lib/utils";
@@ -1148,7 +1151,7 @@ index 7a41993b0dbba1cd04a97f685c76a046b54ab4ef..c549c209d24a3c3d1fed1a9c0be2ee60
  import {
    buildDraftActionMenuItems,
    buildThreadActionMenuItems,
-@@ -200,21 +196,19 @@ import {
+@@ -202,21 +198,19 @@ import {
    buildBulkTitleRegenerationContextMenuItem,
    buildBulkUnpinContextMenuItem,
    deleteSelectedThreadEntries,
@@ -1171,7 +1174,7 @@ index 7a41993b0dbba1cd04a97f685c76a046b54ab4ef..c549c209d24a3c3d1fed1a9c0be2ee60
    searchSidebarThreads,
    shouldCreateNewThreadInCurrentProject,
    resolveScopedNewThreadProjectRef,
-@@ -245,7 +239,6 @@ import {
+@@ -247,7 +241,6 @@ import {
    snoozeWakeLabel,
    type SnoozePreset,
  } from "./Sidebar.snooze";
@@ -1179,12 +1182,13 @@ index 7a41993b0dbba1cd04a97f685c76a046b54ab4ef..c549c209d24a3c3d1fed1a9c0be2ee60
  import { deriveProviderEntriesByEnvironment } from "../providerInstances";
  import { useStableCallback } from "../hooks/useStableCallback";
  import {
-@@ -257,22 +250,10 @@ import { stackedThreadToast, toastManager } from "./ui/toast";
+@@ -259,23 +252,11 @@ import { stackedThreadToast, toastManager } from "./ui/toast";
  import { titleRegenerationToast } from "./threadTitleRegenerationToast";
  import { copyThreadReference } from "../lib/copyThreadReference";
  import { threadChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
 -import { Button } from "./ui/button";
 -import { isProjectPinShortcut, ProjectPinButton } from "./ProjectPinButton";
+ import { isInsideConfirmation } from "../shortcuts/dispatcher";
 -import {
 -  Combobox,
 -  ComboboxEmpty,
@@ -1204,7 +1208,7 @@ index 7a41993b0dbba1cd04a97f685c76a046b54ab4ef..c549c209d24a3c3d1fed1a9c0be2ee60
  import {
    composerDraftHasUserContent,
    DraftId,
-@@ -739,8 +720,7 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
+@@ -742,8 +723,7 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
        );
      } else {
        const section = resolveSidebarThreadSection({
@@ -1214,7 +1218,7 @@ index 7a41993b0dbba1cd04a97f685c76a046b54ab4ef..c549c209d24a3c3d1fed1a9c0be2ee60
          pinned: thread.pinnedAt != null,
        });
        (section === "snoozed"
-@@ -911,19 +891,6 @@ function useSidebarLookups() {
+@@ -914,19 +894,6 @@ function useSidebarLookups() {
    };
  }
  
@@ -1234,7 +1238,7 @@ index 7a41993b0dbba1cd04a97f685c76a046b54ab4ef..c549c209d24a3c3d1fed1a9c0be2ee60
  function canOperateThreads(
    threads: ReadonlyArray<Pick<SidebarThreadSummary, "environmentId">>,
    triage = false,
-@@ -970,6 +937,7 @@ function readRouteThreadKey(router: AnyRouter): string | null {
+@@ -973,6 +940,7 @@ function readRouteThreadKey(router: AnyRouter): string | null {
  
  export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReveal }) {
    const gt = useGT();
@@ -1242,7 +1246,7 @@ index 7a41993b0dbba1cd04a97f685c76a046b54ab4ef..c549c209d24a3c3d1fed1a9c0be2ee60
    const messages = useMessages();
    const {
      projects,
-@@ -1072,17 +1040,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1075,17 +1043,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
    const projectGroupsRef = useRef(projectGroups);
    const persistedProjectScopeKeys = useUiStateStore((store) => store.sidebarProjectScopeKeys);
    const setPersistedProjectScopeKeys = useUiStateStore((store) => store.setSidebarProjectScopeKeys);
@@ -1265,7 +1269,7 @@ index 7a41993b0dbba1cd04a97f685c76a046b54ab4ef..c549c209d24a3c3d1fed1a9c0be2ee60
    const chosenEnvironmentScope = resolveSidebarEnvironmentScope({
      environments,
      keys: persistedEnvironmentScopeKeys,
-@@ -1093,9 +1061,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1096,9 +1064,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
        : new Set(chosenEnvironmentScope.map((environment) => environment.environmentId));
    const allProjectSnapshotsReady = useAllEnvironmentProjectSnapshotsReady();
    const allProjectConfigsReady = useAtomValue(environmentProjects.projectConfigsReadyAtom);
@@ -1275,7 +1279,7 @@ index 7a41993b0dbba1cd04a97f685c76a046b54ab4ef..c549c209d24a3c3d1fed1a9c0be2ee60
    // Hold dropped rows until server placement is confirmed; block another pickup from replacing the hold.
    const [optimisticDrop, setOptimisticDrop] = useState<SidebarOptimisticDrop | null>(null);
    const threadSearchInputRef = useRef<HTMLInputElement>(null);
-@@ -1168,29 +1133,40 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1171,29 +1136,40 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      chosenEnvironmentIds,
      { projects, settings: projectGroupingSettings, primaryEnvironmentId },
    );
@@ -1337,7 +1341,7 @@ index 7a41993b0dbba1cd04a97f685c76a046b54ab4ef..c549c209d24a3c3d1fed1a9c0be2ee60
    const threads = useQuietThreadShells();
    const promotingDraftThreadKeys = usePromotingDraftThreadKeys();
    const listedThreads =
-@@ -1227,59 +1203,119 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1230,59 +1206,119 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      delegatedUnderParent,
      findThread: (key) => threads.find((candidate) => threadShellKey(candidate) === key),
    });
@@ -1495,7 +1499,7 @@ index 7a41993b0dbba1cd04a97f685c76a046b54ab4ef..c549c209d24a3c3d1fed1a9c0be2ee60
    };
    const revealActiveRow = useActiveRowReveal(routeReveal, routeRowThreadKey, routeKeyInPlace);
    const [departingThreadKey, setDepartingThreadKey] = useState<string | null>(null);
-@@ -1289,37 +1325,25 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1292,37 +1328,25 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
    const departRouteThread = (threadKey: string) => setDepartingThreadKey(threadKey);
    const stayOnRouteThread = (threadKey: string) =>
      setDepartingThreadKey((current) => (current === threadKey ? null : current));
@@ -1541,7 +1545,7 @@ index 7a41993b0dbba1cd04a97f685c76a046b54ab4ef..c549c209d24a3c3d1fed1a9c0be2ee60
        ? {}
        : { projectIds: scopedProjectRefs.map((projectRef) => projectRef.projectId) },
    );
-@@ -1368,15 +1392,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1371,15 +1395,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      setProjectGroupPinned,
      toggleProjectGroupPin,
    } = useProjectPin();
@@ -1562,7 +1566,7 @@ index 7a41993b0dbba1cd04a97f685c76a046b54ab4ef..c549c209d24a3c3d1fed1a9c0be2ee60
        openProjectSettings(projectGroup);
      },
    );
-@@ -1488,12 +1514,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1491,12 +1517,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      routeRowThreadKey,
      departingThreadKey,
      folderGroups: boringSidebarEnabled
@@ -1579,7 +1583,7 @@ index 7a41993b0dbba1cd04a97f685c76a046b54ab4ef..c549c209d24a3c3d1fed1a9c0be2ee60
        : null,
      keepEmptyFolders: (group) =>
        scopedProjectGroups.length > 0 || (group.pinned && !group.archived),
-@@ -2853,12 +2877,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2855,12 +2879,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                ),
                canTriage: threadTriagePermitted(threadRef.environmentId),
                branch: thread.branch ?? null,
@@ -1595,7 +1599,7 @@ index 7a41993b0dbba1cd04a97f685c76a046b54ab4ef..c549c209d24a3c3d1fed1a9c0be2ee60
                      }
                    : null,
                isPinned,
-@@ -2910,9 +2935,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2915,9 +2940,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
            case "filter-by-project":
              if (threadProjectGroup) {
                setProjectScopeKeys(
@@ -1611,7 +1615,7 @@ index 7a41993b0dbba1cd04a97f685c76a046b54ab4ef..c549c209d24a3c3d1fed1a9c0be2ee60
                );
              }
              return;
-@@ -3230,247 +3258,23 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3243,247 +3271,23 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                    onChange={setEnvironmentScopeKeys}
                  />
                }
@@ -1875,7 +1879,7 @@ index 7a41993b0dbba1cd04a97f685c76a046b54ab4ef..c549c209d24a3c3d1fed1a9c0be2ee60
                onNewThread={handleNewThreadClick}
                newThreadDisabled={projects.length === 0}
                newThreadShortcutLabel={newThreadShortcutLabel}
-@@ -3617,7 +3421,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3630,7 +3434,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                    </span>
                    <button
                      type="button"
@@ -1884,7 +1888,7 @@ index 7a41993b0dbba1cd04a97f685c76a046b54ab4ef..c549c209d24a3c3d1fed1a9c0be2ee60
                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-sidebar-border px-2.5 py-1 text-2xs font-medium text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
                    >
                      <T>Show all projects</T>
-@@ -3625,7 +3429,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3638,7 +3442,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                  </>
                ) : (
                  sidebarEmptyThreadsLabel(
@@ -4011,7 +4015,7 @@ index a8825006ba9d70764b94d0be8b8762b7b3d6445b..ff2a2f54eb0511eaf6be0648ebd6a5d6
    tooltip = label,
    className,
 diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
-index 5a9d8189b0a527b9a08e14579127e40bf3638ae0..66999b4b52580df7dbd56dbaaf8673c599015f5f 100644
+index 4b4d76dc2a803c75d8b7905f2f819f51fbfbba05..f52c6111c94b241dd418b9bfe66ef0d5d7de9a79 100644
 --- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
 +++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
 @@ -91,7 +91,7 @@ import {
@@ -4035,7 +4039,7 @@ index 5a9d8189b0a527b9a08e14579127e40bf3638ae0..66999b4b52580df7dbd56dbaaf8673c5
    resolveThreadLastVisitedAt,
    shouldRecedeSidebarThread,
    resolveWorkingStartedAt,
-@@ -852,14 +851,14 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+@@ -871,14 +870,14 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
      ? resolveThreadCurrentPullRequestLink(thread.pullRequests)
      : null;
  
@@ -4058,7 +4062,7 @@ index 5a9d8189b0a527b9a08e14579127e40bf3638ae0..66999b4b52580df7dbd56dbaaf8673c5
    const shouldRecede = shouldRecedeSidebarThread({
      status,
      isUnread,
-@@ -867,80 +866,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+@@ -886,80 +885,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
      isActive: props.isActive,
      isSelected,
    });
@@ -4302,10 +4306,10 @@ index 0000000000000000000000000000000000000000..13217179a2ca9a318e941667565110b8
 +  return { projects, activity, badges };
 +}
 diff --git a/apps/web/src/shortcutModifierState.ts b/apps/web/src/shortcutModifierState.ts
-index 8747d8b418d39e9f8308f65936de97bd1a110702..d76d5a78dfb461a4fd3114104ce18dfbe20c15f7 100644
+index 70dee96ca5ddc8c1ade93f0af95b0110bb1bffd1..835036671919f33054cd54b3428df269032fb4d8 100644
 --- a/apps/web/src/shortcutModifierState.ts
 +++ b/apps/web/src/shortcutModifierState.ts
-@@ -27,26 +27,42 @@ function areShortcutModifierStatesEqual(
+@@ -27,36 +27,45 @@ function areShortcutModifierStatesEqual(
    );
  }
  
@@ -4322,15 +4326,21 @@ index 8747d8b418d39e9f8308f65936de97bd1a110702..d76d5a78dfb461a4fd3114104ce18dfb
 +  return left.leftAltKey === right.leftAltKey && left.altGraphKey === right.altGraphKey;
 +}
 +
++interface HeldKeyTracker<TState> {
++  stateAfterKeyboardEvent: (current: TState, event: KeyboardEvent) => TState;
++  reset?: () => void;
++}
++
 +function createHeldKeyStore<TState>(
 +  empty: TState,
-+  stateAfterKeyboardEvent: (current: TState, event: KeyboardEvent) => TState,
++  tracker: HeldKeyTracker<TState>,
 +  areEqual: (left: TState, right: TState) => boolean,
 +  ignoreEditable: boolean,
 +) {
 +  let state = empty;
    const listeners = new Set<() => void>();
    let stopTracking: (() => void) | null = null;
+-  const heldModifierCodes = new Map<string, keyof ShortcutModifierState>();
  
 -  const updateState = (next: ShortcutModifierState) => {
 -    if (areShortcutModifierStatesEqual(state, next)) return;
@@ -4339,39 +4349,68 @@ index 8747d8b418d39e9f8308f65936de97bd1a110702..d76d5a78dfb461a4fd3114104ce18dfb
      state = next;
      for (const listener of listeners) listener();
    };
-   const onKeyboardEvent = (event: KeyboardEvent) => {
-     updateState(
-       ignoreEditable && isEditableFocused(event.target)
--        ? EMPTY_SHORTCUT_MODIFIER_STATE
--        : shortcutModifierStateAfterKeyboardEvent(state, event),
-+        ? empty
-+        : stateAfterKeyboardEvent(state, event),
-     );
-   };
    // Dictation tools can omit Meta keyup after synthetic paste, leaving jump hints stuck.
    const onResetEvent = () => {
+-    heldModifierCodes.clear();
 -    updateState(EMPTY_SHORTCUT_MODIFIER_STATE);
++    tracker.reset?.();
 +    updateState(empty);
+   };
+   const onKeyboardEvent = (event: KeyboardEvent) => {
+     if (ignoreEditable && isEditableFocused(event.target)) return onResetEvent();
+-    const modifier = normalizeModifierKey(event.key);
+-    if (modifier && event.type === "keydown") heldModifierCodes.set(event.code, modifier);
+-    if (modifier && event.type === "keyup") heldModifierCodes.delete(event.code);
+-    const next = shortcutModifierStateAfterKeyboardEvent(state, event);
+-    // Chromium reports the flag as released while the other side is still down, so trust tracked keys.
+-    // A lost keyup is pruned below by the next event whose flags drop the modifier.
+-    const otherSideHeld = modifier !== null && [...heldModifierCodes.values()].includes(modifier);
+-    const nextState = otherSideHeld ? { ...next, [modifier]: true } : next;
+-    for (const [code, held] of heldModifierCodes) {
+-      if (!nextState[held]) heldModifierCodes.delete(code);
+-    }
+-    updateState(nextState);
++    updateState(tracker.stateAfterKeyboardEvent(state, event));
    };
    const onFocus = (event: FocusEvent) => {
      if (ignoreEditable && isEditableFocused(event.target)) onResetEvent();
-@@ -63,7 +79,7 @@ function createShortcutModifierStore(ignoreEditable: boolean) {
+@@ -73,8 +82,8 @@ function createShortcutModifierStore(ignoreEditable: boolean) {
        window.removeEventListener("keyup", onKeyboardEvent, true);
        window.removeEventListener("paste", onResetEvent, true);
        window.removeEventListener("blur", onResetEvent);
+-      heldModifierCodes.clear();
 -      state = EMPTY_SHORTCUT_MODIFIER_STATE;
++      tracker.reset?.();
 +      state = empty;
      };
    };
  
-@@ -82,15 +98,49 @@ function createShortcutModifierStore(ignoreEditable: boolean) {
+@@ -93,15 +102,67 @@ function createShortcutModifierStore(ignoreEditable: boolean) {
    };
  }
  
 +function createShortcutModifierStore(ignoreEditable: boolean) {
++  const heldModifierCodes = new Map<string, keyof ShortcutModifierState>();
 +  return createHeldKeyStore(
 +    EMPTY_SHORTCUT_MODIFIER_STATE,
-+    shortcutModifierStateAfterKeyboardEvent,
++    {
++      stateAfterKeyboardEvent: (state, event) => {
++        const modifier = normalizeModifierKey(event.key);
++        if (modifier && event.type === "keydown") heldModifierCodes.set(event.code, modifier);
++        if (modifier && event.type === "keyup") heldModifierCodes.delete(event.code);
++        const next = shortcutModifierStateAfterKeyboardEvent(state, event);
++        // Chromium reports the flag as released while the other side is still down, so trust tracked keys.
++        // A lost keyup is pruned below by the next event whose flags drop the modifier.
++        const otherSideHeld =
++          modifier !== null && [...heldModifierCodes.values()].includes(modifier);
++        const nextState = otherSideHeld ? { ...next, [modifier]: true } : next;
++        for (const [code, held] of heldModifierCodes) {
++          if (!nextState[held]) heldModifierCodes.delete(code);
++        }
++        return nextState;
++      },
++      reset: () => heldModifierCodes.clear(),
++    },
 +    areShortcutModifierStatesEqual,
 +    ignoreEditable,
 +  );
@@ -4382,7 +4421,7 @@ index 8747d8b418d39e9f8308f65936de97bd1a110702..d76d5a78dfb461a4fd3114104ce18dfb
  const editableIgnoringShortcutModifierStore = createShortcutModifierStore(true);
 +const altKeySideStore = createHeldKeyStore(
 +  EMPTY_ALT_KEY_SIDE_STATE,
-+  altKeySideStateAfterKeyboardEvent,
++  { stateAfterKeyboardEvent: altKeySideStateAfterKeyboardEvent },
 +  areAltKeySideStatesEqual,
 +  false,
 +);
@@ -6356,7 +6395,7 @@ index bde94d9548673ed4e0ce0cd40cb6a2002cac884f..e3ffc3e67a01a790eafe05fd5955b99d
      set((state) => setSidebarEnvironmentScopeKeys(state, environmentKeys)),
    setPullRequestMergeMethod: (method) => set((state) => setPullRequestMergeMethod(state, method)),
 diff --git a/docs/user/thread-sidebar.md b/docs/user/thread-sidebar.md
-index af437e4a3bb8eb7f83aa05325d4300bc13af8e56..7aa533f216067019106cb6f0c97751b697a4e90a 100644
+index 3fc78347d2dae188321d94c08cac155dac017887..2da43e75a0d173362e8efc9af41cc83cfd2b39fa 100644
 --- a/docs/user/thread-sidebar.md
 +++ b/docs/user/thread-sidebar.md
 @@ -35,6 +35,19 @@ Enabled by default (**Settings → General → Working section**, per device). U
