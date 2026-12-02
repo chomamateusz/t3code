@@ -53,6 +53,8 @@ Port to 4c8a324e8f: upstream a03c43363b (#43206) turned docs/user/composer.md's 
 
 Port to 8bc6a06a12: useComposerContextImport.ts: upstream 99582d429f (#44226, pasted attachments finish downloading after switching threads) replaced the draft-key guard with ownsAttachment(), stages the image record and serializes it for the persisted draft before publishing it, and skips the ownership check for a cached copy because it resolves before the chip lands. Preparation (2000 px longest edge and byte limit) now runs before that staging for downloaded and cached images alike; the staged image takes the prepared file, its name and the resizeSnapShotSource-scaled source, and the byte fingerprint is read from the prepared file. Because preparation awaits, a cached image is checked for ownership too, so a chip deleted during decoding still never comes back. useComposerContextImport.browser.test.tsx: upstream's question, switch (now an unmount), reload and serialization-pause cases run with the PNG fixture; the reload case compares the restored bytes with that fixture instead of the text "notes", upstream's own image/cached row replaces this commit's duplicate, the delete-during-decode cases also assert that nothing was serialized, and the resized-snapshot case uses the hook's input without promptRef, attachmentTargetKeyRef and composerFilesRef. Upstream 0404f700e8 (#44008) changes docs/user/composer.md elsewhere.
 
+Port to 902d26de33: useComposerContextImport.browser.test.tsx conflicted only where upstream a14352667e (#46970) added a no-toast assertion and a reattach-marker file case to the delayed-import test; both are kept beside this commit's decode-delay cases, its deleted flag and its cached-image source check.
+
 Files:
 apps/web:
 - apps/web/src/components/chat/useComposerContextImport.browser.test.tsx
@@ -96,10 +98,10 @@ Model/harness: GPT-6 / Codex; port to 965ddc1d6c: Claude Opus 5.5 / Claude Code.
  12 files changed, 532 insertions(+), 125 deletions(-)
 
 diff --git a/apps/web/src/components/chat/useComposerContextImport.browser.test.tsx b/apps/web/src/components/chat/useComposerContextImport.browser.test.tsx
-index b2646c793f23dcc4b3bbd6406e30e3ae7c28d30f..374483c60fc7137afe712131b210f948058780da 100644
+index 7a0b4c8f9f5873988a58d5974c3a684c71ce1cfd..927b3f68bf537cdf2f8b72bef4cca021eb1df382 100644
 --- a/apps/web/src/components/chat/useComposerContextImport.browser.test.tsx
 +++ b/apps/web/src/components/chat/useComposerContextImport.browser.test.tsx
-@@ -62,6 +62,8 @@ function deferred<T>() {
+@@ -72,6 +72,8 @@ function deferred<T>() {
  it.each([
    { kind: "file", edit: "delete" },
    { kind: "image", edit: "delete" },
@@ -108,7 +110,7 @@ index b2646c793f23dcc4b3bbd6406e30e3ae7c28d30f..374483c60fc7137afe712131b210f948
    { kind: "image", edit: "retain" },
    { kind: "file", edit: "undo" },
    { kind: "file", edit: "retain" },
-@@ -118,18 +120,27 @@ it.each([
+@@ -129,18 +131,27 @@ it.each([
      },
    };
    const sourceEnvironmentId = EnvironmentId.make("clipboard-source");
@@ -146,7 +148,7 @@ index b2646c793f23dcc4b3bbd6406e30e3ae7c28d30f..374483c60fc7137afe712131b210f948
    );
    using _copy = {
      [Symbol.dispose]: () => rememberCopiedComposerAttachments(sourceEnvironmentId, new Map()),
-@@ -137,6 +148,8 @@ it.each([
+@@ -161,6 +172,8 @@ it.each([
    const downloaded = deferred<Response>();
    const requested = deferred<void>();
    const settled = deferred<void>();
@@ -155,7 +157,7 @@ index b2646c793f23dcc4b3bbd6406e30e3ae7c28d30f..374483c60fc7137afe712131b210f948
    const input = {
      environmentId: thread.environmentId,
      linkedEnvironments: new Map(),
-@@ -183,6 +196,20 @@ it.each([
+@@ -207,6 +220,20 @@ it.each([
        void resumeSerialization.promise.then(() => readAsDataURL.call(this, blob));
      });
    }
@@ -176,7 +178,7 @@ index b2646c793f23dcc4b3bbd6406e30e3ae7c28d30f..374483c60fc7137afe712131b210f948
    const contextId = ComposerContextId.make(`${kind}_source`);
    const attachmentFields = {
      version: 1 as const,
-@@ -190,8 +217,8 @@ it.each([
+@@ -214,8 +241,8 @@ it.each([
      label: "notes.txt",
      attachmentId: "source-attachment",
      name: "notes.txt",
@@ -187,7 +189,7 @@ index b2646c793f23dcc4b3bbd6406e30e3ae7c28d30f..374483c60fc7137afe712131b210f948
    };
    const attachment = (
      kind === "file"
-@@ -235,11 +262,17 @@ it.each([
+@@ -261,11 +288,17 @@ it.each([
      });
      if (isQuestion) pastedPrompt = "Question answer";
      store.setPrompt(target, pastedPrompt);
@@ -208,7 +210,7 @@ index b2646c793f23dcc4b3bbd6406e30e3ae7c28d30f..374483c60fc7137afe712131b210f948
        store.setPrompt(target, "Keep this edit");
      }
      if (edit === "undo") {
-@@ -258,7 +291,8 @@ it.each([
+@@ -284,7 +317,8 @@ it.each([
    if (edit === "question-close") closeQuestion();
    let slotsDuringSerialization: number | undefined;
    await act(async () => {
@@ -218,10 +220,10 @@ index b2646c793f23dcc4b3bbd6406e30e3ae7c28d30f..374483c60fc7137afe712131b210f948
      if (pauseSerialization) {
        await serializing.promise;
        slotsDuringSerialization = countQuestionAttachments([target]);
-@@ -268,10 +302,7 @@ it.each([
-     await settled.promise;
+@@ -295,10 +329,7 @@ it.each([
    });
    expect(pendingDraftWork.has(target)).toBe(false);
+   expect(toast).not.toHaveBeenCalled();
 -  if (
 -    kind === "image" &&
 -    (edit === "delete" || edit === "delete-annotation" || edit === "question-close")
@@ -230,7 +232,7 @@ index b2646c793f23dcc4b3bbd6406e30e3ae7c28d30f..374483c60fc7137afe712131b210f948
      expect(reader).not.toHaveBeenCalled();
    }
    if (pauseSerialization) expect(slotsDuringSerialization).toBe(1);
-@@ -281,7 +312,7 @@ it.each([
+@@ -308,7 +339,7 @@ it.each([
      await useComposerDraftStore.persist.rehydrate();
      const restored = store.getComposerDraft(target)?.images[0]?.file;
      expect(restored).not.toBe(inMemoryFile);
@@ -239,7 +241,7 @@ index b2646c793f23dcc4b3bbd6406e30e3ae7c28d30f..374483c60fc7137afe712131b210f948
    }
    if (edit === "question-close" || edit === "question-close-during-serialization") {
      expect(store.getComposerDraft(target)).toBeNull();
-@@ -289,11 +320,9 @@ it.each([
+@@ -316,9 +347,7 @@ it.each([
      return;
    }
    const draft = store.getComposerDraft(target)!;
@@ -248,12 +250,18 @@ index b2646c793f23dcc4b3bbd6406e30e3ae7c28d30f..374483c60fc7137afe712131b210f948
 -  );
 +  expect(draft.prompt).toBe(deleted ? "Keep this edit" : pastedPrompt);
    const attachments = kind === "file" ? draft.files : draft.images;
+   if (edit === "marker") {
+     expect(draft.files.map((file) => toKindScopedComposerContextId("file", file.id))).toEqual([
+@@ -326,7 +355,7 @@ it.each([
+     ]);
+     expect(await draft.files[0]?.file?.text()).toBe("notes");
+   }
 -  if (kind === "image" && edit === "retain")
 +  if (kind === "image" && (edit === "retain" || edit === "cached"))
      expect(draft.images[0]?.source).toEqual(
        attachment.kind === "image" ? attachment.source : undefined,
      );
-@@ -310,6 +339,108 @@ it.each([
+@@ -344,6 +373,108 @@ it.each([
    );
  });
  
@@ -363,7 +371,7 @@ index b2646c793f23dcc4b3bbd6406e30e3ae7c28d30f..374483c60fc7137afe712131b210f948
    "preserves thread identity across repeated pastes: %s",
    async (variant) => {
 diff --git a/apps/web/src/components/chat/useComposerContextImport.ts b/apps/web/src/components/chat/useComposerContextImport.ts
-index 8eb5b59638728445be32cedf6ba288b5e5274e7d..4e1d30e480e5d88d6ffdf2ef7bb6052d173f2565 100644
+index 1d3745f2d89d9d7a5fd48b62754f0eaa7cbd3caf..3da5ae48c0a0a5ec47cd613c1b777a08c418654b 100644
 --- a/apps/web/src/components/chat/useComposerContextImport.ts
 +++ b/apps/web/src/components/chat/useComposerContextImport.ts
 @@ -16,6 +16,7 @@ import {
@@ -374,7 +382,7 @@ index 8eb5b59638728445be32cedf6ba288b5e5274e7d..4e1d30e480e5d88d6ffdf2ef7bb6052d
  } from "@t3tools/contracts";
  import {
    type ComposerFileAttachment,
-@@ -71,6 +72,8 @@ import type { QueuedAttachmentContextBinding } from "./composerContextUndo";
+@@ -72,6 +73,8 @@ import type { QueuedAttachmentContextBinding } from "./composerContextUndo";
  import { matchRestorableQueuedAttachment } from "./queuedMessageEdit";
  import { appAtomRegistry } from "~/rpc/atomRegistry";
  import { environmentThreadDetails } from "~/state/threads";
@@ -383,7 +391,7 @@ index 8eb5b59638728445be32cedf6ba288b5e5274e7d..4e1d30e480e5d88d6ffdf2ef7bb6052d
  
  const isUnreachable = Schema.is(
    Schema.Union([ConnectionTransientError, ConnectionBlockedError, EnvironmentRpcUnavailableError]),
-@@ -217,19 +220,38 @@ export function useComposerContextImport(input: {
+@@ -219,19 +222,38 @@ export function useComposerContextImport(input: {
          return;
        }
        file = new File([blob], record.name, { type: record.mimeType || blob.type });
@@ -425,7 +433,7 @@ index 8eb5b59638728445be32cedf6ba288b5e5274e7d..4e1d30e480e5d88d6ffdf2ef7bb6052d
            }
          : null;
      const ownsAttachment = () => {
-@@ -247,8 +269,8 @@ export function useComposerContextImport(input: {
+@@ -249,8 +271,8 @@ export function useComposerContextImport(input: {
            draft?.previewAnnotations.some((annotation) => annotation.id === localId))
        );
      };
@@ -482,7 +490,7 @@ index 0915ed9df3b538b26f34d39ae482a35d88f185bd..1fb68ef7272dc5513f1de35a9dd2151c
            void store.syncPersistedAttachments(target, [capture]);
          }
 diff --git a/apps/web/src/components/preview/PreviewView.tsx b/apps/web/src/components/preview/PreviewView.tsx
-index 728b10119c992ac40c98866187d6520dfd3dc7fc..b62a57b814548dfd9a89730c4fee08860afdbb12 100644
+index d04c868c9def74228cb5be5d466d808b2019b1ef..2895a26301ffd3e7284d29d757e8a8c8e3840d81 100644
 --- a/apps/web/src/components/preview/PreviewView.tsx
 +++ b/apps/web/src/components/preview/PreviewView.tsx
 @@ -816,7 +816,7 @@ export function PreviewView({
@@ -495,7 +503,7 @@ index 728b10119c992ac40c98866187d6520dfd3dc7fc..b62a57b814548dfd9a89730c4fee0886
        const annotation = capture.status === "failed" ? { ...picked, screenshot: null } : picked;
        if (capture.status === "captured") await readComposerImageBytes(capture.file);
 diff --git a/apps/web/src/lib/imageCanvas.ts b/apps/web/src/lib/imageCanvas.ts
-index 145a97341b48d13ab71440838bd8b4622bf7e420..e5681afcee242ac09b169cbf29aee46ee2ae283f 100644
+index a2c3e98cb655ddb431bd3b1f56f6a684c47ba12f..bc84b64ca50ed20aed27926fc71a274e2dc3812e 100644
 --- a/apps/web/src/lib/imageCanvas.ts
 +++ b/apps/web/src/lib/imageCanvas.ts
 @@ -1,8 +1,4 @@
@@ -507,7 +515,7 @@ index 145a97341b48d13ab71440838bd8b4622bf7e420..e5681afcee242ac09b169cbf29aee46e
  
  // Canvas work shared by the main thread and imageCompression.worker.ts, so it imports no UI code.
  
-@@ -194,31 +190,53 @@ export const encodeCanvasOnThisThread: EncodeCanvas = async (
+@@ -218,31 +214,53 @@ export const encodeCanvasOnThisThread: EncodeCanvas = async (
    return blob?.type === mimeType ? blob : null;
  };
  
@@ -646,10 +654,10 @@ index fb4f90af5c9f43a7cd27d11102cae283a4e227b0..8a3b0b8780b236399eaaa91ee3729bd9
    });
  });
 diff --git a/apps/web/src/lib/imageCompression.test.ts b/apps/web/src/lib/imageCompression.test.ts
-index 87ede29ea5be5f8a84c5997709ad5ed24389c4d2..7bdd04db47d62de18f4f847d83dee489b8092363 100644
+index 07d6db865f5d6bc19d712fcc2d0c3bb1415f0504..c02427520ddea9f5108ce1dddfc49beb596ce432 100644
 --- a/apps/web/src/lib/imageCompression.test.ts
 +++ b/apps/web/src/lib/imageCompression.test.ts
-@@ -262,6 +262,72 @@ describe("compressImageForStash", () => {
+@@ -265,6 +265,72 @@ describe("compressImageForStash", () => {
      });
    });
  
@@ -722,7 +730,7 @@ index 87ede29ea5be5f8a84c5997709ad5ed24389c4d2..7bdd04db47d62de18f4f847d83dee489
    it("compressImageToByteLimit refuses sources above the decode-safety ceiling", async () => {
      const bitmapSpy = vi.fn();
      vi.stubGlobal("createImageBitmap", bitmapSpy);
-@@ -376,6 +442,31 @@ describe("HEIC attachment preparation", () => {
+@@ -379,6 +445,31 @@ describe("HEIC attachment preparation", () => {
      ]);
    });
  
@@ -754,7 +762,7 @@ index 87ede29ea5be5f8a84c5997709ad5ed24389c4d2..7bdd04db47d62de18f4f847d83dee489
    it("rejects oversized HEIC dimensions before loading the decoder", async () => {
      const original = makeHeicFile({ width: 16_000, height: 4001 });
  
-@@ -488,22 +579,69 @@ describe("attachment max edge", () => {
+@@ -503,22 +594,69 @@ describe("attachment max edge", () => {
      expect(result.ok && result.imageSize).toEqual({ width: 1500, height: 2000 });
    });
  
@@ -836,7 +844,7 @@ index 87ede29ea5be5f8a84c5997709ad5ed24389c4d2..7bdd04db47d62de18f4f847d83dee489
  });
  
 diff --git a/apps/web/src/lib/imageCompression.ts b/apps/web/src/lib/imageCompression.ts
-index 9e44ec75d242ac549889cc46e9d8605da55c6e27..277f591bfcb63f279f556efcafe715369e7a8506 100644
+index df3249d511e7e8bbccb0b264239cb59f6fb5d131..e10f6e9364732282ddd93b9c00e5e969d00309c4 100644
 --- a/apps/web/src/lib/imageCompression.ts
 +++ b/apps/web/src/lib/imageCompression.ts
 @@ -10,7 +10,8 @@ import {
@@ -849,7 +857,7 @@ index 9e44ec75d242ac549889cc46e9d8605da55c6e27..277f591bfcb63f279f556efcafe71536
    iccProfileIsDisplayP3,
    type ImageSize,
    MAX_IMAGE_METADATA_BYTES,
-@@ -384,8 +385,10 @@ async function reencodeWithinBudget(
+@@ -398,8 +399,10 @@ async function reencodeWithinBudget(
    file: File,
    budgetChars: number,
    preferredMimeType?: "image/jpeg",
@@ -860,7 +868,7 @@ index 9e44ec75d242ac549889cc46e9d8605da55c6e27..277f591bfcb63f279f556efcafe71536
      return { ok: false, reason: "too-large" };
    }
  
-@@ -393,8 +396,9 @@ async function reencodeWithinBudget(
+@@ -407,8 +410,9 @@ async function reencodeWithinBudget(
    let colorSpace: PredefinedColorSpace;
    try {
      colorSpace = await readImageColorSpace(file);
@@ -871,7 +879,7 @@ index 9e44ec75d242ac549889cc46e9d8605da55c6e27..277f591bfcb63f279f556efcafe71536
      return { ok: false, reason: "unreadable" };
    }
  
-@@ -468,26 +472,13 @@ export async function compressImageForStash(
+@@ -482,26 +486,13 @@ export async function compressImageForStash(
    }
  }
  
@@ -904,7 +912,7 @@ index 9e44ec75d242ac549889cc46e9d8605da55c6e27..277f591bfcb63f279f556efcafe71536
  }
  
  export async function compressImageToByteLimit(
-@@ -495,21 +486,33 @@ export async function compressImageToByteLimit(
+@@ -509,21 +500,33 @@ export async function compressImageToByteLimit(
    maxBytes: number,
    options?: { preferredMimeType?: "image/jpeg"; sourceSizeBytes?: number },
  ): Promise<CompressImageFileResult> {
@@ -1121,7 +1129,7 @@ index 8f8b944e2fa1ce73444ca9f27e41d37da76b07af..fdd8b9af2e1ca40c29b5d3eb0885a10e
      return { status: "failed" };
    }
 diff --git a/docs/user/composer.md b/docs/user/composer.md
-index 41788200aa105eb862620c633e7b21204988fc19..c587872b1103b2cc8ba8c51fc8298fe97f1a6b62 100644
+index 564e6d8320d7639c81533d387b6903a7dbfcce75..6f7388cf97079d6fc630edf79cd4d2d45c4a0908 100644
 --- a/docs/user/composer.md
 +++ b/docs/user/composer.md
 @@ -25,7 +25,7 @@ Attach up to **100 files** per message:
