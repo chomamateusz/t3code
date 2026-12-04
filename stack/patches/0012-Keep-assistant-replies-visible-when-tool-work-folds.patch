@@ -23,6 +23,8 @@ Integration details:
 Port to 965ddc1d6c:
 - Upstream #28125 (Legend List 3.7.2) added the browser test that keeps following a streaming turn after its heading is expanded at the bottom. Its only folded content was an earlier assistant reply, which this commit keeps visible, so the turn had no Worked for heading and the test failed here while passing on 965ddc1d6c. The fixture now folds a completed reasoning entry and still checks that the list follows the stream after expanding. deriveTurnFolds did not change upstream.
 
+Port to a86306b39d: upstream c89933c0f5 (#47146) now keeps some replies visible in collapsed turn folds (the reply before an answered question or a steer, and the answer a short sign-off followed) and finds the terminal entry inside deriveTurnFolds; this commit's rule, which skips every assistant message there, replaces upstream's terminal-entry check, and upstream's fold-retained replies and blank-reply filtering stay. MessagesTimeline.logic.test.ts: upstream's "counts subagents, result cards, and hidden tools as real work" expected the earlier reply to fold in the default and hideAll views; with this commit it stays visible there, so those two assertions expect it, and the zen assertion is unchanged. MessagesTimeline.browser.test.tsx: upstream added a Ran check tool step to the two worked-for heading fixtures so their turns still fold; this commit's reasoning fixtures already fold and are kept.
+
 Files:
 apps/web:
 - apps/web/src/components/chat/MessagesTimeline.browser.test.tsx
@@ -50,13 +52,13 @@ superseded-reply delta.
 
 Model/harness: port to 965ddc1d6c: Claude Opus 5.5 / Claude Code.
 ---
- .../chat/MessagesTimeline.browser.test.tsx    | 109 ++++++-
- .../chat/MessagesTimeline.logic.test.ts       | 304 ++++++++++++++++--
+ .../chat/MessagesTimeline.browser.test.tsx    | 111 ++++++-
+ .../chat/MessagesTimeline.logic.test.ts       | 308 ++++++++++++++++--
  .../components/chat/MessagesTimeline.logic.ts |  28 +-
- 3 files changed, 405 insertions(+), 36 deletions(-)
+ 3 files changed, 407 insertions(+), 40 deletions(-)
 
 diff --git a/apps/web/src/components/chat/MessagesTimeline.browser.test.tsx b/apps/web/src/components/chat/MessagesTimeline.browser.test.tsx
-index f1810a44a8f891296d79bf9b37b6e52f028d5f63..d64811308a86939c928b58599ef91d2ea8f4b4a5 100644
+index 6db6b64a2178f70b83c80aae0c960d8678f0b7b1..21905b0f0240a783f5d3fd343f8cb57b5d9f446a 100644
 --- a/apps/web/src/components/chat/MessagesTimeline.browser.test.tsx
 +++ b/apps/web/src/components/chat/MessagesTimeline.browser.test.tsx
 @@ -552,9 +552,79 @@ describe("MessagesTimeline work rows", () => {
@@ -139,11 +141,12 @@ index f1810a44a8f891296d79bf9b37b6e52f028d5f63..d64811308a86939c928b58599ef91d2e
      const container = document.createElement("div");
      // Keep the heading on screen so Playwright does not scroll it before clicking.
      container.style.cssText =
-@@ -566,7 +636,35 @@ describe("MessagesTimeline work rows", () => {
+@@ -566,8 +636,35 @@ describe("MessagesTimeline work rows", () => {
            ...Array.from({ length: 12 }, (_, index) =>
              message(`Earlier context ${index}`, {}, `context-${index}`),
            ),
 -          message("Progress details\n\n".repeat(50), { role: "assistant", runId }, "progress"),
+-          work("work-step", { runId, label: "Ran check", tone: "tool" }),
 +          work("first-thought", {
 +            runId,
 +            itemType: "reasoning",
@@ -176,7 +179,7 @@ index f1810a44a8f891296d79bf9b37b6e52f028d5f63..d64811308a86939c928b58599ef91d2e
            message("Done", { role: "assistant", runId }, "final"),
          ]}
        />,
-@@ -576,6 +674,7 @@ describe("MessagesTimeline work rows", () => {
+@@ -577,6 +674,7 @@ describe("MessagesTimeline work rows", () => {
      // LegendList keeps rows click-through until its initial scroll settles on animation
      // frames, which the fake clock below would freeze.
      await expect.element(heading).toHaveStyle({ pointerEvents: "auto" });
@@ -184,11 +187,12 @@ index f1810a44a8f891296d79bf9b37b6e52f028d5f63..d64811308a86939c928b58599ef91d2e
      const viewport = props.listRef.current!.getScrollableNode()!;
      // Legend keeps rows transparent and unclickable until its initial scroll settles.
      await vi.waitFor(() => {
-@@ -607,7 +706,13 @@ describe("MessagesTimeline work rows", () => {
+@@ -608,8 +706,13 @@ describe("MessagesTimeline work rows", () => {
        ...Array.from({ length: 12 }, (_, index) =>
          message(`Earlier context ${index}`, {}, `context-${index}`),
        ),
 -      message("Progress details\n\n".repeat(50), { role: "assistant", runId }, "progress"),
+-      work("work-step", { runId, label: "Ran check", tone: "tool" }),
 +      work("progress-thought", {
 +        runId,
 +        itemType: "reasoning",
@@ -200,7 +204,7 @@ index f1810a44a8f891296d79bf9b37b6e52f028d5f63..d64811308a86939c928b58599ef91d2e
      ];
      await using screen = await render(<MessagesTimeline {...props} timelineEntries={entries} />, {
 diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.test.ts b/apps/web/src/components/chat/MessagesTimeline.logic.test.ts
-index 5531a575fe9c22703d48f77e2ea85b00ea864700..acda513821865461c3eef95b2b4b539a1deef892 100644
+index 36af601745ada4a31912a550025e16fe30834cb8..7a73bb428f72054861612014aedbcf8a3d0dfa98 100644
 --- a/apps/web/src/components/chat/MessagesTimeline.logic.test.ts
 +++ b/apps/web/src/components/chat/MessagesTimeline.logic.test.ts
 @@ -1156,7 +1156,106 @@ describe("deriveMessagesTimelineRows", () => {
@@ -387,7 +391,19 @@ index 5531a575fe9c22703d48f77e2ea85b00ea864700..acda513821865461c3eef95b2b4b539a
        "thread-created-entry",
        "assistant-final-entry",
      ]);
-@@ -3426,6 +3521,8 @@ describe("v2 run and attempt history", () => {
+@@ -3216,9 +3311,9 @@ describe("v2 run and attempt history", () => {
+         proposedPlan: { id: "plan-1", runId, planMarkdown: "# Plan", status: "active" },
+       } as never;
+       for (const work of [subagent, render, sent, proposedPlan, tool("work-1", 5)]) {
+-        expect(rowIds(turn(work))).not.toContain("assistant-plan");
++        expect(rowIds(turn(work))).toContain("assistant-plan");
+         expect(rowIds(turn(work), "zen")).not.toContain("assistant-plan");
+-        expect(rowIds(turn(work), "hideAll")).not.toContain("assistant-plan");
++        expect(rowIds(turn(work), "hideAll")).toContain("assistant-plan");
+       }
+     });
+   });
+@@ -3560,6 +3655,8 @@ describe("v2 run and attempt history", () => {
        })),
      });
      expect(deferredTailRows.some((row) => row.kind === "attempt-fold")).toBe(true);
@@ -396,7 +412,7 @@ index 5531a575fe9c22703d48f77e2ea85b00ea864700..acda513821865461c3eef95b2b4b539a
    });
  
    describe("a steer that supersedes an attempt", () => {
-@@ -3481,6 +3578,7 @@ describe("v2 run and attempt history", () => {
+@@ -3615,6 +3712,7 @@ describe("v2 run and attempt history", () => {
        toolCallVisibility: "showAll" | "zen" = "showAll",
        phase?: "commentary" | "partial_answer" | "final_answer",
        nativeSteer = false,
@@ -404,7 +420,7 @@ index 5531a575fe9c22703d48f77e2ea85b00ea864700..acda513821865461c3eef95b2b4b539a
      ) =>
        deriveMessagesTimelineRows({
          toolCallVisibility,
-@@ -3536,38 +3634,160 @@ describe("v2 run and attempt history", () => {
+@@ -3670,38 +3768,160 @@ describe("v2 run and attempt history", () => {
            startedAt: at(0),
            completedAt: runStatus === "completed" ? at(14) : null,
          },
@@ -577,7 +593,7 @@ index 5531a575fe9c22703d48f77e2ea85b00ea864700..acda513821865461c3eef95b2b4b539a
    });
  
    it("hides the interruption request while keeping intervening work and the result", () => {
-@@ -4480,7 +4700,7 @@ describe("linked timeline resources", () => {
+@@ -4614,7 +4834,7 @@ describe("linked timeline resources", () => {
      },
    );
  
@@ -586,7 +602,7 @@ index 5531a575fe9c22703d48f77e2ea85b00ea864700..acda513821865461c3eef95b2b4b539a
      const timelineEntries = [
        {
          kind: "message" as const,
-@@ -4514,7 +4734,8 @@ describe("linked timeline resources", () => {
+@@ -4648,7 +4868,8 @@ describe("linked timeline resources", () => {
      ];
      const collapsed = deriveMessagesTimelineRows({ ...common, timelineEntries });
      expect(collapsed.map((row) => row.id)).toEqual([
@@ -596,7 +612,7 @@ index 5531a575fe9c22703d48f77e2ea85b00ea864700..acda513821865461c3eef95b2b4b539a
        "final",
        "summary:created",
        "assistant-meta:final",
-@@ -4528,7 +4749,6 @@ describe("linked timeline resources", () => {
+@@ -4662,7 +4883,6 @@ describe("linked timeline resources", () => {
        expandedRunIds: new Set([runId]),
      });
      expect(expanded.map((row) => row.id)).toEqual([
@@ -604,7 +620,7 @@ index 5531a575fe9c22703d48f77e2ea85b00ea864700..acda513821865461c3eef95b2b4b539a
        "intro",
        "created",
        "final",
-@@ -4553,9 +4773,24 @@ describe("linked timeline resources", () => {
+@@ -4687,9 +4907,24 @@ describe("linked timeline resources", () => {
          updatedAt: `2026-09-08T10:00:0${second}Z`,
        },
      });
@@ -629,7 +645,7 @@ index 5531a575fe9c22703d48f77e2ea85b00ea864700..acda513821865461c3eef95b2b4b539a
        event("created", "thread_created"),
        message("after-steer", "assistant", 3),
        message("final", "assistant", 4),
-@@ -4570,8 +4805,10 @@ describe("linked timeline resources", () => {
+@@ -4704,8 +4939,10 @@ describe("linked timeline resources", () => {
      expect(rowIds([runId])).not.toContain("created");
      expect(rowIds([segmentKey])).toEqual([
        `turn-fold:${runId}`,
@@ -640,7 +656,7 @@ index 5531a575fe9c22703d48f77e2ea85b00ea864700..acda513821865461c3eef95b2b4b539a
        "created",
        "after-steer",
        "final",
-@@ -5447,6 +5684,7 @@ describe("subagent continued by a later turn", () => {
+@@ -5581,6 +5818,7 @@ describe("subagent continued by a later turn", () => {
        "answer-1",
        "prompt-2",
        `turn-fold:${run2}`,
@@ -649,10 +665,10 @@ index 5531a575fe9c22703d48f77e2ea85b00ea864700..acda513821865461c3eef95b2b4b539a
      ]);
    });
 diff --git a/apps/web/src/components/chat/MessagesTimeline.logic.ts b/apps/web/src/components/chat/MessagesTimeline.logic.ts
-index 17555cd359c446b19b955dd7a8e272269ee71981..538eec8faaac5615660a33633b5f999d1196ebed 100644
+index 23559ecddedc9c5de99eee024e7805f7cb525550..3861fd11ceb35807a3592a48eb19ec6f5982b3ee 100644
 --- a/apps/web/src/components/chat/MessagesTimeline.logic.ts
 +++ b/apps/web/src/components/chat/MessagesTimeline.logic.ts
-@@ -866,6 +866,30 @@ function retainedAssistantReplyEntryIds(
+@@ -871,6 +871,30 @@ function retainedAssistantReplyEntryIds(
    return replyEntryIds;
  }
  
@@ -683,7 +699,7 @@ index 17555cd359c446b19b955dd7a8e272269ee71981..538eec8faaac5615660a33633b5f999d
  function deriveSupersededAttemptFolds(
    timelineEntries: ReadonlyArray<TimelineEntry>,
    unfoldedRunIds: ReadonlySet<RunId>,
-@@ -877,11 +901,13 @@ function deriveSupersededAttemptFolds(
+@@ -882,11 +906,13 @@ function deriveSupersededAttemptFolds(
        entry.attempt !== undefined && retainedReplyEntryIds.has(entry.id) ? [entry.attempt.id] : [],
      ),
    );
@@ -697,11 +713,11 @@ index 17555cd359c446b19b955dd7a8e272269ee71981..538eec8faaac5615660a33633b5f999d
        unfoldedRunIds.has(entry.attempt.runId) ||
        (entry.kind === "message" && entry.message.role === "user") ||
        (entry.kind === "event" && entry.projectedItem.item.type === "handoff") ||
-@@ -1220,7 +1246,7 @@ function deriveTurnFolds(input: {
+@@ -1324,7 +1350,7 @@ function deriveTurnFolds(input: {
      // Folded dividers lose their place in the turn, so only the latest stays visible.
      const visibleCompactionId = group.entries.findLast(timelineEntryIsCompaction)?.id;
      for (const [index, entry] of group.entries.entries()) {
--      if (entry.id === group.terminalEntry?.id) {
+-      if (entry === terminalEntry) {
 +      if (entry.kind === "message" && entry.message.role === "assistant") {
          continue;
        }
