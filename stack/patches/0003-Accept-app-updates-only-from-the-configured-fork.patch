@@ -104,7 +104,7 @@ Tests:
 - apps/desktop/src/app/DesktopApp.test.ts
 - apps/desktop/src/app/DesktopStartupRecovery.test.ts
 - apps/desktop/src/electron/ElectronUpdater.test.ts
-- apps/desktop/src/updates/DesktopRemoteUpdates.test.ts
+- apps/desktop/src/updates/DesktopRemoteUpdates.test.ts (checking and downloading reports are separate from the terminal result).
 - apps/desktop/src/updates/DesktopUpdates.test.ts
 - apps/desktop/src/updates/forkFeedPolicy.test.ts
 - apps/desktop/src/updates/forkUpdateProvider.test.ts
@@ -132,7 +132,7 @@ Model/harness: GPT-6 / Codex; port to 965ddc1d6c: Claude Opus 5.5 / Claude Code.
  .../desktop/src/app/DesktopStartupRecovery.ts |  15 +-
  .../src/electron/ElectronUpdater.test.ts      |  22 +
  apps/desktop/src/electron/ElectronUpdater.ts  |   7 +-
- .../src/updates/DesktopRemoteUpdates.test.ts  | 135 +++++-
+ .../src/updates/DesktopRemoteUpdates.test.ts  | 124 ++++-
  .../src/updates/DesktopRemoteUpdates.ts       |  11 +
  apps/desktop/src/updates/DesktopUpdates.ts    |  92 +++-
  .../src/updates/forkFeedPolicy.test.ts        | 240 ++++++++++
@@ -158,7 +158,7 @@ Model/harness: GPT-6 / Codex; port to 965ddc1d6c: Claude Opus 5.5 / Claude Code.
  scripts/build-desktop-artifact.ts             |  15 +-
  scripts/verify-fork-update-feed.test.ts       |  37 ++
  scripts/verify-fork-update-feed.ts            |  36 ++
- 32 files changed, 1597 insertions(+), 74 deletions(-)
+ 32 files changed, 1588 insertions(+), 72 deletions(-)
  create mode 100644 .github/workflows/release-fork.yml
  create mode 100644 apps/desktop/src/updates/forkFeedPolicy.test.ts
  create mode 100644 apps/desktop/src/updates/forkUpdateProvider.test.ts
@@ -766,14 +766,15 @@ index 008cdf4fbbb54aeb89cc2b18c817643b10e6b26c..4377ba259634a03ced6e9579f4f1b404
      });
    }),
 diff --git a/apps/desktop/src/updates/DesktopRemoteUpdates.test.ts b/apps/desktop/src/updates/DesktopRemoteUpdates.test.ts
-index 5cdf2ba1b56dc80adc27db2a027e5ec19a5e7dbc..1b1e0beb6df541306bfc6e031ec705020b160cb8 100644
+index 147160c624fdabbbe24ec249e2c36ae7e8e98186..f11fb2da4fd4817888700217ca3765a6d43ae5e2 100644
 --- a/apps/desktop/src/updates/DesktopRemoteUpdates.test.ts
 +++ b/apps/desktop/src/updates/DesktopRemoteUpdates.test.ts
-@@ -40,10 +40,15 @@ function runRemoteUpdatesTest(
+@@ -40,11 +40,16 @@ function runRemoteUpdatesTest(
    harness: ReturnType<typeof makeHarness>,
    body: (context: {
      readonly reports: DesktopUpdateStatusReport[];
 +    readonly nextReport: Effect.Effect<DesktopUpdateStatusReport>;
+     readonly takeTerminalReport: Effect.Effect<DesktopUpdateStatusReport>;
      readonly requests: Queue.Queue<DesktopTelemetryRequestDesktopUpdate>;
      readonly commits: Queue.Queue<DesktopTelemetryCommitDesktopUpdate>;
      readonly cancellations: Queue.Queue<DesktopTelemetryCancelDesktopUpdate>;
@@ -786,39 +787,31 @@ index 5cdf2ba1b56dc80adc27db2a027e5ec19a5e7dbc..1b1e0beb6df541306bfc6e031ec70502
  ) {
    return Effect.scoped(
      Effect.gen(function* () {
-@@ -51,6 +56,7 @@ function runRemoteUpdatesTest(
+@@ -52,6 +57,7 @@ function runRemoteUpdatesTest(
        const commits = yield* Queue.unbounded<DesktopTelemetryCommitDesktopUpdate>();
        const cancellations = yield* Queue.unbounded<DesktopTelemetryCancelDesktopUpdate>();
        const reports: DesktopUpdateStatusReport[] = [];
 +      const reportQueue = yield* Queue.unbounded<DesktopUpdateStatusReport>();
+       const terminals = yield* Queue.unbounded<DesktopUpdateStatusReport>();
        const publisher = DesktopTelemetryPublisher.DesktopTelemetryPublisher.of({
          latest: Effect.succeedNone,
-         changes: Stream.empty,
-@@ -60,7 +66,7 @@ function runRemoteUpdatesTest(
-         publishUpdateReport: (report) =>
+@@ -63,6 +69,7 @@ function runRemoteUpdatesTest(
            Effect.sync(() => {
              reports.push(report);
--          }),
-+          }).pipe(Effect.andThen(Queue.offer(reportQueue, report)), Effect.asVoid),
-         updateRequests: Stream.fromQueue(requests),
-         updateCommits: Stream.fromQueue(commits),
-         updateCancellations: Stream.fromQueue(cancellations),
-@@ -72,7 +78,13 @@ function runRemoteUpdatesTest(
-         Effect.provideService(DesktopTelemetryPublisher.DesktopTelemetryPublisher, publisher),
-       );
+           }).pipe(
++            Effect.andThen(Queue.offer(reportQueue, report)),
+             Effect.andThen(
+               report.outcome === undefined ? Effect.void : Queue.offer(terminals, report),
+             ),
+@@ -81,6 +88,7 @@ function runRemoteUpdatesTest(
        yield* settle;
--      yield* body({ reports, requests, commits, cancellations });
-+      yield* body({
-+        reports,
+       yield* body({
+         reports,
 +        nextReport: Queue.take(reportQueue),
-+        requests,
-+        commits,
-+        cancellations,
-+      });
-     }),
-   ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
- }
-@@ -82,6 +94,90 @@ function terminalReports(reports: DesktopUpdateStatusReport[]): DesktopUpdateSta
+         takeTerminalReport: Queue.take(terminals),
+         requests,
+         commits,
+@@ -95,6 +103,97 @@ function terminalReports(reports: DesktopUpdateStatusReport[]): DesktopUpdateSta
  }
  
  describe("DesktopRemoteUpdates", () => {
@@ -882,26 +875,33 @@ index 5cdf2ba1b56dc80adc27db2a027e5ec19a5e7dbc..1b1e0beb6df541306bfc6e031ec70502
 +        quitAndInstall: Deferred.succeed(installed, undefined).pipe(Effect.asVoid),
 +        env: { T3CODE_DESKTOP_MOCK_UPDATES: "false" },
 +      });
-+      yield* runRemoteUpdatesTest(harness, ({ requests, commits, nextReport }) =>
-+        Effect.gen(function* () {
-+          yield* Queue.offer(requests, request("fork-allowed"));
-+          let report = yield* nextReport;
-+          while (report.requestId !== "fork-allowed" || report.state.status !== "checking")
-+            report = yield* nextReport;
-+          harness.emit("update-available", { version: "0.0.46-fork.2" });
-+          while (report.state.status !== "downloading") report = yield* nextReport;
-+          harness.emit("update-downloaded", { version: "0.0.46-fork.2" });
-+          while (report.outcome !== "ready-to-install") report = yield* nextReport;
-+          assert.equal(report.state.downloadedVersion, "0.0.46-fork.2");
-+          yield* Queue.offer(commits, {
-+            version: 1,
-+            type: "commitDesktopUpdate",
-+            requestId: "fork-allowed",
-+          });
-+          yield* Deferred.await(installed);
-+          assert.equal(harness.downloadCount(), 1);
-+          assert.equal(harness.quitAndInstalls(), 1);
-+        }),
++      yield* runRemoteUpdatesTest(
++        harness,
++        ({ requests, commits, nextReport, takeTerminalReport }) =>
++          Effect.gen(function* () {
++            yield* Queue.offer(requests, request("fork-allowed"));
++            let report = yield* nextReport;
++            while (report.requestId !== "fork-allowed" || report.state.status !== "checking")
++              report = yield* nextReport;
++            assert.isUndefined(report.outcome);
++            harness.emit("update-available", { version: "0.0.46-fork.2" });
++            while (report.state.status !== "downloading") report = yield* nextReport;
++            assert.equal(report.requestId, "fork-allowed");
++            assert.isUndefined(report.outcome);
++            harness.emit("update-downloaded", { version: "0.0.46-fork.2" });
++            const terminal = yield* takeTerminalReport;
++            assert.equal(terminal.requestId, "fork-allowed");
++            assert.equal(terminal.outcome, "ready-to-install");
++            assert.equal(terminal.state.downloadedVersion, "0.0.46-fork.2");
++            yield* Queue.offer(commits, {
++              version: 1,
++              type: "commitDesktopUpdate",
++              requestId: "fork-allowed",
++            });
++            yield* Deferred.await(installed);
++            assert.equal(harness.downloadCount(), 1);
++            assert.equal(harness.quitAndInstalls(), 1);
++          }),
 +      );
 +    }),
 +  );
@@ -909,9 +909,9 @@ index 5cdf2ba1b56dc80adc27db2a027e5ec19a5e7dbc..1b1e0beb6df541306bfc6e031ec70502
    it.effect("drives check, download, and install with no local confirmation", () => {
      const harness = makeHarness();
  
-@@ -185,6 +281,39 @@ describe("DesktopRemoteUpdates", () => {
-     );
-   });
+@@ -239,6 +338,29 @@ describe("DesktopRemoteUpdates", () => {
+     },
+   );
  
 +  it.effect("refuses a remote track switch pinned out by the fork build", () => {
 +    const harness = makeHarness({
@@ -919,27 +919,17 @@ index 5cdf2ba1b56dc80adc27db2a027e5ec19a5e7dbc..1b1e0beb6df541306bfc6e031ec70502
 +      appUpdateYml: "provider: github\nowner: chomamateusz\nrepo: t3code\n",
 +      env: { T3CODE_DESKTOP_MOCK_UPDATES: "false" },
 +    });
-+    return runRemoteUpdatesTest(harness, ({ nextReport, requests }) =>
++    return runRemoteUpdatesTest(harness, ({ takeTerminalReport, requests }) =>
 +      Effect.gen(function* () {
 +        yield* Queue.offer(requests, {
 +          ...request("req-fork-track"),
 +          channel: "nightly",
 +          targetVersion: "1.2.4-nightly.20261027.1",
 +        });
-+        const terminal = yield* Stream.fromEffectRepeat(nextReport).pipe(
-+          Stream.filter(
-+            (report) => report.requestId === "req-fork-track" && report.outcome !== undefined,
-+          ),
-+          Stream.runHead,
-+        );
-+        assert.equal(terminal._tag, "Some");
-+        if (terminal._tag === "Some") {
-+          assert.equal(terminal.value.outcome, "failed");
-+          assert.equal(
-+            terminal.value.reason,
-+            "This build does not offer the requested update track.",
-+          );
-+        }
++        const terminal = yield* takeTerminalReport;
++        assert.equal(terminal.requestId, "req-fork-track");
++        assert.equal(terminal.outcome, "failed");
++        assert.equal(terminal.reason, "This build does not offer the requested update track.");
 +        assert.equal(harness.downloadCount(), 0);
 +        assert.equal(harness.quitAndInstalls(), 0);
 +      }),
@@ -950,10 +940,10 @@ index 5cdf2ba1b56dc80adc27db2a027e5ec19a5e7dbc..1b1e0beb6df541306bfc6e031ec70502
      // In-memory settings keep the channel write off real disk I/O.
      const harness = makeHarness({ beforeSetUpdateChannel: Effect.void });
 diff --git a/apps/desktop/src/updates/DesktopRemoteUpdates.ts b/apps/desktop/src/updates/DesktopRemoteUpdates.ts
-index ce2f23ab3e781e724be26ae1f9fec05770d72e94..b1d31456e37d20885db7f9f005f6ef1382b6515b 100644
+index 816e4db971ca51f95337ee5715e8740c73139b3e..d07b2da841712c09f19cae191d4f2fffc64acb2d 100644
 --- a/apps/desktop/src/updates/DesktopRemoteUpdates.ts
 +++ b/apps/desktop/src/updates/DesktopRemoteUpdates.ts
-@@ -249,6 +249,17 @@ export const listen: Effect.Effect<
+@@ -253,6 +253,17 @@ export const listen: Effect.Effect<
            // A host already running the target only needed its track saved; installing a newer
            // build here would restart it without the dialog having said so.
            const state = yield* updates.getState;
@@ -972,7 +962,7 @@ index ce2f23ab3e781e724be26ae1f9fec05770d72e94..b1d31456e37d20885db7f9f005f6ef13
              yield* publishReport(state, { outcome: "up-to-date" }, request.requestId);
              return;
 diff --git a/apps/desktop/src/updates/DesktopUpdates.ts b/apps/desktop/src/updates/DesktopUpdates.ts
-index 7ddb9a0ed05872f3fc50705cbf4f0e2bda787680..4391021e5e2edb75155b789bdd8e50569a687c97 100644
+index 5482c2bbaccc6000ce88f0a4b8462911ae14917b..2c4967318b4bf13389790f439eda64343fc935eb 100644
 --- a/apps/desktop/src/updates/DesktopUpdates.ts
 +++ b/apps/desktop/src/updates/DesktopUpdates.ts
 @@ -293,9 +293,21 @@ export function describeUpdateErrorCause(cause: unknown): string {
@@ -1089,15 +1079,15 @@ index 7ddb9a0ed05872f3fc50705cbf4f0e2bda787680..4391021e5e2edb75155b789bdd8e5056
  
      const state = yield* Ref.get(updateStateRef);
      // A configured updater is disabled only by a channel the managed policy blocks.
-@@ -676,6 +741,7 @@ export const make = Effect.gen(function* () {
-   const downloadAvailableUpdate = Effect.fn("desktop.updates.downloadAvailableUpdate")(function* (
+@@ -682,6 +747,7 @@ export const make = Effect.gen(function* () {
      refresh: boolean,
+     minimumVersion?: string,
    ) {
 +    if (yield* refuseDisallowedFeed) return { accepted: false, completed: false };
      const admission = yield* Effect.scoped(
        admitAfterCheck(
          Effect.gen(function* () {
-@@ -727,6 +793,7 @@ export const make = Effect.gen(function* () {
+@@ -748,6 +814,7 @@ export const make = Effect.gen(function* () {
          isArm64HostRunningIntelBuild(environment.runtimeInfo),
        );
        yield* logUpdaterInfo("downloading update");
@@ -1105,7 +1095,7 @@ index 7ddb9a0ed05872f3fc50705cbf4f0e2bda787680..4391021e5e2edb75155b789bdd8e5056
        yield* electronUpdater.downloadUpdate;
        return { accepted: true, completed: true };
      }).pipe(
-@@ -913,6 +980,7 @@ export const make = Effect.gen(function* () {
+@@ -934,6 +1001,7 @@ export const make = Effect.gen(function* () {
    const installDownloadedUpdate = (expectedVersion?: string) =>
      Effect.scoped(
        Effect.gen(function* () {
@@ -1113,7 +1103,7 @@ index 7ddb9a0ed05872f3fc50705cbf4f0e2bda787680..4391021e5e2edb75155b789bdd8e5056
          const admission = yield* admitAfterCheck(
            Effect.gen(function* () {
              const state = yield* Ref.get(updateStateRef);
-@@ -946,6 +1014,10 @@ export const make = Effect.gen(function* () {
+@@ -967,6 +1035,10 @@ export const make = Effect.gen(function* () {
            return { accepted: false, completed: false, failed: false };
          }
  
@@ -1124,7 +1114,7 @@ index 7ddb9a0ed05872f3fc50705cbf4f0e2bda787680..4391021e5e2edb75155b789bdd8e5056
          yield* Ref.set(desktopState.quitting, true);
          yield* Ref.set(installRunningBackendsRef, []);
  
-@@ -973,6 +1045,12 @@ export const make = Effect.gen(function* () {
+@@ -994,6 +1066,12 @@ export const make = Effect.gen(function* () {
              ],
              { concurrency: "unbounded" },
            );
@@ -1137,7 +1127,7 @@ index 7ddb9a0ed05872f3fc50705cbf4f0e2bda787680..4391021e5e2edb75155b789bdd8e5056
            yield* electronUpdater.quitAndInstall({
              isSilent: true,
              isForceRunAfter: true,
-@@ -1370,7 +1448,7 @@ export const make = Effect.gen(function* () {
+@@ -1391,7 +1469,7 @@ export const make = Effect.gen(function* () {
          });
        }
  
@@ -1146,7 +1136,7 @@ index 7ddb9a0ed05872f3fc50705cbf4f0e2bda787680..4391021e5e2edb75155b789bdd8e5056
          yield* electronUpdater.setFeedURL({
            provider: "generic",
            url: `http://localhost:${config.mockUpdateServerPort}`,
-@@ -1387,10 +1465,11 @@ export const make = Effect.gen(function* () {
+@@ -1408,10 +1486,11 @@ export const make = Effect.gen(function* () {
        const disabledReason = yield* resolveDisabledReason;
        // A blocked nightly channel still lets the user switch back to stable, so it stays updatable.
        yield* Ref.set(desktopState.canInstallUpdates, Option.isNone(disabledReason));
@@ -1160,7 +1150,7 @@ index 7ddb9a0ed05872f3fc50705cbf4f0e2bda787680..4391021e5e2edb75155b789bdd8e5056
          ),
        );
        if (Option.isSome(disabledReason)) {
-@@ -1440,6 +1519,9 @@ export const make = Effect.gen(function* () {
+@@ -1461,6 +1540,9 @@ export const make = Effect.gen(function* () {
        nextChannel: DesktopUpdateChannel,
        options?: { readonly minimumVersion?: string | undefined },
      ) {
@@ -1551,10 +1541,10 @@ index 0000000000000000000000000000000000000000..5aeee351553d854ce241aa7841128944
 +  );
 +});
 diff --git a/apps/desktop/src/updates/remoteUpdateFlow.ts b/apps/desktop/src/updates/remoteUpdateFlow.ts
-index 1d9588315559c3bc4e649c934ab9fb1c7e025f7e..6ff186138b736486e3dbda3fe5f579323f805076 100644
+index 09e6d08786151ef84eacdb16000c7e9af10e6b2f..c1d7d04460b1fac51832eccd24aea5e4573ead6b 100644
 --- a/apps/desktop/src/updates/remoteUpdateFlow.ts
 +++ b/apps/desktop/src/updates/remoteUpdateFlow.ts
-@@ -38,7 +38,7 @@ export function nextRemoteDesktopUpdateStep(
+@@ -45,7 +45,7 @@ export function nextRemoteDesktopUpdateStep(
      return {
        action: "done",
        outcome: "failed",
