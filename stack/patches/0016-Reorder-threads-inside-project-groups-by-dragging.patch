@@ -46,16 +46,18 @@ Model/harness: Claude Opus 5.5 / Claude Code
 Port to 0085217d1b: Sidebar.tsx and SidebarThreadRow.tsx conflicted only in context: upstream ea3328c50c (#42671, one shared tooltip serves every trigger) drops the TooltipProvider around the thread list and turns the Snooze and Discard draft triggers into SharedTooltipTrigger; the pointer-down guards this commit adds sit on those buttons. The change itself is unchanged.
 
 Port to 4c8a324e8f: upstream a03c43363b (#43206) shortened the Group threads by project paragraph of docs/user/thread-sidebar.md to say drag-reordering is disabled in that mode; that sentence now describes this commit's in-folder order and drag rules, with the composer drop kept. Code unchanged.
+
+Port to cba2f06bc7: upstream bce7294f7b (#48707) moved the sidebar partition into client-runtime's partitionThreadList, which takes sortActiveBySend. Sidebar.tsx stops passing it, so folder cards keep the saved active order; the option stays in client-runtime, where no caller sets it now.
 ---
  .../src/components/Sidebar.browser.test.tsx   |  27 ++-
  apps/web/src/components/Sidebar.drag.test.ts  | 167 ++++++++++++++++++
  apps/web/src/components/Sidebar.drag.ts       |  47 ++++-
  apps/web/src/components/Sidebar.logic.test.ts | 151 ++++++++++++++++
  apps/web/src/components/Sidebar.logic.ts      |  67 ++++++-
- apps/web/src/components/Sidebar.tsx           | 101 ++++++-----
+ apps/web/src/components/Sidebar.tsx           |  94 ++++++----
  .../components/sidebar/SidebarThreadRow.tsx   |   2 +
  docs/user/thread-sidebar.md                   |   2 +-
- 8 files changed, 514 insertions(+), 50 deletions(-)
+ 8 files changed, 511 insertions(+), 46 deletions(-)
 
 diff --git a/apps/web/src/components/Sidebar.browser.test.tsx b/apps/web/src/components/Sidebar.browser.test.tsx
 index facef221027ecee2ec01245ee9a03bd32e38394f..f7b8b2409a16804a5b287f5d804527033f69098b 100644
@@ -381,11 +383,11 @@ index 76f2c9bf3a3ec8ad6c0167baafe812aad4d80368..74570b265b8482f864f2b3c67821103a
        previous?.rects !== args.rects ||
        previous.activeIndex !== args.activeIndex ||
 diff --git a/apps/web/src/components/Sidebar.logic.test.ts b/apps/web/src/components/Sidebar.logic.test.ts
-index 6c6ed7fa5eef3e1b023d15cb1b8fbb6ccbbaf62d..fab2f29ecdeb9cd47df5013c35f84259b4e1997f 100644
+index 6c7c33ba1ca579f58da078e85619d744c54ce9c1..08659d7f854c963dd4d038b174376af7537a1493 100644
 --- a/apps/web/src/components/Sidebar.logic.test.ts
 +++ b/apps/web/src/components/Sidebar.logic.test.ts
-@@ -34,6 +34,10 @@ import {
-   shouldRecedeSidebarThread,
+@@ -33,6 +33,10 @@ import {
+   resolveWorkingStartedAt,
    sortInboxThreadsByReturn,
    resolveSidebarDropTarget,
 +  resolveSidebarGroupedDropTarget,
@@ -395,7 +397,7 @@ index 6c6ed7fa5eef3e1b023d15cb1b8fbb6ccbbaf62d..fab2f29ecdeb9cd47df5013c35f84259
    planSidebarThreadDrop,
    resolveSidebarReorderableThreadKeys,
    sortPinnedThreadsForSidebar,
-@@ -1332,6 +1336,153 @@ describe("Working shelf (beta)", () => {
+@@ -1204,6 +1208,153 @@ describe("Working shelf (beta)", () => {
        expect(above.kind === "move-active" && above.assignments[0]!.orderKey < "m").toBe(true);
      });
  
@@ -550,10 +552,10 @@ index 6c6ed7fa5eef3e1b023d15cb1b8fbb6ccbbaf62d..fab2f29ecdeb9cd47df5013c35f84259
        const onlineEnvironmentId = EnvironmentId.make("online");
        const offlineEnvironmentId = EnvironmentId.make("offline");
 diff --git a/apps/web/src/components/Sidebar.logic.ts b/apps/web/src/components/Sidebar.logic.ts
-index d780fcab6e117a8d49430360830364f52c143c62..b20d7396f2751417b4f3f760d8acafe11df341ff 100644
+index e13e455c81196a0f319f2d9b03d6d06cecd7388a..784e4b3ce0a82fbd96ca493a0fb123befb7c5fd0 100644
 --- a/apps/web/src/components/Sidebar.logic.ts
 +++ b/apps/web/src/components/Sidebar.logic.ts
-@@ -236,9 +236,17 @@ export function sidebarMarkerId(marker: SidebarListMarker): string {
+@@ -227,9 +227,17 @@ export function sidebarMarkerId(marker: SidebarListMarker): string {
  }
  
  export type SidebarListItem =
@@ -572,7 +574,7 @@ index d780fcab6e117a8d49430360830364f52c143c62..b20d7396f2751417b4f3f760d8acafe1
  export function sidebarListItemId(item: SidebarListItem): string {
    return item.kind === "thread" ? item.key : sidebarMarkerId(item.marker);
  }
-@@ -292,6 +300,43 @@ export function resolveSidebarDropTarget(
+@@ -283,6 +291,43 @@ export function resolveSidebarDropTarget(
    return { section, pinnedOrder, activeOrder };
  }
  
@@ -616,7 +618,7 @@ index d780fcab6e117a8d49430360830364f52c143c62..b20d7396f2751417b4f3f760d8acafe1
  type SidebarThreadDropPlan =
    | { readonly kind: "none" }
    | {
-@@ -508,6 +553,26 @@ export function planSidebarThreadDrop(input: {
+@@ -499,6 +544,26 @@ export function planSidebarThreadDrop(input: {
    }
  }
  
@@ -644,26 +646,23 @@ index d780fcab6e117a8d49430360830364f52c143c62..b20d7396f2751417b4f3f760d8acafe1
    T extends Pick<
      SidebarThreadSummary,
 diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
-index ecb2a16bd9769c7cef1ae34345e8cc5a2d017f45..e6770dc9878158d251580662949c97394b00f579 100644
+index f9fa51e2f3e8580c27fdd99bd81d5b2d8f4a6cc8..3604f4e782f34038e7735e7f9a496fd1aabecd5b 100644
 --- a/apps/web/src/components/Sidebar.tsx
 +++ b/apps/web/src/components/Sidebar.tsx
-@@ -220,12 +220,15 @@ import {
+@@ -223,9 +223,12 @@ import {
    resolveAdjacentThreadId,
    resolveSidebarSweepKeys,
    resolveSidebarDropTarget,
 +  resolveSidebarGroupedDropTarget,
 +  resolveSidebarDropWrites,
    resolveSidebarDropVerb,
-   resolveSidebarThreadSection,
    resolveSidebarReorderableThreadKeys,
-   resolveSidebarThreadShelfState,
-   searchSidebarThreads,
    shouldNavigateAfterThreadPark,
 +  SIDEBAR_PINNED_DRAG_GROUP,
    sidebarBadgeWakeClock,
    sidebarListItemId,
    sidebarThreadKeyAtY,
-@@ -394,8 +397,6 @@ interface SidebarThreadPartitionInput {
+@@ -389,8 +392,6 @@ interface SidebarThreadPartitionInput {
    readonly connectedEnvironmentIds: readonly EnvironmentId[];
    readonly optimisticDrop: SidebarOptimisticDrop | null;
    readonly workingShelfEnabled: boolean;
@@ -672,7 +671,7 @@ index ecb2a16bd9769c7cef1ae34345e8cc5a2d017f45..e6770dc9878158d251580662949c9739
    // Snooze wakes, the queued-turn grace and the Working shelf's exit grace depend
    // on the clock, so the minute tick, the precise snooze-wake tick and the inbox
    // tracker's expiry version are inputs: a new key repartitions.
-@@ -540,7 +541,6 @@ function useSidebarThreads(input: {
+@@ -537,7 +538,6 @@ function useSidebarThreads(input: {
      connectedEnvironmentIds,
      optimisticDrop,
      workingShelfEnabled,
@@ -680,7 +679,7 @@ index ecb2a16bd9769c7cef1ae34345e8cc5a2d017f45..e6770dc9878158d251580662949c9739
      clockKey: `${nowMinute}:${snoozeWakeClock}:${inboxReturnsVersion}`,
    });
  
-@@ -640,17 +640,18 @@ function useSidebarThreads(input: {
+@@ -632,17 +632,18 @@ function useSidebarThreads(input: {
    ] as const) {
      for (const thread of list) sectionByThreadKey.set(threadShellKey(thread), section);
    }
@@ -706,7 +705,7 @@ index ecb2a16bd9769c7cef1ae34345e8cc5a2d017f45..e6770dc9878158d251580662949c9739
      settledVisibleCount,
      settledCount,
      olderSettledShelf,
-@@ -682,6 +683,9 @@ function useSidebarThreads(input: {
+@@ -674,6 +675,9 @@ function useSidebarThreads(input: {
      visibleWorkingThreads,
      orderedThreadKeys: orderedThreads.map(threadShellKey),
      threadByKey: new Map(orderedThreads.map((thread) => [threadShellKey(thread), thread] as const)),
@@ -716,30 +715,23 @@ index ecb2a16bd9769c7cef1ae34345e8cc5a2d017f45..e6770dc9878158d251580662949c9739
      settledThreadKeys: new Set(settledThreads.map(threadShellKey)),
      snoozedThreadKeys: new Set(snoozedThreads.map(threadShellKey)),
      sectionByThreadKey,
-@@ -708,7 +712,6 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
+@@ -700,7 +704,6 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
      serverConfigs,
      optimisticDrop,
      workingShelfEnabled,
 -    sortActiveBySend,
    } = input;
    const preciseNow = new Date().toISOString();
-   const visible = filterSidebarV2VisibleThreads(
-@@ -770,11 +773,9 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
-   }
-   // Availability gates dragging only; sorting must stay consistent across clients.
-   const sortedPinned = sortPinnedThreadsForSidebar(pinned);
--  const sortedActive = sortActiveBySend
--    ? sortWorkingThreadsBySend(active)
--    : workingShelfEnabled
--      ? sortInboxThreadsByReturn(active, inboxObservation.returnedAt)
--      : sortThreadsForSidebar(active);
-+  const sortedActive = workingShelfEnabled
-+    ? sortInboxThreadsByReturn(active, inboxObservation.returnedAt)
-+    : sortThreadsForSidebar(active);
-   return {
-     pinnedThreads:
-       optimisticDrop?.section !== "pinned" || optimisticDrop.order === null
-@@ -1594,6 +1595,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+   const inboxObservation = inboxReturns.observe(workingShelfEnabled ? threads : null);
+@@ -714,7 +717,6 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
+     snoozeEnvironmentIds: serverConfigs,
+     settlementEnvironmentIds: serverConfigs,
+     workingShelfEnabled,
+-    sortActiveBySend,
+     isWorking: inboxObservation.isWorking,
+     inboxReturnAt: inboxObservation.returnedAt,
+     overrideThread:
+@@ -1548,6 +1550,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      visibleWorkingThreads,
      orderedThreadKeys,
      threadByKey,
@@ -747,7 +739,7 @@ index ecb2a16bd9769c7cef1ae34345e8cc5a2d017f45..e6770dc9878158d251580662949c9739
      settledThreadKeys,
      snoozedThreadKeys,
      sectionByThreadKey,
-@@ -2052,9 +2054,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2014,9 +2017,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      };
    };
  
@@ -762,7 +754,7 @@ index ecb2a16bd9769c7cef1ae34345e8cc5a2d017f45..e6770dc9878158d251580662949c9739
      dragState?.contextDrag === true ||
      dragState?.activeSection === "working";
    const dragTargetSection = isContextDrag ? null : (dragState?.targetSection ?? null);
-@@ -2248,8 +2253,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2210,8 +2216,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      if (list && header) {
        const listRect = list.getBoundingClientRect();
        const scale = list.offsetWidth > 0 ? listRect.width / list.offsetWidth : 1;
@@ -775,7 +767,7 @@ index ecb2a16bd9769c7cef1ae34345e8cc5a2d017f45..e6770dc9878158d251580662949c9739
      } else {
        dragLabelOffsetRef.current = 0;
      }
-@@ -2287,9 +2295,21 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2249,9 +2258,21 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      }
      const items: SidebarListItem[] = [{ kind: "marker", marker: "pinned-header" }];
      const pinnedRows = rowsOf(pinnedThreads, "pinned");
@@ -799,7 +791,7 @@ index ecb2a16bd9769c7cef1ae34345e8cc5a2d017f45..e6770dc9878158d251580662949c9739
      items.push({ kind: "marker", marker: "active-placeholder" });
      items.push(...activeRows);
      if (workingThreads.length > 0) {
-@@ -2308,7 +2328,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2270,7 +2291,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
    })();
    // Preserve the list while streamed updates leave order unchanged to retain row memoization.
    const sidebarListItemsKey = sidebarListItemsFresh
@@ -810,7 +802,7 @@ index ecb2a16bd9769c7cef1ae34345e8cc5a2d017f45..e6770dc9878158d251580662949c9739
      .join("\n");
    const [sidebarListItemsState, setSidebarListItems] = useState(sidebarListItemsFresh);
    const [sidebarListItemsKeyState, setSidebarListItemsKeyState] = useState(sidebarListItemsKey);
-@@ -2356,9 +2378,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2318,9 +2341,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      previousShelfExpansionKeyRef.current = shelfExpansionKey;
      listMotionRef.current?.update(listMotionPass.animate && shelvesUnchanged);
    }, [listMotionPass, shelfExpansionKey]);
@@ -825,7 +817,7 @@ index ecb2a16bd9769c7cef1ae34345e8cc5a2d017f45..e6770dc9878158d251580662949c9739
        : null;
      setDragState((current) =>
        current === null || current.activeKey !== String(event.active.id)
-@@ -2399,7 +2425,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2361,7 +2388,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      if (source === undefined) return createSidebarCollisionDetection(() => false);
      return createSidebarCollisionDetection(
        (id) => {
@@ -834,7 +826,7 @@ index ecb2a16bd9769c7cef1ae34345e8cc5a2d017f45..e6770dc9878158d251580662949c9739
          if (target === null) return false;
          return (
            planSidebarThreadDrop({
-@@ -2426,13 +2452,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2388,13 +2415,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      );
    })();
    const handleThreadDragEnd = (event: DragEndEvent) => {
@@ -849,7 +841,7 @@ index ecb2a16bd9769c7cef1ae34345e8cc5a2d017f45..e6770dc9878158d251580662949c9739
      const activeThread = threadByKey.get(activeKey);
      if (activeSection === undefined || target === null || activeThread === undefined) return;
      const threadRef = scopeThreadRef(activeThread.environmentId, activeThread.id);
-@@ -2462,13 +2484,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2424,13 +2447,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
          : plan.kind === "reorder-pinned" || plan.kind === "move-active"
            ? plan.assignments
            : [];
@@ -866,7 +858,7 @@ index ecb2a16bd9769c7cef1ae34345e8cc5a2d017f45..e6770dc9878158d251580662949c9739
      )
        return;
      const drop = {
-@@ -2554,15 +2573,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2516,15 +2536,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
          case "reorder-pinned":
            break;
        }
@@ -884,7 +876,7 @@ index ecb2a16bd9769c7cef1ae34345e8cc5a2d017f45..e6770dc9878158d251580662949c9739
              ),
              plan.kind === "move-active"
                ? gt`Failed to reorder active threads`
-@@ -3735,7 +3751,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3703,7 +3720,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                          />
                        );
                      };
@@ -897,7 +889,7 @@ index ecb2a16bd9769c7cef1ae34345e8cc5a2d017f45..e6770dc9878158d251580662949c9739
                        <SidebarDraftBlock
                          key="draft-sessions"
 diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
-index f39ee446ccd0c3369e29f7c886eb980c2de023d2..62e9730b94b583c4cbd93381cecb54ee04be98dc 100644
+index 6f80d94a95c34feaad5e939fcc1c423964524be3..4e17e4cf3854bdca5e061ce94c58cc8558e3b5e8 100644
 --- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
 +++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
 @@ -493,6 +493,7 @@ function SnoozeMenuButton(props: {

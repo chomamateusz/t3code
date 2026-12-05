@@ -153,12 +153,14 @@ Port to 9e0de5137b: #47357 (ab3ca68a09) added a keybinding-capture guard to side
 Port to 3067c49847: imports only. Sidebar.logic.ts keeps upstream ec008688d9's (#47830) isRightPanelOpen import beside this commit's project-row imports; Sidebar.tsx takes upstream 29a137a4b9's (#47629) blockConfirmationShortcut in place of isInsideConfirmation and still drops the replaced project picker's imports. The change itself is unchanged.
 
 Port to a86306b39d: Sidebar.tsx conflicted only in imports: upstream ccecc0ab89 (#48453) imports isSidebarUtilityPage beside the header imports this commit replaces; both are kept. The change itself is unchanged.
+
+Port to cba2f06bc7: upstream bce7294f7b (#48707) moved the row status helpers to client-runtime's thread status, so resolveSidebarThreadTopStatus takes ThreadListStatusInput and resolveThreadListRowStatus and the row recedes through shouldRecedeThreadListRow. Project badges filter through filterVisibleThreadListThreads with scopedEnvironmentIds. The row partition now comes from upstream's partitionThreadList, whose snooze and settlement environment lookup equals resolveSidebarThreadShelfState (kept for the badges), so the manual partition loop goes. The combobox helper imports go and the test imports follow. SidebarThreadHeader.tsx imports FolderPlusIcon beside upstream's HistoryIcon.
 ---
  .../web/src/components/ProjectComboboxRow.tsx |  18 -
  .../components/Sidebar.drag.browser.test.tsx  |   4 +-
  apps/web/src/components/Sidebar.logic.test.ts | 398 ++++++++-
- apps/web/src/components/Sidebar.logic.ts      | 390 ++++++++-
- apps/web/src/components/Sidebar.tsx           | 590 +++++--------
+ apps/web/src/components/Sidebar.logic.ts      | 388 ++++++++-
+ apps/web/src/components/Sidebar.tsx           | 586 +++++--------
  .../components/settings/LabsSettingsPanel.tsx |  59 +-
  .../ProjectManualOrderList.browser.test.tsx   |  67 ++
  .../settings/ProjectManualOrderList.tsx       | 130 +++
@@ -168,7 +170,7 @@ Port to a86306b39d: Sidebar.tsx conflicted only in imports: upstream ccecc0ab89 
  .../components/sidebar/SidebarProjectRow.css  | 358 ++++++++
  .../components/sidebar/SidebarProjectRow.tsx  | 573 +++++++++++++
  .../sidebar/SidebarThreadHeader.tsx           |  17 +-
- .../components/sidebar/SidebarThreadRow.tsx   |  95 +--
+ .../components/sidebar/SidebarThreadRow.tsx   |  99 +--
  .../web/src/hooks/useSidebarProjectRowData.ts | 156 ++++
  apps/web/src/shortcutModifierState.ts         | 103 ++-
  apps/web/src/sidebarEnvironmentScope.ts       |   6 +
@@ -178,7 +180,7 @@ Port to a86306b39d: Sidebar.tsx conflicted only in imports: upstream ccecc0ab89 
  apps/web/src/uiStateStore.ts                  | 223 ++++-
  docs/user/thread-sidebar.md                   |  13 +
  .../add-project-tab-reaches-submit.e2e.ts     |   3 +-
- 24 files changed, 4874 insertions(+), 626 deletions(-)
+ 24 files changed, 4871 insertions(+), 627 deletions(-)
  delete mode 100644 apps/web/src/components/ProjectComboboxRow.tsx
  create mode 100644 apps/web/src/components/settings/ProjectManualOrderList.browser.test.tsx
  create mode 100644 apps/web/src/components/settings/ProjectManualOrderList.tsx
@@ -215,7 +217,7 @@ index 0ecc4ece2d0c22889694e468f5221a92d4b279aa..00000000000000000000000000000000
 -  );
 -}
 diff --git a/apps/web/src/components/Sidebar.drag.browser.test.tsx b/apps/web/src/components/Sidebar.drag.browser.test.tsx
-index 723e324f82746a7610089f35409b0cd87af1bddd..70233a798632c46a28cb70d877424d1843d7ccb5 100644
+index 7f6c613703cf9cd2b3b4d8c5c115db287c75da94..8954558dc088ad54143ae20e1c22560243d09849 100644
 --- a/apps/web/src/components/Sidebar.drag.browser.test.tsx
 +++ b/apps/web/src/components/Sidebar.drag.browser.test.tsx
 @@ -51,7 +51,9 @@ it("shows the titled preview inside and outside search results from a collapsed
@@ -230,10 +232,10 @@ index 723e324f82746a7610089f35409b0cd87af1bddd..70233a798632c46a28cb70d877424d18
    // A removed row fades out as a clone without its test id, so match the live row only.
    const secondRow = page.getByTestId("sidebar-row-folder").filter({ hasText: second.title });
 diff --git a/apps/web/src/components/Sidebar.logic.test.ts b/apps/web/src/components/Sidebar.logic.test.ts
-index 94d9466e8676c5b82ff0567129dc063cae948671..1e4e79b2584addfaca2d23479e6aaf8e0072d45d 100644
+index 06f96510675145d28d9edebc0a80410cd60f1a49..9b707b45718d8e9fc6737f401df6fe5922f518e0 100644
 --- a/apps/web/src/components/Sidebar.logic.test.ts
 +++ b/apps/web/src/components/Sidebar.logic.test.ts
-@@ -3,12 +3,10 @@ import { threadKey } from "@t3tools/client-runtime/state/entities";
+@@ -3,17 +3,15 @@ import { threadKey } from "@t3tools/client-runtime/state/entities";
  import { isThreadWorking as isSidebarThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
  import * as DateTime from "effect/DateTime";
  import { deriveActiveWorkStartedAt } from "../session-logic.ts";
@@ -243,15 +245,20 @@ index 94d9466e8676c5b82ff0567129dc063cae948671..1e4e79b2584addfaca2d23479e6aaf8e
 -import { AsyncResult } from "effect/reactivity";
 +import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
  import {
+   hasUnseenCompletion,
+   resolveThreadListStatus,
+   shouldRecedeThreadListRow,
+ } from "@t3tools/client-runtime/state/thread-status";
+ import {
 -  ADD_PROJECT_SCOPE_ITEM_VALUE,
 -  filterSidebarProjectScopeItems,
-   filterSidebarV2VisibleThreads,
    shouldCreateNewThreadInCurrentProject,
    resolveScopedNewThreadProjectRef,
-@@ -20,6 +18,12 @@ import {
+   deleteSelectedThreadEntries,
+@@ -21,6 +19,12 @@ import {
+   orderItemsByPreferredIds,
+   pinOrderKeyBetween,
    resolveSidebarSweepKeys,
-   resolveSidebarRowStatus,
-   resolveSidebarThreadStatus,
 +  resolveSidebarThreadTopStatus,
 +  buildSidebarProjectBadges,
 +  combineSidebarProjectBadges,
@@ -261,10 +268,10 @@ index 94d9466e8676c5b82ff0567129dc063cae948671..1e4e79b2584addfaca2d23479e6aaf8e
    resolveThreadStatusPill,
    resolveWindowTitleThreadStatus,
    resolveWorkingStartedAt,
-@@ -50,7 +54,14 @@ import {
+@@ -48,7 +52,14 @@ import {
+   sortPinnedThreadsByOrderKey,
  } from "@t3tools/client-runtime/state/thread-sort";
  import { resolveProjectExpanded } from "../uiStateStore";
- import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-search";
 -import { EnvironmentId, ProjectId, ProviderInstanceId, RunId, ThreadId } from "@t3tools/contracts";
 +import {
 +  EnvironmentId,
@@ -277,7 +284,7 @@ index 94d9466e8676c5b82ff0567129dc063cae948671..1e4e79b2584addfaca2d23479e6aaf8e
  
  import {
    DEFAULT_INTERACTION_MODE,
-@@ -1950,22 +1961,369 @@ describe("resolveScopedNewThreadProjectRef", () => {
+@@ -1822,21 +1833,368 @@ describe("resolveScopedNewThreadProjectRef", () => {
    });
  });
  
@@ -661,12 +668,11 @@ index 94d9466e8676c5b82ff0567129dc063cae948671..1e4e79b2584addfaca2d23479e6aaf8e
 +    }
    });
  });
- 
 diff --git a/apps/web/src/components/Sidebar.logic.ts b/apps/web/src/components/Sidebar.logic.ts
-index 7240fac2c8d66b00acd911885ce99c30740f47c8..71799f1c7c5c2d1b14422aa34930006020fbfcda 100644
+index ce0435b5f174772df4253f3864fc0f3110f06831..7005d2d24c7b2a2f77483cc5bc2b84716870860c 100644
 --- a/apps/web/src/components/Sidebar.logic.ts
 +++ b/apps/web/src/components/Sidebar.logic.ts
-@@ -9,7 +9,7 @@ import { isShownUnderParent, movedThreadCopyKeys } from "@t3tools/client-runtime
+@@ -18,7 +18,7 @@ import {
  import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
  import { threadPullRequestSearchTerms } from "@t3tools/shared/threadPullRequests";
  import * as React from "react";
@@ -675,7 +681,7 @@ index 7240fac2c8d66b00acd911885ce99c30740f47c8..71799f1c7c5c2d1b14422aa349300060
  import { m, type MessageResolver } from "../i18n/messages";
  import {
    isAtomCommandInterrupted,
-@@ -34,6 +34,7 @@ import type { AsyncResult } from "effect/reactivity";
+@@ -36,6 +36,7 @@ import type { AsyncResult } from "effect/reactivity";
  import {
    effectiveSnoozed,
    hasUnseenRunFailure,
@@ -683,7 +689,7 @@ index 7240fac2c8d66b00acd911885ce99c30740f47c8..71799f1c7c5c2d1b14422aa349300060
    type ThreadSnoozeShell,
  } from "@t3tools/client-runtime/state/thread-settled";
  import {
-@@ -59,6 +60,8 @@ import { isModelPickerOpen, subscribeToModelPickerVisibility } from "../modelPic
+@@ -61,6 +62,8 @@ import { isModelPickerOpen, subscribeToModelPickerVisibility } from "../modelPic
  import { shortcutModifierStore } from "../shortcutModifierState";
  import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../terminalUiStateStore";
  import { isRightPanelOpen, selectActiveRightPanel, useRightPanelStore } from "../rightPanelStore";
@@ -692,7 +698,7 @@ index 7240fac2c8d66b00acd911885ce99c30740f47c8..71799f1c7c5c2d1b14422aa349300060
  
  export function shouldNavigateAfterThreadPark(input: {
    readonly threadKey: string;
-@@ -634,10 +637,7 @@ export function isInSidebarScope(
+@@ -590,10 +593,7 @@ export function isInSidebarScope(
    scopedProjectKeys: ReadonlySet<string> | null,
    scopedEnvironmentIds: ReadonlySet<string> | null,
  ): boolean {
@@ -704,7 +710,7 @@ index 7240fac2c8d66b00acd911885ce99c30740f47c8..71799f1c7c5c2d1b14422aa349300060
  }
  
  export function buildBulkTitleRegenerationContextMenuItem(input: {
-@@ -1062,6 +1062,345 @@ export function resolveWindowTitleThreadStatus(
+@@ -907,6 +907,343 @@ export function resolveWindowTitleThreadStatus(
    }
  }
  
@@ -766,14 +772,14 @@ index 7240fac2c8d66b00acd911885ce99c30740f47c8..71799f1c7c5c2d1b14422aa349300060
 +
 +export function resolveSidebarThreadTopStatus(
 +  thread: ThreadStatusInput &
-+    SidebarThreadStatusInput &
++    ThreadListStatusInput &
 +    Pick<SidebarThreadSummary, "goal" | "settledOverride">,
 +  input: { readonly lastVisitedAt: string | undefined; readonly wokeAt: string | null },
 +  resolve: MessageResolver = m,
 +) {
 +  const { lastVisitedAt, wokeAt } = input;
 +  const isUnread = hasUnseenCompletion({ ...thread, lastVisitedAt });
-+  const status = resolveSidebarRowStatus({ ...thread, lastVisitedAt });
++  const status = resolveThreadListRowStatus({ ...thread, lastVisitedAt });
 +  const lastVisitedDate = lastVisitedAt === undefined ? null : parseTimestampDate(lastVisitedAt);
 +  const wokeAtDate = wokeAt === null ? null : parseTimestampDate(wokeAt);
 +  const isWoke =
@@ -949,12 +955,10 @@ index 7240fac2c8d66b00acd911885ce99c30740f47c8..71799f1c7c5c2d1b14422aa349300060
 +      ),
 +    ),
 +  );
-+  for (const thread of filterSidebarV2VisibleThreads(
-+    threads,
-+    null,
-+    input.delegatedUnderParent,
-+    input.environmentIds,
-+  )) {
++  for (const thread of filterVisibleThreadListThreads(threads, {
++    delegatedUnderParent: input.delegatedUnderParent,
++    scopedEnvironmentIds: input.environmentIds,
++  })) {
 +    const shelf = resolveSidebarThreadShelfState(thread, {
 +      now: input.now,
 +      configLoaded: input.loadedEnvironmentIds.has(thread.environmentId),
@@ -1050,7 +1054,7 @@ index 7240fac2c8d66b00acd911885ce99c30740f47c8..71799f1c7c5c2d1b14422aa349300060
  /**
   * The dot on a closed boring-sidebar folder: the most urgent state among its
   * hidden threads. Waiting threads stay quiet, like their rows.
-@@ -1220,47 +1559,6 @@ export function pullRequestMatchesSearchQuery(
+@@ -1009,47 +1346,6 @@ export function pullRequestMatchesSearchQuery(
    return normalizedQuery.split(" ").every((token) => haystack.includes(token));
  }
  
@@ -1099,12 +1103,12 @@ index 7240fac2c8d66b00acd911885ce99c30740f47c8..71799f1c7c5c2d1b14422aa349300060
    thread: Pick<SidebarThreadSummary, "latestRun" | "runtime">,
  ): string | null {
 diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
-index eb56bc57c0666926f3cb8ddfe7ae65843f7cdbc9..2dd2db8b4fa50b1827729563c7b5e7391079c2ad 100644
+index 612829c40d1321af30b420fe3b30adff01082961..deb737bc6628a567af67e9c7e97f4959433ad4c6 100644
 --- a/apps/web/src/components/Sidebar.tsx
 +++ b/apps/web/src/components/Sidebar.tsx
-@@ -68,18 +68,10 @@ import {
-   type OlderSettledScope,
- } from "@t3tools/client-runtime/state/threads";
+@@ -73,18 +73,10 @@ import {
+ } from "@t3tools/contracts";
+ import { resolveListedAncestorThreadRef } from "@t3tools/client-runtime/state/threads";
  
 -import {
 -  CheckIcon,
@@ -1122,7 +1126,7 @@ index eb56bc57c0666926f3cb8ddfe7ae65843f7cdbc9..2dd2db8b4fa50b1827729563c7b5e739
    useRef,
    useState,
    useSyncExternalStore,
-@@ -111,26 +103,33 @@ import { useSidebarPendingFileDropStore } from "../sidebarPendingFileDropStore";
+@@ -116,26 +108,33 @@ import { useSidebarPendingFileDropStore } from "../sidebarPendingFileDropStore";
  import { SidebarFolderDrop } from "./sidebar/SidebarFolderDrop";
  import {
    buildProjectGroups,
@@ -1160,7 +1164,7 @@ index eb56bc57c0666926f3cb8ddfe7ae65843f7cdbc9..2dd2db8b4fa50b1827729563c7b5e739
  import { resolveProjectExpanded, useUiStateStore } from "../uiStateStore";
  import {
    getThreadKeysToDeselectAfterDelete,
-@@ -142,7 +141,6 @@ import {
+@@ -147,7 +146,6 @@ import {
    useThreadActions,
  } from "../hooks/useThreadActions";
  import { useHandleNewThread } from "../hooks/useHandleNewThread";
@@ -1168,7 +1172,7 @@ index eb56bc57c0666926f3cb8ddfe7ae65843f7cdbc9..2dd2db8b4fa50b1827729563c7b5e739
  import { useProjectPin } from "../hooks/useProjectGroupUpdate";
  import { useSidebarProjectGroups } from "../hooks/useSidebarProjectGroups";
  import { isCommandPaletteOpen, openCommandPalette } from "../commandPaletteBus";
-@@ -188,8 +186,6 @@ import {
+@@ -193,8 +191,6 @@ import {
  import type { SidebarThreadSummary } from "../types";
  import { resolveSidebarRowLayout } from "./sidebar/sidebarRowLayout";
  import { cn } from "~/lib/utils";
@@ -1177,13 +1181,12 @@ index eb56bc57c0666926f3cb8ddfe7ae65843f7cdbc9..2dd2db8b4fa50b1827729563c7b5e739
  import {
    buildDraftActionMenuItems,
    buildThreadActionMenuItems,
-@@ -205,21 +201,19 @@ import {
+@@ -209,14 +205,11 @@ import {
    buildBulkTitleRegenerationContextMenuItem,
    buildBulkUnpinContextMenuItem,
    deleteSelectedThreadEntries,
 -  ADD_PROJECT_SCOPE_ITEM_VALUE,
 -  filterSidebarProjectScopeItems,
-   firstValidTimestampMs,
    isInSidebarScope,
    isSidebarNestedLinkClick,
    isTrailingDoubleClick,
@@ -1193,14 +1196,7 @@ index eb56bc57c0666926f3cb8ddfe7ae65843f7cdbc9..2dd2db8b4fa50b1827729563c7b5e739
    resolveAdjacentThreadId,
    resolveSidebarSweepKeys,
    resolveSidebarDropTarget,
-   resolveSidebarDropVerb,
-   resolveSidebarThreadSection,
-   resolveSidebarReorderableThreadKeys,
-+  resolveSidebarThreadShelfState,
-   searchSidebarThreads,
-   shouldCreateNewThreadInCurrentProject,
-   resolveScopedNewThreadProjectRef,
-@@ -250,7 +244,6 @@ import {
+@@ -248,7 +241,6 @@ import {
    snoozeWakeLabel,
    type SnoozePreset,
  } from "./Sidebar.snooze";
@@ -1208,7 +1204,7 @@ index eb56bc57c0666926f3cb8ddfe7ae65843f7cdbc9..2dd2db8b4fa50b1827729563c7b5e739
  import { deriveProviderEntriesByEnvironment } from "../providerInstances";
  import { useStableCallback } from "../hooks/useStableCallback";
  import {
-@@ -262,25 +255,13 @@ import { stackedThreadToast, toastManager } from "./ui/toast";
+@@ -260,25 +252,13 @@ import { stackedThreadToast, toastManager } from "./ui/toast";
  import { titleRegenerationToast } from "./threadTitleRegenerationToast";
  import { copyThreadReference } from "../lib/copyThreadReference";
  import { threadChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
@@ -1236,17 +1232,7 @@ index eb56bc57c0666926f3cb8ddfe7ae65843f7cdbc9..2dd2db8b4fa50b1827729563c7b5e739
  import {
    composerDraftHasUserContent,
    DraftId,
-@@ -755,8 +736,7 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
-       );
-     } else {
-       const section = resolveSidebarThreadSection({
--        snoozed: configLoaded && effectiveSnoozed(thread, { now: preciseNow }),
--        settled: configLoaded && thread.settledOverride === "settled",
-+        ...resolveSidebarThreadShelfState(thread, { now: preciseNow, configLoaded }),
-         pinned: thread.pinnedAt != null,
-       });
-       (section === "snoozed"
-@@ -948,19 +928,6 @@ function useSidebarLookups() {
+@@ -901,19 +881,6 @@ function useSidebarLookups() {
    };
  }
  
@@ -1266,7 +1252,7 @@ index eb56bc57c0666926f3cb8ddfe7ae65843f7cdbc9..2dd2db8b4fa50b1827729563c7b5e739
  function canOperateThreads(
    threads: ReadonlyArray<Pick<SidebarThreadSummary, "environmentId">>,
    triage = false,
-@@ -1007,6 +974,7 @@ function readRouteThreadKey(router: AnyRouter): string | null {
+@@ -960,6 +927,7 @@ function readRouteThreadKey(router: AnyRouter): string | null {
  
  export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReveal }) {
    const gt = useGT();
@@ -1274,7 +1260,7 @@ index eb56bc57c0666926f3cb8ddfe7ae65843f7cdbc9..2dd2db8b4fa50b1827729563c7b5e739
    const messages = useMessages();
    const {
      projects,
-@@ -1115,17 +1083,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1068,17 +1036,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
    const projectGroupsRef = useRef(projectGroups);
    const persistedProjectScopeKeys = useUiStateStore((store) => store.sidebarProjectScopeKeys);
    const setPersistedProjectScopeKeys = useUiStateStore((store) => store.setSidebarProjectScopeKeys);
@@ -1297,7 +1283,7 @@ index eb56bc57c0666926f3cb8ddfe7ae65843f7cdbc9..2dd2db8b4fa50b1827729563c7b5e739
    const chosenEnvironmentScope = resolveSidebarEnvironmentScope({
      environments,
      keys: persistedEnvironmentScopeKeys,
-@@ -1136,9 +1104,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1089,9 +1057,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
        : new Set(chosenEnvironmentScope.map((environment) => environment.environmentId));
    const allProjectSnapshotsReady = useAllEnvironmentProjectSnapshotsReady();
    const allProjectConfigsReady = useAtomValue(environmentProjects.projectConfigsReadyAtom);
@@ -1307,7 +1293,7 @@ index eb56bc57c0666926f3cb8ddfe7ae65843f7cdbc9..2dd2db8b4fa50b1827729563c7b5e739
    // Hold dropped rows until server placement is confirmed; block another pickup from replacing the hold.
    const [optimisticDrop, setOptimisticDrop] = useState<SidebarOptimisticDrop | null>(null);
    const threadSearchInputRef = useRef<HTMLInputElement>(null);
-@@ -1211,29 +1176,40 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1165,29 +1130,40 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      chosenEnvironmentIds,
      { projects, settings: projectGroupingSettings, primaryEnvironmentId },
    );
@@ -1369,7 +1355,7 @@ index eb56bc57c0666926f3cb8ddfe7ae65843f7cdbc9..2dd2db8b4fa50b1827729563c7b5e739
    const threads = useQuietThreadShells();
    const promotingDraftThreadKeys = usePromotingDraftThreadKeys();
    const listedThreads =
-@@ -1284,59 +1260,119 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1238,59 +1214,119 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
          ? threads.find((candidate) => threadShellKey(candidate) === key)
          : undefined,
    });
@@ -1527,7 +1513,7 @@ index eb56bc57c0666926f3cb8ddfe7ae65843f7cdbc9..2dd2db8b4fa50b1827729563c7b5e739
    };
    const revealActiveRow = useActiveRowReveal(routeReveal, routeRevealKey, routeKeyInPlace);
    const [departingThreadKey, setDepartingThreadKey] = useState<string | null>(null);
-@@ -1346,37 +1382,25 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1300,37 +1336,25 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
    const departRouteThread = (threadKey: string) => setDepartingThreadKey(threadKey);
    const stayOnRouteThread = (threadKey: string) =>
      setDepartingThreadKey((current) => (current === threadKey ? null : current));
@@ -1573,7 +1559,7 @@ index eb56bc57c0666926f3cb8ddfe7ae65843f7cdbc9..2dd2db8b4fa50b1827729563c7b5e739
        ? {}
        : { projectIds: scopedProjectRefs.map((projectRef) => projectRef.projectId) },
    );
-@@ -1425,15 +1449,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1379,15 +1403,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      setProjectGroupPinned,
      toggleProjectGroupPin,
    } = useProjectPin();
@@ -1594,7 +1580,7 @@ index eb56bc57c0666926f3cb8ddfe7ae65843f7cdbc9..2dd2db8b4fa50b1827729563c7b5e739
        openProjectSettings(projectGroup);
      },
    );
-@@ -1545,12 +1571,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1499,12 +1525,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      routeRowThreadKey,
      departingThreadKey,
      folderGroups: boringSidebarEnabled
@@ -1611,7 +1597,7 @@ index eb56bc57c0666926f3cb8ddfe7ae65843f7cdbc9..2dd2db8b4fa50b1827729563c7b5e739
        : null,
      keepEmptyFolders: (group) =>
        scopedProjectGroups.length > 0 || (group.pinned && !group.archived),
-@@ -2949,12 +2973,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2911,12 +2935,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                ),
                canTriage: threadTriagePermitted(threadRef.environmentId),
                branch: thread.branch ?? null,
@@ -1627,7 +1613,7 @@ index eb56bc57c0666926f3cb8ddfe7ae65843f7cdbc9..2dd2db8b4fa50b1827729563c7b5e739
                      }
                    : null,
                isPinned,
-@@ -3013,9 +3038,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2975,9 +3000,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
            case "filter-by-project":
              if (threadProjectGroup) {
                setProjectScopeKeys(
@@ -1643,7 +1629,7 @@ index eb56bc57c0666926f3cb8ddfe7ae65843f7cdbc9..2dd2db8b4fa50b1827729563c7b5e739
                );
              }
              return;
-@@ -3350,245 +3378,23 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3312,245 +3340,23 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                    onChange={setEnvironmentScopeKeys}
                  />
                }
@@ -1905,7 +1891,7 @@ index eb56bc57c0666926f3cb8ddfe7ae65843f7cdbc9..2dd2db8b4fa50b1827729563c7b5e739
                onNewThread={handleNewThreadClick}
                newThreadDisabled={projects.length === 0}
                newThreadShortcutLabel={newThreadShortcutLabel}
-@@ -3738,7 +3544,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3706,7 +3512,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                    </span>
                    <button
                      type="button"
@@ -1914,7 +1900,7 @@ index eb56bc57c0666926f3cb8ddfe7ae65843f7cdbc9..2dd2db8b4fa50b1827729563c7b5e739
                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-sidebar-border px-2.5 py-1 text-2xs font-medium text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
                    >
                      <T>Show all projects</T>
-@@ -3746,7 +3552,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3714,7 +3520,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                  </>
                ) : (
                  sidebarEmptyThreadsLabel(
@@ -2230,10 +2216,10 @@ index 0000000000000000000000000000000000000000..bd8ca9312fb0c665ad94a56da6f584e6
 +  );
 +}
 diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/components/settings/settingsSearch.ts
-index fa34aaf2d279934602d18e5d24d9b0dd95e114fa..75a3c1fa6ee5a79f1cff0aba92a551140322e0fd 100644
+index 017fc7274d2889a1d3e0db09574be2c545ee5233..d79d20876a2bb46525c858062517928366c8dfa8 100644
 --- a/apps/web/src/components/settings/settingsSearch.ts
 +++ b/apps/web/src/components/settings/settingsSearch.ts
-@@ -534,6 +534,16 @@ export const SETTINGS_SEARCH_ITEMS = [
+@@ -540,6 +540,16 @@ export const SETTINGS_SEARCH_ITEMS = [
      searchTerms: [msg("beta boring sidebar folder rows multiline branch pull request details")],
    },
  
@@ -3978,17 +3964,17 @@ index 0000000000000000000000000000000000000000..babe3da24fe9613c496999dcfaff30d4
 +  return <SidebarProjectRow {...props} {...data} />;
 +});
 diff --git a/apps/web/src/components/sidebar/SidebarThreadHeader.tsx b/apps/web/src/components/sidebar/SidebarThreadHeader.tsx
-index 6315ff42e10194f4adf0ec0b3f97c45ed054a43b..7c4fde55c83180e76eb9dd1a08f0b19b1a7a61ad 100644
+index 97f4fcd67e646229311089e1b20a8de7acb15299..30532ec817b5048a897dbae53f162180087c953c 100644
 --- a/apps/web/src/components/sidebar/SidebarThreadHeader.tsx
 +++ b/apps/web/src/components/sidebar/SidebarThreadHeader.tsx
 @@ -1,5 +1,5 @@
  import { useGT } from "gt-react";
--import { SearchIcon, SquarePenIcon, XIcon } from "lucide-react";
-+import { FolderPlusIcon, SearchIcon, SquarePenIcon, XIcon } from "lucide-react";
+-import { HistoryIcon, SearchIcon, SquarePenIcon, XIcon } from "lucide-react";
++import { FolderPlusIcon, HistoryIcon, SearchIcon, SquarePenIcon, XIcon } from "lucide-react";
  import {
    type ComponentProps,
    type KeyboardEvent as ReactKeyboardEvent,
-@@ -16,7 +16,8 @@ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+@@ -18,7 +18,8 @@ import { useSearchQueryHistoryStore } from "../../searchQueryHistoryStore";
  export interface SidebarThreadHeaderProps {
    hasProjects: boolean;
    machineRow?: ReactNode;
@@ -3998,7 +3984,7 @@ index 6315ff42e10194f4adf0ec0b3f97c45ed054a43b..7c4fde55c83180e76eb9dd1a08f0b19b
    onNewThread: (event: ReactMouseEvent) => void;
    newThreadDisabled: boolean;
    newThreadShortcutLabel: string | null | undefined;
-@@ -35,7 +36,8 @@ export interface SidebarThreadHeaderProps {
+@@ -37,7 +38,8 @@ export interface SidebarThreadHeaderProps {
  export function SidebarThreadHeader({
    hasProjects,
    machineRow,
@@ -4008,7 +3994,7 @@ index 6315ff42e10194f4adf0ec0b3f97c45ed054a43b..7c4fde55c83180e76eb9dd1a08f0b19b
    onNewThread,
    newThreadDisabled,
    newThreadShortcutLabel,
-@@ -100,7 +102,11 @@ export function SidebarThreadHeader({
+@@ -134,7 +136,11 @@ export function SidebarThreadHeader({
            ) : null}
          </div>
          <div className="flex shrink-0 items-center">
@@ -4021,7 +4007,7 @@ index 6315ff42e10194f4adf0ec0b3f97c45ed054a43b..7c4fde55c83180e76eb9dd1a08f0b19b
            <SidebarHeaderIconButton
              label={gt`New thread`}
              tooltip={
-@@ -125,11 +131,12 @@ export function SidebarThreadHeader({
+@@ -159,11 +165,12 @@ export function SidebarThreadHeader({
          </div>
        </div>
        {machineRow}
@@ -4036,10 +4022,10 @@ index 6315ff42e10194f4adf0ec0b3f97c45ed054a43b..7c4fde55c83180e76eb9dd1a08f0b19b
    tooltip = label,
    className,
 diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
-index 2f23bfef74ec76aa97cc0d68b30d8e4bac03daac..14e962dfb55ecac92011ce9c72cb2e9795d184e6 100644
+index f929b3264816948e425643e19558fa8ba2c08083..a27e54a8d17a90437c85bb97c8ce37bd588a35c9 100644
 --- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
 +++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
-@@ -92,7 +92,7 @@ import {
+@@ -92,21 +92,18 @@ import {
    useEnvironmentScope,
    useEnvironmentScopeDenied,
  } from "../../state/session";
@@ -4048,24 +4034,28 @@ index 2f23bfef74ec76aa97cc0d68b30d8e4bac03daac..14e962dfb55ecac92011ce9c72cb2e97
  import type { SidebarThreadSummary } from "../../types";
  import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
  import { cn } from "~/lib/utils";
-@@ -100,10 +100,9 @@ import { textDirection } from "~/textDirection";
+ import { textDirection } from "~/textDirection";
  import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
+-import {
+-  hasUnseenCompletion,
+-  resolveThreadListRowStatus,
+-  shouldRecedeThreadListRow,
+-} from "@t3tools/client-runtime/state/thread-status";
++import { shouldRecedeThreadListRow } from "@t3tools/client-runtime/state/thread-status";
  import {
    animateSidebarLayoutChanges,
--  hasUnseenCompletion,
    resolveSidebarRowAccessibility,
    type SidebarDropVerb,
--  resolveSidebarRowStatus,
 +  resolveSidebarThreadTopStatus,
    resolveThreadLastVisitedAt,
-   shouldRecedeSidebarThread,
    resolveWorkingStartedAt,
-@@ -895,14 +894,14 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+   useRetainedValue,
+@@ -897,14 +894,14 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
      ? resolveThreadCurrentPullRequestLink(thread.pullRequests)
      : null;
  
 -  const isUnread = hasUnseenCompletion({ ...thread, lastVisitedAt });
--  const status = resolveSidebarRowStatus({ ...thread, lastVisitedAt });
+-  const status = resolveThreadListRowStatus({ ...thread, lastVisitedAt });
 -  const lastVisitedDate = lastVisitedAt === undefined ? null : parseTimestampDate(lastVisitedAt);
 -  const wokeAtDate = props.wokeAt === null ? null : parseTimestampDate(props.wokeAt);
 -  const isWoke =
@@ -4080,10 +4070,10 @@ index 2f23bfef74ec76aa97cc0d68b30d8e4bac03daac..14e962dfb55ecac92011ce9c72cb2e97
 +    },
 +    messages,
 +  );
-   const shouldRecede = shouldRecedeSidebarThread({
+   const shouldRecede = shouldRecedeThreadListRow({
      status,
      isUnread,
-@@ -910,80 +909,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+@@ -912,80 +909,6 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
      isActive: props.isActive,
      isSelected,
    });

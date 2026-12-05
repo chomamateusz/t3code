@@ -32,14 +32,16 @@ Behaviours:
 - Ordinary threads settle exactly as before.
 
 Port to 902d26de33: upstream ff26e6a632 (#46857, snoozed threads settle when their pull request merges) moved the snooze check out of isAutoSettlementCandidate into the inactivity decision and the delegated-task branch; this commit keeps its pending-snooze-timer guard for question threads in isAutoSettlementCandidate, and its widened settles-when-work-ends branch keeps upstream's snooze check, so a snoozed question thread still waits for its snooze time.
+
+Port to cba2f06bc7: ThreadSettlementService.ts: upstream 193196e071 (#49061) queues the settle action before the terminals close and runs it from one settledAt; the question-thread exclusion joins that settledAt condition, so a question thread still closes its shells and runs no settle script.
 ---
  .../src/orchestration-v2/ProjectionStore.ts   |   1 +
  .../ThreadSettlementService.test.ts           | 410 +++++++++++++++++-
- .../ThreadSettlementService.ts                |  45 +-
- 3 files changed, 449 insertions(+), 7 deletions(-)
+ .../ThreadSettlementService.ts                |  39 +-
+ 3 files changed, 444 insertions(+), 6 deletions(-)
 
 diff --git a/apps/server/src/orchestration-v2/ProjectionStore.ts b/apps/server/src/orchestration-v2/ProjectionStore.ts
-index 8eccda2fc726c6ab77f1fcc5d78a1bb3c48e4993..20f3536bc93e6bec734284b4401b038438856eba 100644
+index 3aedf8346e8a93245a7b786bf3446bf67ce481b3..53e76e46800a951ca9639c58268837a78ec71105 100644
 --- a/apps/server/src/orchestration-v2/ProjectionStore.ts
 +++ b/apps/server/src/orchestration-v2/ProjectionStore.ts
 @@ -273,6 +273,7 @@ export type ProjectionSettlementCandidate = Pick<
@@ -51,7 +53,7 @@ index 8eccda2fc726c6ab77f1fcc5d78a1bb3c48e4993..20f3536bc93e6bec734284b4401b0384
    Pick<OrchestrationV2AppThread, "lastSnoozeWakeAt"> & {
      /** Latest user or MCP agent message; automatic server and provider wakes are excluded. */
 diff --git a/apps/server/src/orchestration-v2/ThreadSettlementService.test.ts b/apps/server/src/orchestration-v2/ThreadSettlementService.test.ts
-index 2a729e880721db0bdfe9914f636f9d5d09c37de6..341b8ef31f9ff5bd371e340cd13360ae6655b723 100644
+index 2de3887f14e41d853bfb73b0e5f9cc44d310d418..8b14db261c32b0bb2786eb8e602a2386db39022e 100644
 --- a/apps/server/src/orchestration-v2/ThreadSettlementService.test.ts
 +++ b/apps/server/src/orchestration-v2/ThreadSettlementService.test.ts
 @@ -2,6 +2,7 @@ import { SourceControlProviderKind } from "@t3tools/contracts";
@@ -532,7 +534,7 @@ index 2a729e880721db0bdfe9914f636f9d5d09c37de6..341b8ef31f9ff5bd371e340cd13360ae
      "skips the settle script for a thread %s while its shells close",
      (state) =>
 diff --git a/apps/server/src/orchestration-v2/ThreadSettlementService.ts b/apps/server/src/orchestration-v2/ThreadSettlementService.ts
-index 009cc242638e3abe5b046a5338e5c5109dd9cd45..3507984d45ad325b10fc1f020c417ca90c661db5 100644
+index def3d50446126c984512765542847c473052894a..f2ff68926bc4af6ef46438e840ccf754a2a7cdc2 100644
 --- a/apps/server/src/orchestration-v2/ThreadSettlementService.ts
 +++ b/apps/server/src/orchestration-v2/ThreadSettlementService.ts
 @@ -47,6 +47,7 @@ import { makeNoPullRequestRechecks } from "./noPullRequestRechecks.ts";
@@ -620,18 +622,12 @@ index 009cc242638e3abe5b046a5338e5c5109dd9cd45..3507984d45ad325b10fc1f020c417ca9
        if (!(yield* fileSystem.exists(worktreePath))) {
          yield* dequeue;
          // A settle script that tears something down would otherwise be skipped with no trace.
-@@ -908,7 +935,13 @@ export const make = Effect.gen(function* () {
-       const settled = yield* projections.getThread(threadId);
-       if (settled.deletedAt !== null || settled.settledOverride !== "settled") return;
-       yield* terminals.closeOnSettle({ threadId });
--      if (settled.worktreePath === null || settled.settledAt === null) return;
-+      // Question threads share a directory outside the project's checkouts.
-+      if (
-+        settled.worktreePath === null ||
-+        settled.settledAt === null ||
-+        settled.linkedQuestionOf != null
-+      )
-+        return;
-       if (settleActionRunAt.get(threadId) === toMillis(settled.settledAt)) return;
-       yield* pendingSettleScripts.enqueue(threadId, settled.settledAt);
-       yield* runSettleScript(threadId, settled.settledAt).pipe(FiberSet.run(settleScriptRuns));
+@@ -910,6 +937,8 @@ export const make = Effect.gen(function* () {
+       const settledAt =
+         settled.worktreePath !== null &&
+         settled.settledAt !== null &&
++        // Question threads share a directory outside the project's checkouts.
++        settled.linkedQuestionOf == null &&
+         settleActionRunAt.get(threadId) !== toMillis(settled.settledAt)
+           ? settled.settledAt
+           : null;
