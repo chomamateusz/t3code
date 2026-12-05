@@ -1,0 +1,1456 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mateusz Choma <chomamateusz@gmail.com>
+Date: Sat, 5 Dec 2026 23:12:05 +0100
+Subject: =?UTF-8?q?=F0=9F=93=B1=20Downgrade=20ask=20link=20access=20on=20t?=
+ =?UTF-8?q?he=20wire=20for=20stock=20upstream=20clients?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Stock upstream clients (iOS App Store, Android, TestFlight, hosted web) only
+decode the upstream AuthMcpClientAccess literals and reject "ask" with a
+schema decode defect, causing shell synchronization to fail and mobile's
+outbox to hold messages indefinitely whenever a machine has ask-only threads
+or peer links.
+
+Negotiate the fork-only "askLinkAccess" client capability over WebSocket
+(clientCapabilities query param, plus "-local.stack." clientAppVersion for
+already-deployed fork desktop builds) and via the optional "askLinkAccess=1"
+query parameter on HTTP orchestration, MCP OAuth approval, and peer-link
+thread relay endpoints (avoiding new CORS preflight headers against older
+servers). For clients that do not advertise it (and for guest shares), map
+"ask" to "read-only" across shell snapshots/streams, thread
+snapshots/streams/history/turn items, search, peer link listings, and server
+settings, and omit "ask" from OAuth oneClickAccess.
+
+Files:
+- packages/contracts: src/environment.ts, src/environmentHttp.ts
+- packages/client-runtime: src/connection/compatibility.ts, src/connection/compatibility.test.ts, src/connection/resolver.test.ts, src/state/shellSnapshotHttp.ts, src/state/boundedThreadSnapshotHttp.ts, src/state/threadHistoryHttp.ts, src/state/connectMcpApproval.ts
+- apps/web: src/components/auth/ConnectAgentSurface.tsx
+- apps/server: src/askLinkAccessCompat.ts, src/askLinkAccessCompat.test.ts, src/serverSettings.ts, src/auth/mcpOAuthHttp.ts, src/guest/GuestShareService.ts, src/peer/linkThreadHttp.ts, src/peer/PeerThreadRelay.ts, src/orchestration-v2/http.ts, src/orchestration-v2/http.test.ts, src/ws.ts, src/ws.test.ts, integration/transferBudgetV2.integration.test.ts
+
+Tests:
+- vp test run apps/server/src/askLinkAccessCompat.test.ts apps/server/src/orchestration-v2/http.test.ts apps/server/src/ws.test.ts apps/server/src/peer/PeerThreadRelay.test.ts apps/server/src/auth/McpOAuth.test.ts apps/server/src/guest/GuestShareService.test.ts packages/client-runtime/src/connection/compatibility.test.ts packages/client-runtime/src/connection/resolver.test.ts packages/client-runtime/src/state/boundedThreadSnapshotHttp.test.ts
+---
+ .../transferBudgetV2.integration.test.ts      |   8 +-
+ apps/server/src/askLinkAccessCompat.test.ts   | 243 ++++++++++++++++++
+ apps/server/src/askLinkAccessCompat.ts        | 203 +++++++++++++++
+ apps/server/src/auth/mcpOAuthHttp.ts          |  13 +-
+ apps/server/src/guest/GuestShareService.ts    |  16 +-
+ apps/server/src/orchestration-v2/http.test.ts |  78 ++++++
+ apps/server/src/orchestration-v2/http.ts      |  29 ++-
+ apps/server/src/peer/PeerThreadRelay.ts       |   9 +-
+ apps/server/src/peer/linkThreadHttp.ts        |  25 +-
+ apps/server/src/serverSettings.ts             |   5 +
+ apps/server/src/ws.test.ts                    |  86 +++++++
+ apps/server/src/ws.ts                         | 116 +++++++--
+ .../components/auth/ConnectAgentSurface.tsx   |   8 +-
+ .../src/connection/compatibility.test.ts      |   2 +-
+ .../src/connection/compatibility.ts           |   7 +-
+ .../src/connection/resolver.test.ts           |   2 +-
+ .../src/state/boundedThreadSnapshotHttp.ts    |   1 +
+ .../src/state/connectMcpApproval.ts           |   4 +-
+ .../src/state/shellSnapshotHttp.ts            |   1 +
+ .../src/state/threadHistoryHttp.ts            |   1 +
+ packages/contracts/src/environment.ts         |   1 +
+ packages/contracts/src/environmentHttp.ts     |   9 +
+ 22 files changed, 823 insertions(+), 44 deletions(-)
+ create mode 100644 apps/server/src/askLinkAccessCompat.test.ts
+ create mode 100644 apps/server/src/askLinkAccessCompat.ts
+
+diff --git a/apps/server/integration/transferBudgetV2.integration.test.ts b/apps/server/integration/transferBudgetV2.integration.test.ts
+index 53ec588af586704e9472b769742841d3a3f04bda..2199cfa4418975ade2cc3bf4874833860fbf3798 100644
+--- a/apps/server/integration/transferBudgetV2.integration.test.ts
++++ b/apps/server/integration/transferBudgetV2.integration.test.ts
+@@ -103,8 +103,13 @@ const CLIENT_BOUNDED_OPT_INS = {
+   dedupeBodies: "1",
+   compactIds: "1",
+   deferWork: "1",
++  askLinkAccess: "1",
+ } satisfies Required<typeof EnvironmentOrchestrationThreadBoundedSnapshotQuery.Type>;
+-const CLIENT_HISTORY_OPT_INS = { compactIds: "1", deferWork: "1" } satisfies Required<
++const CLIENT_HISTORY_OPT_INS = {
++  compactIds: "1",
++  deferWork: "1",
++  askLinkAccess: "1",
++} satisfies Required<
+   Omit<
+     typeof EnvironmentOrchestrationThreadHistoryQuery.Type,
+     "cursor" | "throughEntryId" | "view" | "detach"
+@@ -113,6 +118,7 @@ const CLIENT_HISTORY_OPT_INS = { compactIds: "1", deferWork: "1" } satisfies Req
+ const CLIENT_SHELL_OPT_INS = {
+   omitIdleSubagents: "1",
+   omitOlderSettled: "1",
++  askLinkAccess: "1",
+ } satisfies Required<Omit<typeof EnvironmentOrchestrationShellSnapshotQuery.Type, "resumeFrom">>;
+ const CLIENT_THREAD_SUBSCRIPTION = {
+   requestCompletionMarker: true,
+diff --git a/apps/server/src/askLinkAccessCompat.test.ts b/apps/server/src/askLinkAccessCompat.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d5efaf5e56bc394ce00649ab8b76c71fb06e11f
+--- /dev/null
++++ b/apps/server/src/askLinkAccessCompat.test.ts
+@@ -0,0 +1,243 @@
++import {
++  DEFAULT_SERVER_SETTINGS,
++  EnvironmentId,
++  EventId,
++  MessageId,
++  ProjectId,
++  ThreadId,
++  TurnItemId,
++  type OrchestrationV2AppThread,
++  type OrchestrationV2ConversationMessage,
++  type OrchestrationV2ShellSnapshot,
++  type OrchestrationV2ThreadHistoryPage,
++  type OrchestrationV2ThreadProjection,
++  type OrchestrationV2ThreadShell,
++  type OrchestrationV2TurnItem,
++  type PeerLinkCreateResult,
++  type PeerLinkSummary,
++} from "@t3tools/contracts";
++import * as DateTime from "effect/DateTime";
++import { describe, expect, it } from "vite-plus/test";
++
++import {
++  downgradeAskAccess,
++  downgradePeerLinkCreateResult,
++  downgradePeerLinkSummary,
++  downgradeShellSnapshot,
++  downgradeShellStreamItem,
++  downgradeThreadHistoryPage,
++  downgradeThreadProjection,
++  downgradeThreadStreamItem,
++  downgradeTurnItem,
++} from "./askLinkAccessCompat.ts";
++import { redactServerSettingsForClient } from "./serverSettings.ts";
++
++const NOW = DateTime.makeUnsafe("2026-12-05T12:00:00.000Z");
++const THREAD_ID = ThreadId.make("ask-thread-1");
++const PROJECT_ID = ProjectId.make("project-1");
++
++const makeThreadShell = (
++  linkOrigin?: OrchestrationV2ThreadShell["linkOrigin"],
++): OrchestrationV2ThreadShell =>
++  ({
++    id: THREAD_ID,
++    projectId: PROJECT_ID,
++    title: "Asked thread",
++    ...(linkOrigin === undefined ? {} : { linkOrigin }),
++  }) as OrchestrationV2ThreadShell;
++
++const makeAppThread = (
++  linkOrigin?: OrchestrationV2AppThread["linkOrigin"],
++): OrchestrationV2AppThread =>
++  ({
++    id: THREAD_ID,
++    projectId: PROJECT_ID,
++    title: "Asked thread",
++    ...(linkOrigin === undefined ? {} : { linkOrigin }),
++  }) as OrchestrationV2AppThread;
++
++const makeMessage = (
++  linkOrigin?: OrchestrationV2ConversationMessage["linkOrigin"],
++): OrchestrationV2ConversationMessage =>
++  ({
++    id: MessageId.make("message-1"),
++    threadId: THREAD_ID,
++    role: "user",
++    text: "Question",
++    createdAt: NOW,
++    updatedAt: NOW,
++    ...(linkOrigin === undefined ? {} : { linkOrigin }),
++  }) as OrchestrationV2ConversationMessage;
++
++const makeLinkRequestItem = (
++  requestedAccess: "ask" | "read-only" | "auto",
++  linkedAccess?: "ask" | "read-only" | "auto",
++): OrchestrationV2TurnItem =>
++  ({
++    id: TurnItemId.make("item-1"),
++    threadId: THREAD_ID,
++    type: "link_request",
++    requestedAccess,
++    ...(linkedAccess === undefined ? {} : { linkedAccess }),
++    linkStatus: "linked",
++  }) as OrchestrationV2TurnItem;
++
++describe("askLinkAccessCompat", () => {
++  it("downgrades only the ask access literal", () => {
++    expect(downgradeAskAccess("ask")).toBe("read-only");
++    expect(downgradeAskAccess("read-only")).toBe("read-only");
++    expect(downgradeAskAccess("full-access")).toBe("full-access");
++  });
++
++  it("downgrades ask linkOrigin in shell snapshots and stream items without cloning unchanged rows", () => {
++    const unchanged = makeThreadShell({ sessionId: "s-1", label: "Peer", access: "full-access" });
++    const askThread = makeThreadShell({ sessionId: "s-2", label: "Peer", access: "ask" });
++    const snapshot = {
++      schemaVersion: 1,
++      snapshotSequence: 10,
++      projects: [],
++      threads: [unchanged, askThread],
++      archivedThreads: [askThread],
++    } as unknown as OrchestrationV2ShellSnapshot;
++
++    const downgraded = downgradeShellSnapshot(snapshot);
++    expect(downgraded.threads[0]).toBe(unchanged);
++    expect(downgraded.threads[1]?.linkOrigin?.access).toBe("read-only");
++    expect(downgraded.archivedThreads[0]?.linkOrigin?.access).toBe("read-only");
++
++    const cleanSnapshot = {
++      ...snapshot,
++      threads: [unchanged],
++      archivedThreads: [],
++    } as unknown as OrchestrationV2ShellSnapshot;
++    expect(downgradeShellSnapshot(cleanSnapshot)).toBe(cleanSnapshot);
++
++    const streamUpdated = downgradeShellStreamItem({
++      kind: "thread.updated",
++      sequence: 11,
++      location: "active",
++      thread: askThread,
++    });
++    expect(streamUpdated.kind === "thread.updated" && streamUpdated.thread.linkOrigin?.access).toBe(
++      "read-only",
++    );
++  });
++
++  it("downgrades thread projections, history pages, turn items, and live domain events", () => {
++    const askOrigin = { sessionId: "s-ask", label: "Peer", access: "ask" as const };
++    const linkRequest = makeLinkRequestItem("ask", "ask");
++    const projection = {
++      thread: makeAppThread(askOrigin),
++      messages: [makeMessage(askOrigin)],
++      turnItems: [linkRequest],
++      visibleTurnItems: [
++        {
++          position: 0,
++          visibility: "local",
++          sourceThreadId: THREAD_ID,
++          sourceItemId: linkRequest.id,
++          item: linkRequest,
++        },
++      ],
++    } as unknown as OrchestrationV2ThreadProjection;
++
++    const downgraded = downgradeThreadProjection(projection);
++    expect(downgraded.thread.linkOrigin?.access).toBe("read-only");
++    expect(downgraded.messages[0]?.linkOrigin?.access).toBe("read-only");
++    expect(
++      downgraded.turnItems[0]?.type === "link_request" && downgraded.turnItems[0],
++    ).toMatchObject({ requestedAccess: "read-only", linkedAccess: "read-only" });
++    expect(downgraded.visibleTurnItems[0]?.item).toMatchObject({
++      requestedAccess: "read-only",
++      linkedAccess: "read-only",
++    });
++
++    const page = {
++      snapshotSequence: 5,
++      items: downgraded.visibleTurnItems.map((row) => ({ ...row, item: linkRequest })),
++      nextCursor: null,
++      hasMoreHistory: false,
++    } as unknown as OrchestrationV2ThreadHistoryPage;
++    expect(downgradeThreadHistoryPage(page).items[0]?.item).toMatchObject({
++      requestedAccess: "read-only",
++      linkedAccess: "read-only",
++    });
++
++    const eventItem = downgradeThreadStreamItem({
++      kind: "event",
++      sequence: 12,
++      event: {
++        id: EventId.make("evt-1"),
++        threadId: THREAD_ID,
++        occurredAt: NOW,
++        type: "thread.created",
++        payload: makeAppThread(askOrigin),
++      },
++    });
++    expect(
++      eventItem.kind === "event" &&
++        eventItem.event.type === "thread.created" &&
++        eventItem.event.payload.linkOrigin?.access,
++    ).toBe("read-only");
++
++    const messageEventItem = downgradeThreadStreamItem({
++      kind: "event",
++      sequence: 13,
++      event: {
++        id: EventId.make("evt-2"),
++        threadId: THREAD_ID,
++        occurredAt: NOW,
++        type: "message.updated",
++        payload: makeMessage(askOrigin),
++      },
++    });
++    expect(
++      messageEventItem.kind === "event" &&
++        messageEventItem.event.type === "message.updated" &&
++        messageEventItem.event.payload.linkOrigin?.access,
++    ).toBe("read-only");
++
++    const unchangedTurnItem = makeLinkRequestItem("auto", "read-only");
++    expect(downgradeTurnItem(unchangedTurnItem)).toBe(unchangedTurnItem);
++  });
++
++  it("downgrades peer link summaries, create results, and server settings for upstream clients", () => {
++    const summary: PeerLinkSummary = {
++      environmentId: EnvironmentId.make("env-1"),
++      label: "MacBook",
++      urls: ["https://macbook.ts.net"],
++      access: "ask",
++      linkedAt: NOW,
++      expiresAt: NOW,
++      lastReachedAt: null,
++      lastError: null,
++      status: "reachable",
++    };
++    expect(downgradePeerLinkSummary(summary).access).toBe("read-only");
++
++    const created: PeerLinkCreateResult = {
++      environmentId: EnvironmentId.make("env-1"),
++      label: "MacBook",
++      urls: ["https://macbook.ts.net"],
++      access: "ask",
++      linkedAt: NOW,
++      expiresAt: NOW,
++      lastReachedAt: null,
++      lastError: null,
++    };
++    expect(downgradePeerLinkCreateResult(created).access).toBe("read-only");
++
++    const settings = {
++      ...DEFAULT_SERVER_SETTINGS,
++      linkedEnvironmentsInboundMaxAccess: "ask" as const,
++    };
++    expect(
++      redactServerSettingsForClient(settings, { secretReferences: true })
++        .linkedEnvironmentsInboundMaxAccess,
++    ).toBe("read-only");
++    expect(
++      redactServerSettingsForClient(settings, { secretReferences: true, askLinkAccess: true })
++        .linkedEnvironmentsInboundMaxAccess,
++    ).toBe("ask");
++  });
++});
+diff --git a/apps/server/src/askLinkAccessCompat.ts b/apps/server/src/askLinkAccessCompat.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b97556571929af1552a0e3bee66d5607fe0f39a6
+--- /dev/null
++++ b/apps/server/src/askLinkAccessCompat.ts
+@@ -0,0 +1,203 @@
++import {
++  type AuthMcpClientAccess,
++  type OrchestrationV2AppThread,
++  type OrchestrationV2ConversationMessage,
++  type OrchestrationV2DomainEvent,
++  type OrchestrationV2LinkOrigin,
++  type OrchestrationV2ShellSnapshot,
++  type OrchestrationV2ShellStreamItem,
++  type OrchestrationV2ThreadHistoryPage,
++  type OrchestrationV2ThreadProjection,
++  type OrchestrationV2ThreadShell,
++  type OrchestrationV2ThreadStreamItem,
++  type OrchestrationV2TurnItem,
++  type PeerLinkCreateResult,
++  type PeerLinkSummary,
++} from "@t3tools/contracts";
++
++function mapIfChanged<T>(items: ReadonlyArray<T>, map: (item: T) => T): ReadonlyArray<T> {
++  let next: Array<T> | null = null;
++  for (let index = 0; index < items.length; index += 1) {
++    const item = items[index]!;
++    const mapped = map(item);
++    if (mapped !== item) {
++      if (next === null) next = items.slice(0, index);
++      next.push(mapped);
++    } else if (next !== null) {
++      next.push(item);
++    }
++  }
++  return next ?? items;
++}
++
++// Stock upstream clients (iOS/Android/web) only decode the upstream AuthMcpClientAccess literals.
++export function downgradeAskAccess(access: AuthMcpClientAccess): AuthMcpClientAccess {
++  return access === "ask" ? "read-only" : access;
++}
++
++function downgradeLinkOrigin(
++  origin: OrchestrationV2LinkOrigin | undefined,
++): OrchestrationV2LinkOrigin | undefined {
++  if (origin === undefined || origin.access !== "ask") return origin;
++  return { ...origin, access: "read-only" };
++}
++
++function downgradeThreadShell(thread: OrchestrationV2ThreadShell): OrchestrationV2ThreadShell {
++  const linkOrigin = downgradeLinkOrigin(thread.linkOrigin);
++  return linkOrigin === thread.linkOrigin ? thread : { ...thread, linkOrigin };
++}
++
++export function downgradeThreadShells(
++  threads: ReadonlyArray<OrchestrationV2ThreadShell>,
++): ReadonlyArray<OrchestrationV2ThreadShell> {
++  return mapIfChanged(threads, downgradeThreadShell);
++}
++
++export function downgradeShellSnapshot<T extends OrchestrationV2ShellSnapshot>(snapshot: T): T {
++  const threads = downgradeThreadShells(snapshot.threads);
++  const archivedThreads = downgradeThreadShells(snapshot.archivedThreads);
++  if (threads === snapshot.threads && archivedThreads === snapshot.archivedThreads) {
++    return snapshot;
++  }
++  return { ...snapshot, threads, archivedThreads };
++}
++
++export function downgradeShellStreamItem(
++  item: OrchestrationV2ShellStreamItem,
++): OrchestrationV2ShellStreamItem {
++  if (item.kind === "snapshot") {
++    const snapshot = downgradeShellSnapshot(item.snapshot);
++    return snapshot === item.snapshot ? item : { ...item, snapshot };
++  }
++  if (item.kind === "thread.updated") {
++    const thread = downgradeThreadShell(item.thread);
++    return thread === item.thread ? item : { ...item, thread };
++  }
++  return item;
++}
++
++export function downgradeTurnItem(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
++  if (item.type !== "link_request") return item;
++  const requestedAccess =
++    item.requestedAccess === undefined ? undefined : downgradeAskAccess(item.requestedAccess);
++  const linkedAccess =
++    item.linkedAccess === undefined ? undefined : downgradeAskAccess(item.linkedAccess);
++  if (requestedAccess === item.requestedAccess && linkedAccess === item.linkedAccess) {
++    return item;
++  }
++  return {
++    ...item,
++    ...(requestedAccess === undefined ? {} : { requestedAccess }),
++    ...(linkedAccess === undefined ? {} : { linkedAccess }),
++  };
++}
++
++function downgradeConversationMessage(
++  message: OrchestrationV2ConversationMessage,
++): OrchestrationV2ConversationMessage {
++  const linkOrigin = downgradeLinkOrigin(message.linkOrigin);
++  return linkOrigin === message.linkOrigin ? message : { ...message, linkOrigin };
++}
++
++function downgradeAppThread(thread: OrchestrationV2AppThread): OrchestrationV2AppThread {
++  const linkOrigin = downgradeLinkOrigin(thread.linkOrigin);
++  return linkOrigin === thread.linkOrigin ? thread : { ...thread, linkOrigin };
++}
++
++export function downgradeThreadProjection(
++  projection: OrchestrationV2ThreadProjection,
++): OrchestrationV2ThreadProjection {
++  const thread = downgradeAppThread(projection.thread);
++  const messages = mapIfChanged(projection.messages, downgradeConversationMessage);
++  const turnItems = mapIfChanged(projection.turnItems, downgradeTurnItem);
++  const visibleTurnItems = mapIfChanged(projection.visibleTurnItems, (row) => {
++    const item = downgradeTurnItem(row.item);
++    return item === row.item ? row : { ...row, item };
++  });
++  if (
++    thread === projection.thread &&
++    messages === projection.messages &&
++    turnItems === projection.turnItems &&
++    visibleTurnItems === projection.visibleTurnItems
++  ) {
++    return projection;
++  }
++  return { ...projection, thread, messages, turnItems, visibleTurnItems };
++}
++
++function downgradeDomainEvent(event: OrchestrationV2DomainEvent): OrchestrationV2DomainEvent {
++  if (event.type === "message.updated") {
++    const payload = downgradeConversationMessage(event.payload);
++    return payload === event.payload ? event : { ...event, payload };
++  }
++  if (event.type === "turn-item.updated") {
++    const payload = downgradeTurnItem(event.payload);
++    return payload === event.payload ? event : { ...event, payload };
++  }
++  if (
++    event.type === "thread.created" ||
++    event.type === "thread.archived" ||
++    event.type === "thread.unarchived" ||
++    event.type === "thread.deleted" ||
++    event.type === "thread.settled" ||
++    event.type === "thread.unsettled" ||
++    event.type === "thread.snoozed" ||
++    event.type === "thread.unsnoozed" ||
++    event.type === "thread.pinned" ||
++    event.type === "thread.auto-settle-set" ||
++    event.type === "thread.linked-questions-set" ||
++    event.type === "thread.unpinned" ||
++    event.type === "thread.pin-reordered" ||
++    event.type === "thread.active-reordered" ||
++    event.type === "thread.tags-updated" ||
++    event.type === "thread.tool-overrides-updated" ||
++    event.type === "thread.visited" ||
++    event.type === "thread.marked-unread" ||
++    event.type === "thread.metadata-updated" ||
++    event.type === "thread.pull-request-synced" ||
++    event.type === "thread.issue-synced" ||
++    event.type === "thread.runtime-mode-updated" ||
++    event.type === "thread.interaction-mode-updated" ||
++    event.type === "thread.model-selection-updated" ||
++    event.type === "thread.provider-switched" ||
++    event.type === "thread.guest-share-updated"
++  ) {
++    const payload = downgradeAppThread(event.payload);
++    return payload === event.payload ? event : { ...event, payload };
++  }
++  return event;
++}
++
++export function downgradeThreadStreamItem(
++  item: OrchestrationV2ThreadStreamItem,
++): OrchestrationV2ThreadStreamItem {
++  if (item.kind === "snapshot") {
++    const projection = downgradeThreadProjection(item.projection);
++    return projection === item.projection ? item : { ...item, projection };
++  }
++  if (item.kind === "event") {
++    const event = downgradeDomainEvent(item.event);
++    return event === item.event ? item : { ...item, event };
++  }
++  return item;
++}
++
++export function downgradeThreadHistoryPage(
++  page: OrchestrationV2ThreadHistoryPage,
++): OrchestrationV2ThreadHistoryPage {
++  const items = mapIfChanged(page.items, (row) => {
++    const item = downgradeTurnItem(row.item);
++    return item === row.item ? row : { ...row, item };
++  });
++  return items === page.items ? page : { ...page, items };
++}
++
++export function downgradePeerLinkSummary(link: PeerLinkSummary): PeerLinkSummary {
++  const access = downgradeAskAccess(link.access);
++  return access === link.access ? link : { ...link, access };
++}
++
++export function downgradePeerLinkCreateResult(result: PeerLinkCreateResult): PeerLinkCreateResult {
++  const access = downgradeAskAccess(result.access);
++  return access === result.access ? result : { ...result, access };
++}
+diff --git a/apps/server/src/auth/mcpOAuthHttp.ts b/apps/server/src/auth/mcpOAuthHttp.ts
+index 0e6c189643efc0c6304532537f9658df34097854..2c4fe3460069dd20ae11818d526683c3b4a35def 100644
+--- a/apps/server/src/auth/mcpOAuthHttp.ts
++++ b/apps/server/src/auth/mcpOAuthHttp.ts
+@@ -163,13 +163,17 @@ export const layer = HttpApiBuilder.group(
+               });
+         }),
+       )
+-      .handle("approval", ({ payload, request }) =>
++      .handle("approval", ({ payload, query, request }) =>
+         Effect.gen(function* () {
+           const resolved = yield* forwardedAuthorization(oauth, payload);
+           if ("redirectTo" in resolved) return resolved;
+           const urls = yield* requestUrls;
+           const session = yield* oauth.approvingSession(request, resolved);
+           yield* noStore;
++          const rawOneClickAccess =
++            session === undefined
++              ? undefined
++              : yield* oauth.oneClickAccess(resolved, session.scopes);
+           return {
+             clientName: resolved.client.name,
+             redirectHost: new URL(resolved.redirectUri).host,
+@@ -177,11 +181,14 @@ export const layer = HttpApiBuilder.group(
+             ...(oauth.runtimeModeCeiling === undefined
+               ? {}
+               : { runtimeModeCeiling: oauth.runtimeModeCeiling }),
+-            ...(session === undefined
++            ...(session === undefined || rawOneClickAccess === undefined
+               ? {}
+               : {
+                   csrfToken: session.csrfToken,
+-                  oneClickAccess: yield* oauth.oneClickAccess(resolved, session.scopes),
++                  oneClickAccess:
++                    query.askLinkAccess === "1"
++                      ? rawOneClickAccess
++                      : rawOneClickAccess.filter((access) => access !== "ask"),
+                 }),
+           };
+         }),
+diff --git a/apps/server/src/guest/GuestShareService.ts b/apps/server/src/guest/GuestShareService.ts
+index fd8368eff10c7cacbbe8ccfa12948bce016bef27..428d1bf6910f257ab94bcd7c4bbee4b38e807faf 100644
+--- a/apps/server/src/guest/GuestShareService.ts
++++ b/apps/server/src/guest/GuestShareService.ts
+@@ -34,6 +34,11 @@ import * as Schedule from "effect/Schedule";
+ import * as Schema from "effect/Schema";
+ import * as Stream from "effect/Stream";
+ 
++import {
++  downgradeThreadHistoryPage,
++  downgradeThreadStreamItem,
++  downgradeTurnItem,
++} from "../askLinkAccessCompat.ts";
+ import { base64UrlDecodeUtf8, base64UrlEncode, timingSafeEqualBase64Url } from "../auth/utils.ts";
+ import * as PayloadSigner from "../auth/PayloadSigner.ts";
+ import {
+@@ -577,10 +582,11 @@ const make = Effect.gen(function* () {
+           if (item.kind !== "event") return [];
+           if (endsShare(item.event)) return [ended];
+           if (item.event.type === "turn-item.updated") rememberSent(share.id, [item.event.payload]);
+-          const shown =
++          const shown = downgradeThreadStreamItem(
+             item.event.type === "turn-item.updated"
+               ? { ...item, event: { ...item.event, payload: withoutFileText(item.event.payload) } }
+-              : item;
++              : item,
++          );
+           const updated = threadOf(item.event);
+           const view = updated === null ? null : viewOf(updated);
+           return view === null
+@@ -608,7 +614,7 @@ const make = Effect.gen(function* () {
+     });
+     const opening: ReadonlyArray<GuestStreamEvent> = [
+       { type: "view", view: initialView },
+-      { type: "thread", item: openingSnapshot },
++      { type: "thread", item: downgradeThreadStreamItem(openingSnapshot) },
+     ];
+     const events = Stream.fromIterable(opening).pipe(
+       Stream.concat(
+@@ -688,7 +694,7 @@ const make = Effect.gen(function* () {
+ 
+   const item = Effect.fn("GuestShareService.item")(function* (session: string, itemId: string) {
+     const { item } = yield* threadItem(session, itemId);
+-    return { item: projectTurnItemForDetail(withoutFileText(item)) };
++    return { item: downgradeTurnItem(projectTurnItemForDetail(withoutFileText(item))) };
+   });
+ 
+   const history = Effect.fn("GuestShareService.history")(function* (
+@@ -703,7 +709,7 @@ const make = Effect.gen(function* () {
+       share.id,
+       page.items.map((row) => row.item),
+     );
+-    return { ...page, items: page.items.map(rowWithoutFileText) };
++    return downgradeThreadHistoryPage({ ...page, items: page.items.map(rowWithoutFileText) });
+   });
+ 
+   const commandOutput = Effect.fn("GuestShareService.commandOutput")(function* (
+diff --git a/apps/server/src/orchestration-v2/http.test.ts b/apps/server/src/orchestration-v2/http.test.ts
+index d3b6c46e25a1db2a2c0a5d5bf4485a7bd9007155..e847a9778312355f4e993b911ea5722160aab638 100644
+--- a/apps/server/src/orchestration-v2/http.test.ts
++++ b/apps/server/src/orchestration-v2/http.test.ts
+@@ -52,6 +52,9 @@ class TranscriptTestApi extends HttpApi.make("environment").add(
+ const decodeTranscript = Schema.decodeUnknownEffect(
+   Schema.toCodecJson(OrchestrationV2ThreadTranscript),
+ );
++const decodeUpstreamAccess = Schema.decodeUnknownSync(
++  Schema.Literals(["read-only", "approval-required", "auto-accept-edits", "auto", "full-access"]),
++);
+ 
+ const now = DateTime.makeUnsafe("2026-09-29T00:00:00.000Z");
+ const environmentId = EnvironmentId.make("source-بيئة");
+@@ -483,3 +486,78 @@ it.effect("leaves older settled threads out of the HTTP shell only when asked",
+     }
+   }),
+ );
++
++it.effect("downgrades ask linkOrigin access on HTTP responses unless askLinkAccess=1 is sent", () =>
++  Effect.gen(function* () {
++    const { eventSink, handler } = yield* serveOrchestrationHttp(() => true);
++    const askThreadId = ThreadId.make("ask-thread-http");
++    yield* eventSink.write({
++      events: [
++        {
++          id: EventId.make("create-ask-thread-http"),
++          type: "thread.created" as const,
++          threadId: askThreadId,
++          occurredAt: now,
++          payload: {
++            ...thread,
++            id: askThreadId,
++            lineage: { ...thread.lineage, rootThreadId: askThreadId },
++            linkOrigin: { sessionId: "ask-session", label: "Peer", access: "ask" as const },
++          },
++        },
++      ],
++    });
++    const fetchJson = (path: string) =>
++      Effect.promise(async () => {
++        const response = await handler(
++          new Request(`http://localhost${path}`, {
++            headers: {
++              [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT,
++            },
++          }),
++        );
++        expect(response.status).toBe(200);
++        return (await response.json()) as {
++          readonly threads?: ReadonlyArray<{
++            readonly id: string;
++            readonly linkOrigin?: { readonly access?: string };
++          }>;
++          readonly projection?: {
++            readonly thread: { readonly linkOrigin?: { readonly access?: string } };
++          };
++        };
++      });
++
++    const upstreamShell = yield* fetchJson("/api/orchestration/shell");
++    expect(
++      decodeUpstreamAccess(
++        upstreamShell.threads?.find((row) => row.id === askThreadId)?.linkOrigin?.access,
++      ),
++    ).toBe("read-only");
++
++    const forkShell = yield* fetchJson("/api/orchestration/shell?askLinkAccess=1");
++    expect(forkShell.threads?.find((row) => row.id === askThreadId)?.linkOrigin?.access).toBe(
++      "ask",
++    );
++
++    const upstreamThread = yield* fetchJson(`/api/orchestration/threads/${askThreadId}`);
++    expect(decodeUpstreamAccess(upstreamThread.projection?.thread.linkOrigin?.access)).toBe(
++      "read-only",
++    );
++
++    const forkThread = yield* fetchJson(
++      `/api/orchestration/threads/${askThreadId}?askLinkAccess=1`,
++    );
++    expect(forkThread.projection?.thread.linkOrigin?.access).toBe("ask");
++
++    const upstreamBounded = yield* fetchJson(`/api/orchestration/threads/${askThreadId}/bounded`);
++    expect(decodeUpstreamAccess(upstreamBounded.projection?.thread.linkOrigin?.access)).toBe(
++      "read-only",
++    );
++
++    const forkBounded = yield* fetchJson(
++      `/api/orchestration/threads/${askThreadId}/bounded?askLinkAccess=1`,
++    );
++    expect(forkBounded.projection?.thread.linkOrigin?.access).toBe("ask");
++  }),
++);
+diff --git a/apps/server/src/orchestration-v2/http.ts b/apps/server/src/orchestration-v2/http.ts
+index 92df7cc80157cb7d2899a0914efae069e0d559ad..2cb5696d58d8f3dea61f3caa0ed5e685198919fa 100644
+--- a/apps/server/src/orchestration-v2/http.ts
++++ b/apps/server/src/orchestration-v2/http.ts
+@@ -12,6 +12,11 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
+ import { HttpApiSchemaError } from "effect/http-api/HttpApiError";
+ import * as SqlClient from "effect/sql/SqlClient";
+ 
++import {
++  downgradeShellSnapshot,
++  downgradeThreadHistoryPage,
++  downgradeThreadProjection,
++} from "../askLinkAccessCompat.ts";
+ import {
+   annotateEnvironmentRequest,
+   failEnvironmentInternal,
+@@ -190,7 +195,11 @@ export const layer = HttpApiBuilder.group(
+         Effect.fn("environment.orchestration.shellSnapshot")(function* (args) {
+           yield* annotateEnvironmentRequest(args.endpoint.name);
+           yield* requireEnvironmentScope(AuthOrchestrationReadScope);
++          const askLinkAccess = args.query.askLinkAccess === "1";
+           return yield* answerShellSnapshot(args.query).pipe(
++            Effect.map((answer) =>
++              askLinkAccess || !("threads" in answer) ? answer : downgradeShellSnapshot(answer),
++            ),
+             traceLocalHandlerWork,
+             Effect.catch((cause) =>
+               failEnvironmentInternal("orchestration_snapshot_failed", cause),
+@@ -203,6 +212,7 @@ export const layer = HttpApiBuilder.group(
+         Effect.fn("environment.orchestration.threadSnapshot")(function* (args) {
+           yield* annotateEnvironmentRequest(args.endpoint.name);
+           yield* requireEnvironmentScope(AuthOrchestrationReadScope);
++          const askLinkAccess = args.query.askLinkAccess === "1";
+           const body = yield* loadThreadSnapshot(
+             args.params.threadId,
+             "orchestration_thread_snapshot_failed",
+@@ -210,7 +220,9 @@ export const layer = HttpApiBuilder.group(
+             Effect.flatMap((snapshot) =>
+               encodeThreadSnapshotBody({
+                 snapshotSequence: snapshot.snapshotSequence,
+-                projection: snapshot.projection,
++                projection: askLinkAccess
++                  ? snapshot.projection
++                  : downgradeThreadProjection(snapshot.projection),
+               }).pipe(
+                 // The same defect, and the same empty 500, as a failed response encoding.
+                 Effect.catch((cause) =>
+@@ -253,6 +265,7 @@ export const layer = HttpApiBuilder.group(
+         Effect.fn("environment.orchestration.threadBoundedSnapshot")(function* (args) {
+           yield* annotateEnvironmentRequest(args.endpoint.name);
+           yield* requireEnvironmentScope(AuthOrchestrationReadScope);
++          const askLinkAccess = args.query.askLinkAccess === "1";
+           const snapshot = yield* loadThreadSnapshotWindow(
+             args.params.threadId,
+             undefined,
+@@ -260,7 +273,9 @@ export const layer = HttpApiBuilder.group(
+             args.query.deferWork === "1",
+           ).pipe(traceLocalHandlerWork);
+           const bounded = buildBoundedThreadProjection({
+-            projection: snapshot.projection,
++            projection: askLinkAccess
++              ? snapshot.projection
++              : downgradeThreadProjection(snapshot.projection),
+             snapshotSequence: snapshot.snapshotSequence,
+           });
+           return {
+@@ -279,6 +294,7 @@ export const layer = HttpApiBuilder.group(
+         Effect.fn("environment.orchestration.threadHistoryPage")(function* (args) {
+           yield* annotateEnvironmentRequest(args.endpoint.name);
+           yield* requireEnvironmentScope(AuthOrchestrationReadScope);
++          const askLinkAccess = args.query.askLinkAccess === "1";
+           const decoded = Result.try(() => decodeThreadHistoryCursor(args.query.cursor));
+           if (Result.isFailure(decoded)) {
+             const cause = decoded.failure;
+@@ -301,9 +317,12 @@ export const layer = HttpApiBuilder.group(
+                     : undefined,
+             )
+             .pipe(
+-              Effect.map((page) =>
+-                args.query.compactIds === "1" ? { ...page, idTable: true as const } : page,
+-              ),
++              Effect.map((page) => {
++                const compatible = askLinkAccess ? page : downgradeThreadHistoryPage(page);
++                return args.query.compactIds === "1"
++                  ? { ...compatible, idTable: true as const }
++                  : compatible;
++              }),
+               traceLocalHandlerWork,
+               Effect.catch(
+                 Effect.fnUntraced(function* (cause) {
+diff --git a/apps/server/src/peer/PeerThreadRelay.ts b/apps/server/src/peer/PeerThreadRelay.ts
+index 1a4e3efe07f3061f7353b05707749b027b2b9f56..a5f0d6bca1c39e96029f5771854a7a4dbaadf09a 100644
+--- a/apps/server/src/peer/PeerThreadRelay.ts
++++ b/apps/server/src/peer/PeerThreadRelay.ts
+@@ -241,7 +241,7 @@ const make = Effect.gen(function* () {
+ 
+   const subscribe: PeerThreadRelay["Service"]["subscribe"] = (input) =>
+     Stream.unwrap(
+-      open(input, PEER_LINK_THREAD_STREAM_ROUTE, {}).pipe(
++      open(input, PEER_LINK_THREAD_STREAM_ROUTE, { askLinkAccess: "1" }).pipe(
+         Effect.map(({ label, response }) =>
+           response.stream.pipe(
+             Stream.timeoutOrElse({
+@@ -272,12 +272,15 @@ const make = Effect.gen(function* () {
+     subscribe,
+     historyPage: Effect.fn("PeerThreadRelay.historyPage")((input) =>
+       readJson(
+-        open(input, PEER_LINK_THREAD_HISTORY_ROUTE, { cursor: input.cursor }),
++        open(input, PEER_LINK_THREAD_HISTORY_ROUTE, { cursor: input.cursor, askLinkAccess: "1" }),
+         decodeHistoryPage,
+       ),
+     ),
+     item: Effect.fn("PeerThreadRelay.item")((input) =>
+-      readJson(open(input, PEER_LINK_THREAD_ITEM_ROUTE, { item: input.itemId }), decodeItem),
++      readJson(
++        open(input, PEER_LINK_THREAD_ITEM_ROUTE, { item: input.itemId, askLinkAccess: "1" }),
++        decodeItem,
++      ),
+     ),
+   });
+ });
+diff --git a/apps/server/src/peer/linkThreadHttp.ts b/apps/server/src/peer/linkThreadHttp.ts
+index 649eb4822bc788a8a8c3728a01ce197cd008e88e..edd884400bcf1e02e6e95598a79b3283c1a18c0f 100644
+--- a/apps/server/src/peer/linkThreadHttp.ts
++++ b/apps/server/src/peer/linkThreadHttp.ts
+@@ -17,6 +17,11 @@ import * as Schema from "effect/Schema";
+ import * as Stream from "effect/Stream";
+ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+ 
++import {
++  downgradeThreadHistoryPage,
++  downgradeThreadStreamItem,
++  downgradeTurnItem,
++} from "../askLinkAccessCompat.ts";
+ import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+ import { eventStreamResponse } from "../eventStreamResponse.ts";
+@@ -112,6 +117,7 @@ const streamRoute = HttpRouter.add(
+   Effect.gen(function* () {
+     const admitted = yield* admitLink;
+     if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
++    const askLinkAccess = admitted.params.get("askLinkAccess") === "1";
+     const items = yield* subscribeOrchestrationV2Thread({
+       threadId: admitted.threadId,
+       acceptBoundedSnapshot: true,
+@@ -120,6 +126,7 @@ const streamRoute = HttpRouter.add(
+     return withLinkExpiry(
+       eventStreamResponse(
+         items.value.pipe(
++          askLinkAccess ? (stream) => stream : Stream.map(downgradeThreadStreamItem),
+           // A failed read closes the response; the linking environment reports it and reconnects.
+           Stream.catchCause(() => Stream.empty),
+           Stream.interruptWhen(admitted.revoked),
+@@ -139,10 +146,13 @@ const historyRoute = HttpRouter.add(
+     if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
+     const cursor = admitted.params.get("cursor");
+     if (!cursor) return refusal(400, "invalid_request");
++    const askLinkAccess = admitted.params.get("askLinkAccess") === "1";
+     const threads = yield* ThreadManagement.ThreadManagementService;
+-    const body = yield* threads
+-      .getThreadHistoryPage(admitted.threadId, cursor)
+-      .pipe(Effect.flatMap(encodeHistoryPage), Effect.option);
++    const body = yield* threads.getThreadHistoryPage(admitted.threadId, cursor).pipe(
++      Effect.map((page) => (askLinkAccess ? page : downgradeThreadHistoryPage(page))),
++      Effect.flatMap(encodeHistoryPage),
++      Effect.option,
++    );
+     if (body._tag === "None") return refusal(500, "thread_read_failed");
+     return withLinkExpiry(
+       HttpServerResponse.jsonUnsafe(body.value, { headers: NO_STORE }),
+@@ -159,10 +169,17 @@ const itemRoute = HttpRouter.add(
+     if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
+     const itemId = admitted.params.get("item");
+     if (!itemId) return refusal(400, "invalid_request");
++    const askLinkAccess = admitted.params.get("askLinkAccess") === "1";
+     const threads = yield* ThreadManagement.ThreadManagementService;
+     const body = yield* threads
+       .getTurnItem({ threadId: admitted.threadId, itemId: TurnItemId.make(itemId) })
+-      .pipe(Effect.flatMap(encodeItem), Effect.option);
++      .pipe(
++        Effect.map((result) =>
++          askLinkAccess || result.item === null ? result : { item: downgradeTurnItem(result.item) },
++        ),
++        Effect.flatMap(encodeItem),
++        Effect.option,
++      );
+     if (body._tag === "None") return refusal(500, "thread_read_failed");
+     return withLinkExpiry(
+       HttpServerResponse.jsonUnsafe(body.value, { headers: NO_STORE }),
+diff --git a/apps/server/src/serverSettings.ts b/apps/server/src/serverSettings.ts
+index c75dd14748d65e9b04b1bcbe424c73ca5bea8692..c7bda811181f216baa154bd9dbe3bf4cb71bf2a6 100644
+--- a/apps/server/src/serverSettings.ts
++++ b/apps/server/src/serverSettings.ts
+@@ -1,3 +1,4 @@
++import { downgradeAskAccess } from "./askLinkAccessCompat.ts";
+ import {
+   AuthMcpClientAccess,
+   DEFAULT_SERVER_SETTINGS,
+@@ -177,6 +178,7 @@ const normalizeServerSettings = (
+ export interface SettingsClient {
+   readonly secretReferences: boolean;
+   readonly httpUsageLimitSources?: boolean;
++  readonly askLinkAccess?: boolean;
+ }
+ 
+ export function redactServerSettingsForClient(
+@@ -196,6 +198,9 @@ export function redactServerSettingsForClient(
+       );
+   return redactMcpServerSecrets({
+     ...shaped,
++    linkedEnvironmentsInboundMaxAccess: client.askLinkAccess
++      ? shaped.linkedEnvironmentsInboundMaxAccess
++      : downgradeAskAccess(shaped.linkedEnvironmentsInboundMaxAccess),
+     secretProviders: withoutUnknownSecretProviderConfigs(shaped),
+     // Older clients decode only "cliproxy" sources and reject the whole settings payload otherwise.
+     usageLimitSources: client.httpUsageLimitSources
+diff --git a/apps/server/src/ws.test.ts b/apps/server/src/ws.test.ts
+index b4938e1ba70d7fc8bff2005849a04c25ec458422..8e89759ddb2c2d1dee509354bbf4052bff95d0b0 100644
+--- a/apps/server/src/ws.test.ts
++++ b/apps/server/src/ws.test.ts
+@@ -199,6 +199,7 @@ import * as ProjectEnrichment from "./project/ProjectEnrichmentService.ts";
+ import * as ProjectService from "./project/ProjectService.ts";
+ import {
+   layerWsRpc,
++  readSettingsClient,
+   resolveOpenDiscoveryForConfig,
+   subscribeOrchestrationV2Shell,
+   subscribeOrchestrationV2Thread,
+@@ -3435,3 +3436,88 @@ it.effect("a session that can only read sees a workflow run but cannot steer it"
+     assert.deepEqual(calls, []);
+   }).pipe(Effect.provide(layerWorkflowRpcTest), Effect.scoped),
+ );
++
++it.effect(
++  "downgrades ask peer link access over WS RPC unless the client supports askLinkAccess",
++  () =>
++    Effect.gen(function* () {
++      const now = DateTime.makeUnsafe("2026-12-05T12:00:00.000Z");
++      const askLink = {
++        environmentId: EnvironmentId.make("env-macbook"),
++        label: "MacBook Pro",
++        urls: ["https://macbook.ts.net"],
++        access: "ask" as const,
++        linkedAt: now,
++        expiresAt: now,
++        lastReachedAt: null,
++        lastError: null,
++        status: "reachable" as const,
++      };
++      const peerLinksRpcs = WsRpcGroup.omit(
++        ...[...WsRpcGroup.requests.keys()].filter(
++          (
++            tag,
++          ): tag is Exclude<
++            keyof typeof RpcAuthorization.RPC_REQUIRED_SCOPES,
++            typeof WS_METHODS.peerLinksList
++          > => tag !== WS_METHODS.peerLinksList,
++        ),
++      );
++      const callPeerLinksList = (socketUrl: string) =>
++        Effect.gen(function* () {
++          const services = Layer.mergeAll(
++            layerUnusedConfigRpcServices,
++            Layer.mock(ExternalLauncher.ExternalLauncher)({}),
++            Layer.mock(ProviderRegistry.ProviderRegistry)({}),
++            Layer.mock(UsageLimitSources.UsageLimitSources)({}),
++            Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
++            Layer.mock(DirectEndpoints.DirectEndpoints)({}),
++            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
++              namedProjectsRoot: "/unused",
++            }),
++            Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
++            Layer.mock(ServerEnvironment.ServerEnvironment)({}),
++            Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
++            Layer.mock(Workflows.Workflows)({}),
++            Layer.mock(PeerLinks.PeerLinks)({
++              list: Effect.succeed([askLink]),
++            }),
++          );
++          const client = yield* RpcTest.makeClient(peerLinksRpcs).pipe(
++            Effect.provide(
++              layerWsRpc(
++                {
++                  sessionId: AuthSessionId.make("peer-links-compat-test"),
++                  subject: "peer-links-compat-test",
++                  method: "dpop-access-token",
++                  scopes: [AuthAccessReadScope],
++                },
++                {},
++                yield* ServerBrowser.ServerBrowser,
++                () => Effect.void,
++                readSettingsClient(new URL(socketUrl)),
++              ).pipe(
++                Layer.provide(services),
++                Layer.merge(RpcAuthorization.layer([AuthAccessReadScope])),
++              ),
++            ),
++          );
++          return yield* client[WS_METHODS.peerLinksList]({});
++        });
++
++      const upstream = yield* callPeerLinksList(
++        "ws://127.0.0.1:3773/ws?clientSurface=mobile&clientAppVersion=2.4.0&clientCapabilities=settingsSecretReferences",
++      );
++      assert.strictEqual(upstream.links[0]?.access, "read-only");
++
++      const forkCap = yield* callPeerLinksList(
++        "ws://127.0.0.1:3773/ws?clientCapabilities=settingsSecretReferences,askLinkAccess",
++      );
++      assert.strictEqual(forkCap.links[0]?.access, "ask");
++
++      const deployedFork = yield* callPeerLinksList(
++        "ws://127.0.0.1:3773/ws?clientSurface=desktop&clientAppVersion=0.1.14-local.stack.20261204.2&clientCapabilities=settingsSecretReferences",
++      );
++      assert.strictEqual(deployedFork.links[0]?.access, "ask");
++    }).pipe(Effect.provide(layerWorkflowRpcTest), Effect.scoped),
++);
+diff --git a/apps/server/src/ws.ts b/apps/server/src/ws.ts
+index 8e66f3f5f3749fec075617d6173c339e7a0b6840..78423bd4c3e72cb73530de5be40aa8fc2aae8e79 100644
+--- a/apps/server/src/ws.ts
++++ b/apps/server/src/ws.ts
+@@ -70,6 +70,7 @@ import {
+   OrchestrationGetTurnDiffError,
+   ORCHESTRATION_V2_WS_METHODS,
+   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
++  ASK_LINK_ACCESS_CAPABILITY,
+   CLIENT_CAPABILITIES_QUERY_PARAM,
+   HTTP_USAGE_LIMIT_SOURCES_CAPABILITY,
+   SETTINGS_SECRET_REFERENCES_CAPABILITY,
+@@ -227,6 +228,16 @@ import {
+   chatAttachmentStableKey,
+   createDeterministicAttachmentId,
+ } from "./attachmentStore.ts";
++import {
++  downgradePeerLinkCreateResult,
++  downgradePeerLinkSummary,
++  downgradeShellStreamItem,
++  downgradeThreadHistoryPage,
++  downgradeThreadProjection,
++  downgradeThreadShells,
++  downgradeThreadStreamItem,
++  downgradeTurnItem,
++} from "./askLinkAccessCompat.ts";
+ import { parseBase64DataUrl } from "./imageMime.ts";
+ import { deletePendingAttachment, issueAttachmentUploadUrl } from "./assets/AttachmentUpload.ts";
+ import * as PortScanner from "./preview/PortScanner.ts";
+@@ -841,11 +852,14 @@ function hasCompatibleOrchestrationProtocol(url: URL): boolean {
+   );
+ }
+ 
+-function readSettingsClient(url: URL) {
++export function readSettingsClient(url: URL) {
+   const capabilities = url.searchParams.get(CLIENT_CAPABILITIES_QUERY_PARAM)?.split(",") ?? [];
++  const appVersion = url.searchParams.get("clientAppVersion") ?? "";
+   return {
+     secretReferences: capabilities.includes(SETTINGS_SECRET_REFERENCES_CAPABILITY),
+     httpUsageLimitSources: capabilities.includes(HTTP_USAGE_LIMIT_SOURCES_CAPABILITY),
++    askLinkAccess:
++      capabilities.includes(ASK_LINK_ACCESS_CAPABILITY) || appVersion.includes("-local.stack."),
+   };
+ }
+ 
+@@ -2171,6 +2185,11 @@ export const layerWsRpc = (
+           nativeChildWork.getNativeChildWork(input),
+         [ORCHESTRATION_V2_WS_METHODS.getTurnItem]: (input) =>
+           threadManagement.getTurnItem(input).pipe(
++            Effect.map((result) =>
++              settingsClient.askLinkAccess || result.item === null
++                ? result
++                : { item: downgradeTurnItem(result.item) },
++            ),
+             Effect.mapError(
+               (cause) =>
+                 new OrchestrationV2GetThreadProjectionError({
+@@ -2218,6 +2237,11 @@ export const layerWsRpc = (
+               threadManagement.readShellSnapshot({ location: "active", threadIds }),
+             latestSequence: applicationEvents.latestApplicationSequence,
+           }).pipe(
++            Effect.map((result) =>
++              settingsClient.askLinkAccess || result.threads === undefined
++                ? result
++                : { ...result, threads: downgradeThreadShells(result.threads) },
++            ),
+             Effect.mapError(
+               (cause) =>
+                 new OrchestrationSearchThreadsError({
+@@ -2227,11 +2251,23 @@ export const layerWsRpc = (
+             ),
+           ),
+         [ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot]: (_input) =>
+-          getOrchestrationV2ArchivedShellSnapshot,
++          getOrchestrationV2ArchivedShellSnapshot.pipe(
++            Effect.map((snapshot) =>
++              settingsClient.askLinkAccess
++                ? snapshot
++                : { ...snapshot, threads: downgradeThreadShells(snapshot.threads) },
++            ),
++          ),
+         [ORCHESTRATION_V2_WS_METHODS.getThreadFamily]: (input) =>
+           readOmittableShellRows(
+             { location: "active", familyOf: input.threadId },
+             "Failed to load the thread family",
++          ).pipe(
++            Effect.map((result) =>
++              settingsClient.askLinkAccess
++                ? result
++                : { ...result, threads: downgradeThreadShells(result.threads) },
++            ),
+           ),
+         [ORCHESTRATION_V2_WS_METHODS.getThreadLinkMetadata]: (input) =>
+           threadManagement.getThreadLinkMetadata(input.threadIds).pipe(
+@@ -2261,6 +2297,11 @@ export const layerWsRpc = (
+               threadManagement.readShellSnapshot({ location: "active", threadIds }),
+             latestSequence: applicationEvents.latestApplicationSequence,
+           }).pipe(
++            Effect.map((result) =>
++              settingsClient.askLinkAccess
++                ? result
++                : { ...result, threads: downgradeThreadShells(result.threads) },
++            ),
+             Effect.mapError(
+               (cause) =>
+                 new OrchestrationV2GetShellSnapshotError({
+@@ -2284,13 +2325,15 @@ export const layerWsRpc = (
+                   rowLimit: THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
+                 })
+                 .pipe(
+-                  Effect.map(
+-                    (snapshot) =>
+-                      buildBoundedThreadProjection({
+-                        projection: projectThreadProjectionForWire(snapshot.projection),
+-                        snapshotSequence: snapshot.snapshotSequence,
+-                      }).projection,
+-                  ),
++                  Effect.map((snapshot) => {
++                    const projection = buildBoundedThreadProjection({
++                      projection: projectThreadProjectionForWire(snapshot.projection),
++                      snapshotSequence: snapshot.snapshotSequence,
++                    }).projection;
++                    return settingsClient.askLinkAccess
++                      ? projection
++                      : downgradeThreadProjection(projection);
++                  }),
+                   Effect.mapError(
+                     (cause) =>
+                       new OrchestrationV2GetThreadProjectionError({
+@@ -2374,10 +2417,15 @@ export const layerWsRpc = (
+                             Effect.ignore,
+                           ),
+                   ),
+-                  Effect.map((result) => ({
+-                    ...result,
+-                    projection: projectThreadProjectionForWire(result.projection),
+-                  })),
++                  Effect.map((result) => {
++                    const projection = projectThreadProjectionForWire(result.projection);
++                    return {
++                      ...result,
++                      projection: settingsClient.askLinkAccess
++                        ? projection
++                        : downgradeThreadProjection(projection),
++                    };
++                  }),
+                   Effect.catchTags({
+                     AttachmentClaimError: (cause) =>
+                       new OrchestrationV2ThreadLaunchError({
+@@ -2454,13 +2502,21 @@ export const layerWsRpc = (
+             ),
+           ),
+         [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: (input) =>
+-          Stream.unwrap(subscribeOrchestrationV2Shell(input)),
++          Stream.unwrap(subscribeOrchestrationV2Shell(input)).pipe(
++            settingsClient.askLinkAccess
++              ? (stream) => stream
++              : Stream.map(downgradeShellStreamItem),
++          ),
+         [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: (input) =>
+           Stream.unwrap(
+             Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
+               Effect.andThen(threadViewers.view(input.threadId)),
+               Effect.andThen(subscribeOrchestrationV2Thread(input)),
+             ),
++          ).pipe(
++            settingsClient.askLinkAccess
++              ? (stream) => stream
++              : Stream.map(downgradeThreadStreamItem),
+           ),
+         [ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput]: (input) =>
+           Stream.unwrap(
+@@ -2907,19 +2963,45 @@ export const layerWsRpc = (
+         [WS_METHODS.serverGetDatabaseStorage]: () => databaseStorage.status,
+         [WS_METHODS.serverReclaimDatabaseSpace]: () => databaseStorage.requestReclaim,
+         [WS_METHODS.peerLinksList]: (_input) =>
+-          peerLinks.list.pipe(Effect.map((links) => ({ links }))),
++          peerLinks.list.pipe(
++            Effect.map((links) => ({
++              links: settingsClient.askLinkAccess ? links : links.map(downgradePeerLinkSummary),
++            })),
++          ),
+         [WS_METHODS.peerLinksNames]: (_input) =>
+           peerLinks.names.pipe(Effect.map((links) => ({ links }))),
+-        [WS_METHODS.peerLinksLink]: (input) => peerLinks.link(input),
++        [WS_METHODS.peerLinksLink]: (input) =>
++          peerLinks
++            .link(input)
++            .pipe(
++              Effect.map((result) =>
++                settingsClient.askLinkAccess ? result : downgradePeerLinkCreateResult(result),
++              ),
++            ),
+         [WS_METHODS.peerLinksUnlink]: ({ environmentId }) => peerLinks.unlink(environmentId),
+-        [WS_METHODS.peerLinksSubscribeThread]: (input) => peerThreadRelay.subscribe(input),
++        [WS_METHODS.peerLinksSubscribeThread]: (input) =>
++          peerThreadRelay
++            .subscribe(input)
++            .pipe(
++              settingsClient.askLinkAccess
++                ? (stream) => stream
++                : Stream.map(downgradeThreadStreamItem),
++            ),
+         [WS_METHODS.peerLinksThreadHistoryPage]: (input) =>
+           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
+             Effect.andThen(peerThreadRelay.historyPage(input)),
++            Effect.map((page) =>
++              settingsClient.askLinkAccess ? page : downgradeThreadHistoryPage(page),
++            ),
+           ),
+         [WS_METHODS.peerLinksThreadItem]: (input) =>
+           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
+             Effect.andThen(peerThreadRelay.item(input)),
++            Effect.map((result) =>
++              settingsClient.askLinkAccess || result.item === null
++                ? result
++                : { item: downgradeTurnItem(result.item) },
++            ),
+           ),
+         [WS_METHODS.peerLinksPairClient]: (input) =>
+           peerClientPairing.request(input, currentSession),
+diff --git a/apps/web/src/components/auth/ConnectAgentSurface.tsx b/apps/web/src/components/auth/ConnectAgentSurface.tsx
+index 5f725b6a825e8e2d448f7d4bb3e012efdb1a71b3..46437b4ca94ced2ff45cdaee5232c363052b9e13 100644
+--- a/apps/web/src/components/auth/ConnectAgentSurface.tsx
++++ b/apps/web/src/components/auth/ConnectAgentSurface.tsx
+@@ -117,7 +117,13 @@ function runApproval<A>(
+ /** This environment's own page, approving with a code or this browser's session. */
+ const primaryTransport: McpApprovalTransport = {
+   load: (authorization) =>
+-    runApproval((client) => client.mcpOAuth.approval({ headers: {}, payload: authorization })),
++    runApproval((client) =>
++      client.mcpOAuth.approval({
++        headers: {},
++        query: { askLinkAccess: "1" },
++        payload: authorization,
++      }),
++    ),
+   decide: (authorization, decision) =>
+     runApproval((client) =>
+       client.mcpOAuth.decision({ headers: {}, payload: { authorization, decision } }),
+diff --git a/packages/client-runtime/src/connection/compatibility.test.ts b/packages/client-runtime/src/connection/compatibility.test.ts
+index 45f501c072da27a23fd78f3080dbc0f92c41e130..77a954f4c625dd6fd7fa50fc3d364567d65a4b27 100644
+--- a/packages/client-runtime/src/connection/compatibility.test.ts
++++ b/packages/client-runtime/src/connection/compatibility.test.ts
+@@ -32,7 +32,7 @@ describe("orchestration protocol compatibility", () => {
+       String(ORCHESTRATION_PROTOCOL_VERSION),
+     );
+     expect(socketUrl.searchParams.get("clientCapabilities")).toBe(
+-      "settingsSecretReferences,httpUsageLimitSources",
++      "settingsSecretReferences,httpUsageLimitSources,askLinkAccess",
+     );
+     expect(socketUrl.searchParams.get("wsTicket")).toBe("secret");
+     expect(socketUrl.searchParams.get("connectionMethod")).toBe("relay");
+diff --git a/packages/client-runtime/src/connection/compatibility.ts b/packages/client-runtime/src/connection/compatibility.ts
+index 7db8089a2178398a6c40ed200b15c48d9910ef34..fa1ef8d9f67b6e020d18f34ef59a90033f0a8b04 100644
+--- a/packages/client-runtime/src/connection/compatibility.ts
++++ b/packages/client-runtime/src/connection/compatibility.ts
+@@ -1,6 +1,7 @@
+ import { msg } from "gt-i18n";
+ import { translatableDetail } from "../errors/translatable.ts";
+ import {
++  ASK_LINK_ACCESS_CAPABILITY,
+   CLIENT_CAPABILITIES_QUERY_PARAM,
+   HTTP_USAGE_LIMIT_SOURCES_CAPABILITY,
+   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
+@@ -48,7 +49,11 @@ export function appendOrchestrationProtocol(socketUrl: string): string {
+   url.searchParams.set(ORCHESTRATION_PROTOCOL_QUERY_PARAM, String(ORCHESTRATION_PROTOCOL_VERSION));
+   url.searchParams.set(
+     CLIENT_CAPABILITIES_QUERY_PARAM,
+-    [SETTINGS_SECRET_REFERENCES_CAPABILITY, HTTP_USAGE_LIMIT_SOURCES_CAPABILITY].join(","),
++    [
++      SETTINGS_SECRET_REFERENCES_CAPABILITY,
++      HTTP_USAGE_LIMIT_SOURCES_CAPABILITY,
++      ASK_LINK_ACCESS_CAPABILITY,
++    ].join(","),
+   );
+   return url.toString();
+ }
+diff --git a/packages/client-runtime/src/connection/resolver.test.ts b/packages/client-runtime/src/connection/resolver.test.ts
+index ff3f9c4444ffe870481deaaf6100f36dfc87346e..63c6c45ef9d7e02e6bd53b495f405e8cd089c1c9 100644
+--- a/packages/client-runtime/src/connection/resolver.test.ts
++++ b/packages/client-runtime/src/connection/resolver.test.ts
+@@ -205,7 +205,7 @@ describe("ConnectionResolver", () => {
+         label: "Primary",
+         httpBaseUrl: "http://127.0.0.1:3777",
+         socketUrl:
+-          "ws://127.0.0.1:3777/ws?clientSurface=web&clientDeviceType=desktop&connectionMethod=direct&orchestrationProtocol=2&clientCapabilities=settingsSecretReferences%2ChttpUsageLimitSources",
++          "ws://127.0.0.1:3777/ws?clientSurface=web&clientDeviceType=desktop&connectionMethod=direct&orchestrationProtocol=2&clientCapabilities=settingsSecretReferences%2ChttpUsageLimitSources%2CaskLinkAccess",
+         httpAuthorization: null,
+         target,
+         // The shell reads the server's build and shell flags here before the socket opens.
+diff --git a/packages/client-runtime/src/state/boundedThreadSnapshotHttp.ts b/packages/client-runtime/src/state/boundedThreadSnapshotHttp.ts
+index e3e9b5bb57fec1a3bd97f1ca4782d68bf6a8a4aa..52978ad51a743604e97b7bcdd609e944867c5a2a 100644
+--- a/packages/client-runtime/src/state/boundedThreadSnapshotHttp.ts
++++ b/packages/client-runtime/src/state/boundedThreadSnapshotHttp.ts
+@@ -35,6 +35,7 @@ export const fetchEnvironmentBoundedThreadSnapshot = Effect.fn(
+       dedupeBodies: "1",
+       compactIds: "1",
+       deferWork: "1",
++      askLinkAccess: "1",
+     },
+   };
+   return yield* executeAuthenticatedEnvironmentHttpRequest({
+diff --git a/packages/client-runtime/src/state/connectMcpApproval.ts b/packages/client-runtime/src/state/connectMcpApproval.ts
+index 1535fa976629c2da9f34ecedf23fc4e8d35e5d08..26111eabd4d42eae2086156fefb01cc4722fafc5 100644
+--- a/packages/client-runtime/src/state/connectMcpApproval.ts
++++ b/packages/client-runtime/src/state/connectMcpApproval.ts
+@@ -102,10 +102,10 @@ const callConnectMcpApproval = Effect.fn("clientRuntime.state.connectMcpApproval
+       call.kind === "approval"
+         ? yield* executeAuthenticatedEnvironmentHttpRequest({
+             ...common,
+-            url: (urls) => urls.approval(),
++            url: (urls) => urls.approval({ query: { askLinkAccess: "1" } }),
+             request: ({ client, headers }) =>
+               client
+-                .approval({ headers, payload: call.payload })
++                .approval({ headers, query: { askLinkAccess: "1" }, payload: call.payload })
+                 .pipe(Effect.map(answerFrom), Effect.catchTags({ AuthMcpApprovalError: refused })),
+             // The owner's session can always approve; no CSRF token means a stale credential.
+             isUnauthorizedResponse: (answer) =>
+diff --git a/packages/client-runtime/src/state/shellSnapshotHttp.ts b/packages/client-runtime/src/state/shellSnapshotHttp.ts
+index e98846a0e3c733f4237811947c3d25d019b14946..724a8858acfcc3409d458fe14b02ad1583744bf1 100644
+--- a/packages/client-runtime/src/state/shellSnapshotHttp.ts
++++ b/packages/client-runtime/src/state/shellSnapshotHttp.ts
+@@ -56,6 +56,7 @@ export const fetchEnvironmentShellSnapshot = Effect.fn(
+       ...(input.omitIdleSubagents === true ? { omitIdleSubagents: "1" } : {}),
+       ...(input.omitOlderSettled === true ? { omitOlderSettled: "1" } : {}),
+       ...(input.resumeFrom === undefined ? {} : { resumeFrom: String(input.resumeFrom) }),
++      askLinkAccess: "1",
+     },
+   };
+   return yield* executeAuthenticatedEnvironmentHttpRequest({
+diff --git a/packages/client-runtime/src/state/threadHistoryHttp.ts b/packages/client-runtime/src/state/threadHistoryHttp.ts
+index 3431a7f2e7d378347468b707a83de35cbdedeca2..2ff88d732896bf8f257c3d3cafe34583a1acc636 100644
+--- a/packages/client-runtime/src/state/threadHistoryHttp.ts
++++ b/packages/client-runtime/src/state/threadHistoryHttp.ts
+@@ -34,6 +34,7 @@ export const fetchEnvironmentThreadHistoryPage = Effect.fn(
+       ...(input.detach === true ? { detach: "1" } : {}),
+       ...(input.view === undefined ? {} : { view: input.view }),
+       ...(input.throughEntryId === undefined ? {} : { throughEntryId: input.throughEntryId }),
++      askLinkAccess: "1",
+     },
+   };
+   return yield* executeAuthenticatedEnvironmentHttpRequest({
+diff --git a/packages/contracts/src/environment.ts b/packages/contracts/src/environment.ts
+index 70c1861a401142fbe75794f8a66856446244ba02..b5c1eb4752cd123e3098f89e78f070f24bd20e19 100644
+--- a/packages/contracts/src/environment.ts
++++ b/packages/contracts/src/environment.ts
+@@ -22,6 +22,7 @@ export const CLIENT_CAPABILITIES_QUERY_PARAM = "clientCapabilities";
+ export const SETTINGS_SECRET_REFERENCES_CAPABILITY = "settingsSecretReferences";
+ /** Usage limit sources may be of kind "http", not only "cliproxy". */
+ export const HTTP_USAGE_LIMIT_SOURCES_CAPABILITY = "httpUsageLimitSources";
++export const ASK_LINK_ACCESS_CAPABILITY = "askLinkAccess";
+ 
+ export const ExecutionEnvironmentPlatformOs = Schema.Literals([
+   "darwin",
+diff --git a/packages/contracts/src/environmentHttp.ts b/packages/contracts/src/environmentHttp.ts
+index fbbbfeab2404564bc4f9332076083e7ff7c62295..b82983befd50b752039c3e8cacade289bd30eb34 100644
+--- a/packages/contracts/src/environmentHttp.ts
++++ b/packages/contracts/src/environmentHttp.ts
+@@ -706,6 +706,7 @@ class EnvironmentMcpOAuthHttpApi extends HttpApiGroup.make("mcpOAuth")
+     HttpApiEndpoint.post("approval", "/oauth/mcp/approval", {
+       // The hosted app sends the owner's T3 Connect credential; the environment's own page uses its cookie.
+       headers: OptionalBearerHeaders,
++      query: Schema.Struct({ askLinkAccess: Schema.optionalKey(Schema.String) }),
+       payload: AuthMcpAuthorizationRequest,
+       success: [AuthMcpApprovalDetails, AuthMcpApprovalRedirect],
+       error: AuthMcpApprovalError,
+@@ -746,6 +747,11 @@ export const EnvironmentOrchestrationShellSnapshotQuery = Schema.Struct({
+    * `resumable` instead of a snapshot when the socket can replay from it.
+    */
+   resumeFrom: Schema.optionalKey(Schema.String),
++  askLinkAccess: Schema.optionalKey(Schema.String),
++});
++
++const EnvironmentOrchestrationThreadSnapshotQuery = Schema.Struct({
++  askLinkAccess: Schema.optionalKey(Schema.String),
+ });
+ 
+ export const EnvironmentOrchestrationThreadBoundedSnapshotQuery = Schema.Struct({
+@@ -753,6 +759,7 @@ export const EnvironmentOrchestrationThreadBoundedSnapshotQuery = Schema.Struct(
+   compactTurnItems: Schema.optionalKey(Schema.String),
+   dedupeBodies: Schema.optionalKey(Schema.String),
+   compactIds: Schema.optionalKey(Schema.String),
++  askLinkAccess: Schema.optionalKey(Schema.String),
+ });
+ 
+ export const EnvironmentOrchestrationThreadHistoryQuery = Schema.Struct({
+@@ -766,6 +773,7 @@ export const EnvironmentOrchestrationThreadHistoryQuery = Schema.Struct({
+    */
+   detach: Schema.optionalKey(Schema.String),
+   compactIds: Schema.optionalKey(Schema.String),
++  askLinkAccess: Schema.optionalKey(Schema.String),
+ });
+ 
+ const EnvironmentOrchestrationThreadHistoryErrors = [
+@@ -788,6 +796,7 @@ class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestration")
+     HttpApiEndpoint.get("threadSnapshot", "/api/orchestration/threads/:threadId", {
+       headers: OrchestrationProtocolHeaders,
+       params: EnvironmentOrchestrationThreadSnapshotParams,
++      query: EnvironmentOrchestrationThreadSnapshotQuery,
+       success: OrchestrationV2ThreadDetailSnapshot,
+       error: EnvironmentOrchestrationThreadSnapshotErrors,
+     }).middleware(EnvironmentAuthenticatedAuth),
