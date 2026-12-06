@@ -83,25 +83,62 @@ Tests:
 
 Model/harness: GPT-6 / Codex; port to 965ddc1d6c: Claude Opus 5.5 / Claude Code.
 ---
- .../useComposerContextImport.browser.test.tsx | 181 +++++++++++++++---
- .../chat/useComposerContextImport.ts          |  32 +++-
+ .../useComposerContextImport.browser.test.tsx | 434 ++++++++++++++++--
+ .../chat/useComposerContextImport.ts          |  32 +-
  .../SnapShotCoordinator.browser.test.ts       |  20 +-
  .../src/components/preview/PreviewView.tsx    |   2 +-
- apps/web/src/lib/imageCanvas.ts               |  59 +++---
- .../src/lib/imageCompression.browser.test.ts  |  49 +++--
- apps/web/src/lib/imageCompression.test.ts     | 160 ++++++++++++++--
- apps/web/src/lib/imageCompression.ts          |  61 +++---
- apps/web/src/lib/imageCompression.worker.ts   |  25 ++-
- apps/web/src/lib/previewAnnotation.test.ts    |  50 ++++-
+ apps/web/src/lib/imageCanvas.ts               |  59 ++-
+ .../src/lib/imageCompression.browser.test.ts  | 171 ++++++-
+ apps/web/src/lib/imageCompression.test.ts     | 401 +++++++++++++++-
+ apps/web/src/lib/imageCompression.ts          |  61 +--
+ apps/web/src/lib/imageCompression.worker.ts   |  25 +-
+ apps/web/src/lib/previewAnnotation.test.ts    |  55 ++-
  apps/web/src/lib/previewAnnotation.ts         |  15 +-
  docs/user/composer.md                         |   2 +-
- 12 files changed, 530 insertions(+), 126 deletions(-)
+ 12 files changed, 1155 insertions(+), 122 deletions(-)
 
 diff --git a/apps/web/src/components/chat/useComposerContextImport.browser.test.tsx b/apps/web/src/components/chat/useComposerContextImport.browser.test.tsx
-index 7a0b4c8f9f5873988a58d5974c3a684c71ce1cfd..927b3f68bf537cdf2f8b72bef4cca021eb1df382 100644
+index a8200ce17181c3e18112f7932cba12d7c675214f..927b3f68bf537cdf2f8b72bef4cca021eb1df382 100644
 --- a/apps/web/src/components/chat/useComposerContextImport.browser.test.tsx
 +++ b/apps/web/src/components/chat/useComposerContextImport.browser.test.tsx
-@@ -72,6 +72,8 @@ function deferred<T>() {
+@@ -1,4 +1,7 @@
+-import { toKindScopedComposerContextId } from "@t3tools/shared/composerContextReferences";
++import {
++  threadContextRecord,
++  toKindScopedComposerContextId,
++} from "@t3tools/shared/composerContextReferences";
+ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+ import {
+   makeThreadRequestsResolvedAnnouncer,
+@@ -10,13 +13,14 @@ import {
+   type ComposerContextRecord,
+   ComposerContextId,
+   EnvironmentId,
++  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+   RuntimeRequestId,
+   ThreadId,
+ } from "@t3tools/contracts";
+ import { expect, it, vi } from "vite-plus/test";
+ 
+ import { act, render, stubGlobal } from "../../../test/render";
+-import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
++import { composerTargetKey, DraftId, useComposerDraftStore } from "../../composerDraftStore";
+ import { formatInlineContextReference } from "../../lib/composerContextReferences";
+ import { rememberCopiedComposerAttachments } from "../../lib/copiedComposerAttachments";
+ import {
+@@ -28,6 +32,11 @@ import { appAtomRegistry } from "../../rpc/atomRegistry";
+ import { environmentThreadDetails } from "../../state/threads";
+ import { toastManager } from "../ui/toast";
+ import { pendingDraftWork } from "./pendingDraftWork";
++import {
++  addPreparingComposerImages,
++  cancelPreparingComposerImages,
++  countPreparingComposerImages,
++} from "./preparingComposerImages";
+ import { useComposerContextImport } from "./useComposerContextImport";
+ 
+ vi.mock("~/state/use-atom-query-runner", async (importOriginal) => ({
+@@ -63,6 +72,8 @@ function deferred<T>() {
  it.each([
    { kind: "file", edit: "delete" },
    { kind: "image", edit: "delete" },
@@ -110,7 +147,7 @@ index 7a0b4c8f9f5873988a58d5974c3a684c71ce1cfd..927b3f68bf537cdf2f8b72bef4cca021
    { kind: "image", edit: "retain" },
    { kind: "file", edit: "undo" },
    { kind: "file", edit: "retain" },
-@@ -129,18 +131,27 @@ it.each([
+@@ -120,18 +131,27 @@ it.each([
      },
    };
    const sourceEnvironmentId = EnvironmentId.make("clipboard-source");
@@ -148,7 +185,7 @@ index 7a0b4c8f9f5873988a58d5974c3a684c71ce1cfd..927b3f68bf537cdf2f8b72bef4cca021
    );
    using _copy = {
      [Symbol.dispose]: () => rememberCopiedComposerAttachments(sourceEnvironmentId, new Map()),
-@@ -161,6 +172,8 @@ it.each([
+@@ -152,6 +172,8 @@ it.each([
    const downloaded = deferred<Response>();
    const requested = deferred<void>();
    const settled = deferred<void>();
@@ -157,7 +194,7 @@ index 7a0b4c8f9f5873988a58d5974c3a684c71ce1cfd..927b3f68bf537cdf2f8b72bef4cca021
    const input = {
      environmentId: thread.environmentId,
      linkedEnvironments: new Map(),
-@@ -207,6 +220,20 @@ it.each([
+@@ -198,6 +220,20 @@ it.each([
        void resumeSerialization.promise.then(() => readAsDataURL.call(this, blob));
      });
    }
@@ -178,7 +215,7 @@ index 7a0b4c8f9f5873988a58d5974c3a684c71ce1cfd..927b3f68bf537cdf2f8b72bef4cca021
    const contextId = ComposerContextId.make(`${kind}_source`);
    const attachmentFields = {
      version: 1 as const,
-@@ -214,8 +241,8 @@ it.each([
+@@ -205,8 +241,8 @@ it.each([
      label: "notes.txt",
      attachmentId: "source-attachment",
      name: "notes.txt",
@@ -189,7 +226,7 @@ index 7a0b4c8f9f5873988a58d5974c3a684c71ce1cfd..927b3f68bf537cdf2f8b72bef4cca021
    };
    const attachment = (
      kind === "file"
-@@ -261,11 +288,17 @@ it.each([
+@@ -252,11 +288,17 @@ it.each([
      });
      if (isQuestion) pastedPrompt = "Question answer";
      store.setPrompt(target, pastedPrompt);
@@ -210,7 +247,7 @@ index 7a0b4c8f9f5873988a58d5974c3a684c71ce1cfd..927b3f68bf537cdf2f8b72bef4cca021
        store.setPrompt(target, "Keep this edit");
      }
      if (edit === "undo") {
-@@ -284,7 +317,8 @@ it.each([
+@@ -275,7 +317,8 @@ it.each([
    if (edit === "question-close") closeQuestion();
    let slotsDuringSerialization: number | undefined;
    await act(async () => {
@@ -220,7 +257,7 @@ index 7a0b4c8f9f5873988a58d5974c3a684c71ce1cfd..927b3f68bf537cdf2f8b72bef4cca021
      if (pauseSerialization) {
        await serializing.promise;
        slotsDuringSerialization = countQuestionAttachments([target]);
-@@ -295,10 +329,7 @@ it.each([
+@@ -286,10 +329,7 @@ it.each([
    });
    expect(pendingDraftWork.has(target)).toBe(false);
    expect(toast).not.toHaveBeenCalled();
@@ -232,7 +269,7 @@ index 7a0b4c8f9f5873988a58d5974c3a684c71ce1cfd..927b3f68bf537cdf2f8b72bef4cca021
      expect(reader).not.toHaveBeenCalled();
    }
    if (pauseSerialization) expect(slotsDuringSerialization).toBe(1);
-@@ -308,7 +339,7 @@ it.each([
+@@ -299,7 +339,7 @@ it.each([
      await useComposerDraftStore.persist.rehydrate();
      const restored = store.getComposerDraft(target)?.images[0]?.file;
      expect(restored).not.toBe(inMemoryFile);
@@ -241,7 +278,7 @@ index 7a0b4c8f9f5873988a58d5974c3a684c71ce1cfd..927b3f68bf537cdf2f8b72bef4cca021
    }
    if (edit === "question-close" || edit === "question-close-during-serialization") {
      expect(store.getComposerDraft(target)).toBeNull();
-@@ -316,9 +347,7 @@ it.each([
+@@ -307,9 +347,7 @@ it.each([
      return;
    }
    const draft = store.getComposerDraft(target)!;
@@ -252,7 +289,7 @@ index 7a0b4c8f9f5873988a58d5974c3a684c71ce1cfd..927b3f68bf537cdf2f8b72bef4cca021
    const attachments = kind === "file" ? draft.files : draft.images;
    if (edit === "marker") {
      expect(draft.files.map((file) => toKindScopedComposerContextId("file", file.id))).toEqual([
-@@ -326,7 +355,7 @@ it.each([
+@@ -317,7 +355,7 @@ it.each([
      ]);
      expect(await draft.files[0]?.file?.text()).toBe("notes");
    }
@@ -261,10 +298,11 @@ index 7a0b4c8f9f5873988a58d5974c3a684c71ce1cfd..927b3f68bf537cdf2f8b72bef4cca021
      expect(draft.images[0]?.source).toEqual(
        attachment.kind === "image" ? attachment.source : undefined,
      );
-@@ -344,6 +373,108 @@ it.each([
+@@ -334,3 +372,345 @@ it.each([
+       : [],
    );
  });
- 
++
 +it("scales a copied snapshot's element tree to the resized image", async () => {
 +  const target = DraftId.make("clipboard-resized-snapshot");
 +  const store = useComposerDraftStore.getState();
@@ -367,9 +405,245 @@ index 7a0b4c8f9f5873988a58d5974c3a684c71ce1cfd..927b3f68bf537cdf2f8b72bef4cca021
 +  });
 +});
 +
- it.each(["same", "other-environment"] as const)(
-   "preserves thread identity across repeated pastes: %s",
-   async (variant) => {
++it.each(["same", "other-environment"] as const)(
++  "preserves thread identity across repeated pastes: %s",
++  async (variant) => {
++    const otherEnvironment = variant === "other-environment";
++    const target = DraftId.make(`thread-collision-${variant}`);
++    const store = useComposerDraftStore.getState();
++    using _draft = { [Symbol.dispose]: () => store.clearComposerContent(target) };
++    const environmentId = EnvironmentId.make("thread-source");
++    const otherEnvironmentId = EnvironmentId.make("other-thread-source");
++    const first = threadContextRecord(
++      { environmentId, threadId: ThreadId.make("same-id") },
++      "First",
++    );
++    const pasted = otherEnvironment
++      ? threadContextRecord(
++          { environmentId: otherEnvironmentId, threadId: first.threadId },
++          "Second",
++        )
++      : first;
++    store.addThreadContexts(target, [first], { appendReference: false });
++    let importer!: Importer;
++    await using _screen = await render(
++      <Harness
++        input={{
++          environmentId,
++          linkedEnvironments: new Map([[otherEnvironmentId, "Other machine"]]),
++          activeThread: undefined,
++          activeThreadId: null,
++          composerDraftTarget: target,
++          attachmentDraftTarget: target,
++          attachmentTargetKey: target,
++          questionAttachmentTarget: null,
++          pendingUserInputs: [],
++          composerContextRecords: new Map([[first.contextId, { kind: "thread", record: first }]]),
++          composerImages: [],
++          pendingThreadImportsRef: { current: new Map() },
++          addComposerFilesToDraft: () => ({ committedIds: [] }),
++        }}
++        ready={(value) => {
++          importer = value;
++        }}
++      />,
++    );
++    let importedId: string | undefined;
++    await act(() => {
++      importedId = importer
++        .importContextRecords([pasted], pasted.environmentId, target)
++        .get(pasted.contextId);
++    });
++    const records = store.getComposerDraft(target)!.threadContexts;
++    expect(records.find((record) => record.contextId === importedId)).toMatchObject({
++      environmentId: pasted.environmentId,
++      threadId: pasted.threadId,
++    });
++    expect(records).toHaveLength(otherEnvironment ? 2 : 1);
++    expect(records[0]).toEqual(first);
++    await act(() => {
++      const repeated = importer.importContextRecords([pasted], pasted.environmentId, target);
++      expect(repeated.get(pasted.contextId)).toBe(importedId);
++    });
++    expect(store.getComposerDraft(target)!.threadContexts).toEqual(records);
++  },
++);
++
++it("points a pasted terminal excerpt at the draft's own chip when the same rows are already attached", async () => {
++  const thread = scopeThreadRef(
++    EnvironmentId.make("clipboard-target"),
++    ThreadId.make("clipboard-terminal-same-rows"),
++  );
++  const store = useComposerDraftStore.getState();
++  using _draft = { [Symbol.dispose]: () => store.clearComposerContent(thread) };
++  const selection = {
++    threadId: thread.threadId,
++    createdAt: "2026-01-01T00:00:00.000Z",
++    terminalId: "default",
++    terminalLabel: "Terminal 1",
++    lineStart: 5,
++    lineEnd: 7,
++    text: "error: build failed",
++  };
++  store.addTerminalContexts(
++    thread,
++    [
++      { ...selection, id: "earlier", text: "warning: retrying" },
++      { ...selection, id: "held" },
++    ],
++    { appendReference: true },
++  );
++  const pasted = {
++    version: 1 as const,
++    contextId: ComposerContextId.make("terminal_pasted"),
++    kind: "terminal" as const,
++    label: "Terminal 1 lines 5-7",
++    terminalId: selection.terminalId,
++    terminalLabel: selection.terminalLabel,
++    lineStart: selection.lineStart,
++    lineEnd: selection.lineEnd,
++    text: selection.text,
++  };
++  let importer!: Importer;
++  await using _screen = await render(
++    <Harness
++      input={{
++        environmentId: thread.environmentId,
++        linkedEnvironments: new Map(),
++        activeThread: undefined,
++        activeThreadId: thread.threadId,
++        composerDraftTarget: thread,
++        attachmentDraftTarget: thread,
++        attachmentTargetKey: composerTargetKey(thread),
++        questionAttachmentTarget: null,
++        pendingUserInputs: [],
++        composerContextRecords: new Map(),
++        composerImages: [],
++        pendingThreadImportsRef: { current: new Map() },
++        addComposerFilesToDraft: () => ({ committedIds: [] }),
++      }}
++      ready={(value) => {
++        importer = value;
++      }}
++    />,
++  );
++  let importedId: string | undefined;
++  await act(() => {
++    importedId = importer.importContextRecords([pasted], null, thread).get(pasted.contextId);
++  });
++  expect(importedId).toBe("terminal_held");
++  expect(store.getComposerDraft(thread)!.terminalContexts.map((c) => c.id)).toEqual([
++    "earlier",
++    "held",
++  ]);
++});
++
++it.each([
++  { kind: "file", copy: "cached" },
++  { kind: "image", copy: "download" },
++] as const)(
++  "keeps the last slot for a preparing image when a $copy copied $kind is pasted",
++  async ({ kind, copy }) => {
++    const target = DraftId.make(`clipboard-preparing-${kind}-${copy}`);
++    const store = useComposerDraftStore.getState();
++    const sourceEnvironmentId = EnvironmentId.make("clipboard-source");
++    using _draft = {
++      [Symbol.dispose]: () => {
++        store.clearComposerContent(target);
++        cancelPreparingComposerImages(target);
++        rememberCopiedComposerAttachments(sourceEnvironmentId, new Map());
++      },
++    };
++    store.addFiles(
++      target,
++      Array.from({ length: PROVIDER_SEND_TURN_MAX_ATTACHMENTS - 1 }, (_, index) => ({
++        type: "file" as const,
++        id: `held-${index}`,
++        name: `file-${index}.txt`,
++        mimeType: "text/plain",
++        sizeBytes: 1,
++        file: new File([`${index}`], `file-${index}.txt`, { type: "text/plain" }),
++      })),
++    );
++    addPreparingComposerImages(target, [
++      {
++        id: "screenshot",
++        name: "screenshot.png",
++        file: new File(["png"], "screenshot.png", { type: "image/png" }),
++        hidden: false,
++      },
++    ]);
++    const mimeType = kind === "file" ? "text/plain" : "image/png";
++    rememberCopiedComposerAttachments(
++      sourceEnvironmentId,
++      copy === "cached"
++        ? new Map([["source-attachment", new File(["notes"], "notes.txt", { type: mimeType })]])
++        : new Map(),
++    );
++    const downloaded = deferred<Response>();
++    using _fetch = stubGlobal("fetch", () => downloaded.promise);
++    using toast = vi.spyOn(toastManager, "add");
++    const settled = deferred<void>();
++    const end = pendingDraftWork.end.bind(pendingDraftWork);
++    using _settled = vi.spyOn(pendingDraftWork, "end").mockImplementation((key) => {
++      end(key);
++      settled.resolve();
++    });
++    let importer!: Importer;
++    await using _screen = await render(
++      <Harness
++        input={{
++          environmentId: EnvironmentId.make("clipboard-target"),
++          linkedEnvironments: new Map(),
++          activeThread: undefined,
++          activeThreadId: null,
++          composerDraftTarget: target,
++          attachmentDraftTarget: target,
++          attachmentTargetKey: target,
++          questionAttachmentTarget: null,
++          pendingUserInputs: [],
++          composerContextRecords: new Map(),
++          composerImages: [],
++          pendingThreadImportsRef: { current: new Map() },
++          addComposerFilesToDraft: (files) => store.addFiles(target, files),
++        }}
++        ready={(value) => {
++          importer = value;
++        }}
++      />,
++    );
++    await act(async () => {
++      const contextId = ComposerContextId.make(`${kind}_source`);
++      const fields = {
++        version: 1 as const,
++        contextId,
++        label: "notes.txt",
++        attachmentId: "source-attachment",
++        name: "notes.txt",
++        mimeType,
++        sizeBytes: 5,
++      };
++      const remapped = importer.importContextRecords(
++        [kind === "file" ? { ...fields, kind } : { ...fields, kind }],
++        sourceEnvironmentId,
++      );
++      store.setPrompt(
++        target,
++        formatInlineContextReference({
++          kind,
++          contextId: remapped.get(contextId)!,
++          label: "notes.txt",
++        }),
++      );
++      downloaded.resolve(new Response("notes", { headers: { "Content-Type": mimeType } }));
++      await settled.promise;
++    });
++    const draft = store.getComposerDraft(target)!;
++    expect(draft.files.length + draft.images.length).toBe(PROVIDER_SEND_TURN_MAX_ATTACHMENTS - 1);
++    expect(countPreparingComposerImages(target)).toBe(1);
++    expect(toast).toHaveBeenCalledOnce();
++  },
++);
 diff --git a/apps/web/src/components/chat/useComposerContextImport.ts b/apps/web/src/components/chat/useComposerContextImport.ts
 index 1d3745f2d89d9d7a5fd48b62754f0eaa7cbd3caf..c32bac0da75fe01aa38a7e162aad0827d95226c7 100644
 --- a/apps/web/src/components/chat/useComposerContextImport.ts
@@ -445,10 +719,10 @@ index 1d3745f2d89d9d7a5fd48b62754f0eaa7cbd3caf..c32bac0da75fe01aa38a7e162aad0827
      const serialized = stagedImage ? await serializeComposerImages([stagedImage], []) : [];
      if (stagedImage && !ownsAttachment()) return;
 diff --git a/apps/web/src/components/desktop/SnapShotCoordinator.browser.test.ts b/apps/web/src/components/desktop/SnapShotCoordinator.browser.test.ts
-index 0c7323eb7775465126f282f9a43f7badfe986794..411cd8013e94ac476a1ad0d79da25bf847e13685 100644
+index b1f2bcd8211020b69317e49b6a39fb2a78edf523..7071b064e7e941a5a2c3e3448406cd0572e00d10 100644
 --- a/apps/web/src/components/desktop/SnapShotCoordinator.browser.test.ts
 +++ b/apps/web/src/components/desktop/SnapShotCoordinator.browser.test.ts
-@@ -118,8 +118,9 @@ describe("open question delivery", () => {
+@@ -71,8 +71,9 @@ describe("open question delivery", () => {
      id: "12345678-1234-1234-1234-123456789abc",
      name: "window.png",
      mimeType: "image/png" as const,
@@ -460,7 +734,7 @@ index 0c7323eb7775465126f282f9a43f7badfe986794..411cd8013e94ac476a1ad0d79da25bf8
      source: {
        kind: "snap-shot" as const,
        capturedAt: "2026-09-01T00:00:00.000Z",
-@@ -232,8 +233,9 @@ describe("durable snapshot delivery", () => {
+@@ -118,8 +119,9 @@ describe("durable snapshot delivery", () => {
          id: "12345678-1234-1234-1234-123456789abc",
          name: "window.png",
          mimeType: "image/png" as const,
@@ -472,7 +746,7 @@ index 0c7323eb7775465126f282f9a43f7badfe986794..411cd8013e94ac476a1ad0d79da25bf8
          source: {
            kind: "snap-shot" as const,
            capturedAt: "2026-09-01T00:00:00.000Z",
-@@ -257,7 +259,15 @@ describe("durable snapshot delivery", () => {
+@@ -143,7 +145,15 @@ describe("durable snapshot delivery", () => {
              type: "image",
              ...capture,
              previewUrl: capture.dataUrl,
@@ -585,26 +859,113 @@ index a2c3e98cb655ddb431bd3b1f56f6a684c47ba12f..afd0b8a8ee6685e65318cbfa52e62797
  
  export async function renderThumbnailFromBitmap(
 diff --git a/apps/web/src/lib/imageCompression.browser.test.ts b/apps/web/src/lib/imageCompression.browser.test.ts
-index f4a7d58197cb12803375e4844902b0622b7e01a5..bc9db0bac91223bb20de3ef84fd160103d3b1c65 100644
+index df0cbc5cf9daba28d394139d04c20487a6658ffe..bc9db0bac91223bb20de3ef84fd160103d3b1c65 100644
 --- a/apps/web/src/lib/imageCompression.browser.test.ts
 +++ b/apps/web/src/lib/imageCompression.browser.test.ts
-@@ -141,19 +141,34 @@ describe("prepareImageForAttachment color", () => {
+@@ -1,5 +1,13 @@
+ import { describe, expect, it, vi } from "vite-plus/test";
+-import { createComposerImageThumbnail, prepareImageForAttachment } from "./imageCompression";
++
++import heicUrl from "../../test/fixtures/images/photo.heic?url";
++import {
++  compressImageForStash,
++  createComposerImageThumbnail,
++  dataUrlToFile,
++  prepareImageForAttachment,
++  readFileAsDataUrl,
++} from "./imageCompression";
+ 
+ async function makeImage(
+   colorSpace: PredefinedColorSpace,
+@@ -38,6 +46,54 @@ function expectNear(actual: number[], expected: number[]) {
+   );
+ }
+ 
++async function readChromiumDisplayP3Profile(): Promise<Uint8Array> {
++  const canvas = new OffscreenCanvas(1, 1);
++  canvas.getContext("2d", { colorSpace: "display-p3" });
++  const png = new Uint8Array(
++    await (await canvas.convertToBlob({ type: "image/png" })).arrayBuffer(),
++  );
++  const view = new DataView(png.buffer);
++  for (let offset = 8; offset < png.length; offset += 12 + view.getUint32(offset)) {
++    if (new TextDecoder().decode(png.subarray(offset + 4, offset + 8)) !== "iCCP") continue;
++    const chunk = png.subarray(offset + 8, offset + 8 + view.getUint32(offset));
++    const deflated = chunk.subarray(chunk.indexOf(0) + 2);
++    const inflate = new Blob([deflated]).stream().pipeThrough(new DecompressionStream("deflate"));
++    return new Uint8Array(await new Response(inflate).arrayBuffer());
++  }
++  throw new Error("no iCCP chunk");
++}
++
++// The fixture's only `colr` is nclx; swap it for an embedded ICC profile and fix up sizes and offsets.
++function replaceHeicColorWithProfile(heic: Uint8Array, profile: Uint8Array) {
++  const view = new DataView(heic.buffer);
++  const colr = heic.findIndex((_, index) => view.getUint32(index) === 0x636f6c72) - 4;
++  const colrSize = view.getUint32(colr);
++  const box = new Uint8Array(12 + profile.length);
++  new DataView(box.buffer).setUint32(0, box.length);
++  box.set(new TextEncoder().encode("colrprof"), 4);
++  box.set(profile, 12);
++  const delta = box.length - colrSize;
++  const out = new Uint8Array(heic.length + delta);
++  out.set(heic.subarray(0, colr));
++  out.set(box, colr);
++  out.set(heic.subarray(colr + colrSize), colr + box.length);
++  const outView = new DataView(out.buffer);
++  const find = (type: string) =>
++    out.findIndex((_, index) => new TextDecoder().decode(out.subarray(index, index + 4)) === type) -
++    4;
++  for (const type of ["meta", "iprp", "ipco"]) {
++    const offset = find(type);
++    outView.setUint32(offset, outView.getUint32(offset) + delta);
++  }
++  // iloc v0 with 4-byte offsets and lengths, no base offset: one extent per item.
++  const iloc = find("iloc");
++  for (let item = 0; item < outView.getUint16(iloc + 14); item += 1) {
++    const extentOffset = iloc + 16 + item * 14 + 6;
++    outView.setUint32(extentOffset, outView.getUint32(extentOffset) + delta);
++  }
++  return out;
++}
++
+ describe("prepareImageForAttachment encoding", () => {
+   // Main-thread canvas encodes are idle tasks and Blob reads wait behind busy frames.
+   it("decodes, resizes and encodes off the main thread", async () => {
+@@ -59,21 +115,118 @@ describe("prepareImageForAttachment encoding", () => {
+       decode.mockRestore();
+     }
+   });
++
++  // Attachment names allow at most 255 characters, and ".webp" is one longer than ".png".
++  it.each([
++    {
++      label: "maximum-length",
++      name: `${"a".repeat(251)}.png`,
++      expected: `${"a".repeat(250)}.webp`,
++    },
++    { label: "emoji-cut", name: `${"a".repeat(249)}😀.png`, expected: `${"a".repeat(249)}.webp` },
++  ])(
++    "keeps the $label name of a PNG converted to WebP within the limit",
++    async ({ name, expected }) => {
++      const png = await makeImage("srgb", "#ff0000", "image/png");
++      const source = new File([png], name, { type: "image/png" });
++
++      const result = await prepareImageForAttachment(source, 50_000);
++      if (!result.ok) throw new Error(result.reason);
++      expect(result.file.name).toBe(expected);
++    },
++  );
+ });
+ 
+ describe("prepareImageForAttachment color", () => {
    // P3 green lies outside sRGB, so an sRGB canvas clips it; a P3 canvas would turn sRGB red's
    // stored (255,0,0) into P3 values.
    it.each([
 -    ["Display P3 PNG", "display-p3", "color(display-p3 0 1 0)", "image/png"],
--    ["Display P3 JPEG", "display-p3", "color(display-p3 0 1 0)", "image/jpeg"],
 -    ["sRGB PNG", "srgb", "#ff0000", "image/png"],
--    ["sRGB JPEG", "srgb", "#ff0000", "image/jpeg"],
 -  ] as const)("keeps a downscaled %s in its own color space", async (_, space, fill, type) => {
 -    const source = await makeImage(space, fill, type);
--
--    const result = await prepareImageForAttachment(source, 20 * 1024 * 1024);
--    if (!result.ok) throw new Error(result.reason);
--    expect(result.recompressed).toBe(true);
--    expect(result.imageSize).toEqual({ width: 2000, height: 1333 });
--    await expectSameColors(result.file, source);
--  });
 +    ["Display P3 PNG", "display-p3", "color(display-p3 0 1 0)", "image/png", undefined],
 +    ["Display P3 JPEG", "display-p3", "color(display-p3 0 1 0)", "image/jpeg", undefined],
 +    ["sRGB PNG", "srgb", "#ff0000", "image/png", undefined],
@@ -634,12 +995,48 @@ index f4a7d58197cb12803375e4844902b0622b7e01a5..bc9db0bac91223bb20de3ef84fd16010
 +    },
 +  );
  
-   it("keeps Display P3 colors when the stash re-encodes a WebP", async () => {
-     const source = await makeImage("display-p3", "color(display-p3 0 1 0)", "image/webp");
-@@ -193,6 +208,14 @@ describe("prepareImageForAttachment color", () => {
-       );
-       if (!result.ok) throw new Error(result.reason);
-       expectNear(await readPixel(result.file), decoded);
+-    const result = await prepareImageForAttachment(source, 20 * 1024 * 1024);
++  it("keeps Display P3 colors when the stash re-encodes a WebP", async () => {
++    const source = await makeImage("display-p3", "color(display-p3 0 1 0)", "image/webp");
++    const result = await compressImageForStash(
++      source,
++      (await readFileAsDataUrl(source)).length - 1,
++    );
+     if (!result.ok) throw new Error(result.reason);
+-    expect(result.recompressed).toBe(true);
+-    expect(result.imageSize).toEqual({ width: 2000, height: 1333 });
+-    await expectSameColors(result.file, source);
++    expect(result.image.recompressed).toBe(true);
++    const stored = dataUrlToFile(result.image.dataUrl, "stash", result.image.mimeType);
++    await expectSameColors(stored, source);
++  });
++
++  it("keeps Display P3 colors when it converts a P3-tagged HEIC that the browser cannot decode", async () => {
++    const fixture = new Uint8Array(await (await fetch(heicUrl)).arrayBuffer());
++    const fixtureResult = await prepareImageForAttachment(
++      new File([fixture], "photo.heic", { type: "image/heic" }),
++      20 * 1024 * 1024,
++    );
++    if (!fixtureResult.ok) throw new Error(fixtureResult.reason);
++    // The fixture declares unspecified primaries, so it decodes as sRGB.
++    const decoded = await readPixel(fixtureResult.file, true);
++
++    const nclx = fixture.slice();
++    const nclxOffset = nclx.findIndex(
++      (_, index) => new DataView(nclx.buffer).getUint32(index) === 0x6e636c78,
++    );
++    new DataView(nclx.buffer).setUint16(nclxOffset + 4, 12);
++    const tagged = [
++      nclx,
++      replaceHeicColorWithProfile(fixture, await readChromiumDisplayP3Profile()),
++    ];
++    for (const heic of tagged) {
++      const result = await prepareImageForAttachment(
++        new File([heic], "photo.heic", { type: "image/heic" }),
++        20 * 1024 * 1024,
++      );
++      if (!result.ok) throw new Error(result.reason);
++      expectNear(await readPixel(result.file), decoded);
 +
 +      const overCap = await prepareImageForAttachment(
 +        new File([heic], "photo.heic", { type: "image/heic" }),
@@ -648,17 +1045,123 @@ index f4a7d58197cb12803375e4844902b0622b7e01a5..bc9db0bac91223bb20de3ef84fd16010
 +      if (!overCap.ok) throw new Error(overCap.reason);
 +      expect(overCap.file.size).toBeLessThan(result.file.size);
 +      expectNear(await readPixel(overCap.file), decoded);
-     }
++    }
++  });
++});
++
++describe("prepareImageForAttachment empty files", () => {
++  it("rejects an empty PNG", async () => {
++    const empty = new File([], "empty.png", { type: "image/png" });
++
++    expect(await prepareImageForAttachment(empty, 20 * 1024 * 1024)).toEqual({
++      ok: false,
++      reason: "unreadable",
++    });
    });
  });
 diff --git a/apps/web/src/lib/imageCompression.test.ts b/apps/web/src/lib/imageCompression.test.ts
-index 07d6db865f5d6bc19d712fcc2d0c3bb1415f0504..c02427520ddea9f5108ce1dddfc49beb596ce432 100644
+index e855fb403a280452acd0b7d9147526b976354aea..c02427520ddea9f5108ce1dddfc49beb596ce432 100644
 --- a/apps/web/src/lib/imageCompression.test.ts
 +++ b/apps/web/src/lib/imageCompression.test.ts
-@@ -265,6 +265,72 @@ describe("compressImageForStash", () => {
+@@ -3,21 +3,25 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
+ import {
+   compressImageForStash,
+   compressImageToByteLimit,
++  createComposerImageThumbnail,
++  inheritComposerImageThumbnail,
+   MAX_COMPRESSIBLE_SOURCE_BYTES,
+   MAX_STASH_IMAGE_DATA_URL_CHARS,
+   prepareImageForAttachment,
++  readComposerImageThumbnail,
+ } from "./imageCompression";
+ 
+ import type { SnapShotSource } from "@t3tools/contracts";
+ import { hydrateImagesFromPersisted } from "../composerDraftStore";
++import { readImageColorSpace } from "./imageCanvas";
+ import { resizeSnapShotSource } from "./snapShotSource";
+ 
+ const mocks = vi.hoisted(() => ({
+   heicTo: vi.fn(),
+ }));
+ 
+-vi.mock("./heicDecoder", () => ({
+-  loadHeicDecoder: async () => ({ heicTo: mocks.heicTo }),
++vi.mock("heic-to/csp", () => ({
++  heicTo: mocks.heicTo,
+ }));
+ 
+ const originalCreateImageBitmap = globalThis.createImageBitmap;
+@@ -158,6 +162,44 @@ describe("compressImageForStash", () => {
      });
    });
  
++  it("compresses an oversized source before reading it as a data URL", async () => {
++    stubCanvasPipeline(() => 120_000);
++    const original = makeFile(4_000_000);
++    const read = vi.spyOn(original, "arrayBuffer").mockRejectedValue(new Error("unneeded read"));
++
++    const result = await compressImageForStash(original);
++
++    expect(result.ok && result.image.recompressed).toBe(true);
++    expect(read).not.toHaveBeenCalled();
++  });
++
++  it("encodes on the main thread when the image worker fails during the canvas snapshot", async () => {
++    stubCanvasPipeline(() => 120_000);
++    const workers: EventTarget[] = [];
++    const postMessage = vi.fn();
++    vi.stubGlobal(
++      "Worker",
++      class extends EventTarget {
++        postMessage = postMessage;
++        terminate() {}
++        constructor() {
++          super();
++          workers.push(this);
++        }
++      },
++    );
++    vi.mocked(createImageBitmap).mockImplementation(async (source) => {
++      if (source instanceof OffscreenCanvas) workers[0]?.dispatchEvent(new Event("error"));
++      return { width: 4000, height: 3000, close() {} } as ImageBitmap;
++    });
++
++    const result = await compressImageForStash(makeFile(4_000_000));
++
++    expect(result.ok && result.image.mimeType).toBe("image/webp");
++    expect(workers).toHaveLength(1);
++    expect(postMessage).not.toHaveBeenCalled();
++  });
++
+   it("re-encodes an oversized image to WebP within the budget", async () => {
+     const { close, fillRect } = stubCanvasPipeline(() => 120_000);
+ 
+@@ -201,6 +243,94 @@ describe("compressImageForStash", () => {
+     expect(close).toHaveBeenCalled();
+   });
+ 
++  it("reports unreadable when the image fails to decode", async () => {
++    vi.stubGlobal(
++      "createImageBitmap",
++      vi.fn(async () => {
++        throw new Error("corrupt image");
++      }),
++    );
++    vi.stubGlobal(
++      "OffscreenCanvas",
++      class {
++        getContext() {
++          return null;
++        }
++      },
++    );
++
++    expect(await compressImageForStash(makeFile(4_000_000))).toEqual({
++      ok: false,
++      reason: "unreadable",
++    });
++  });
++
 +  it("compressImageToByteLimit passes small files through byte-for-byte", async () => {
 +    const close = vi.fn();
 +    const bitmapSpy = vi.fn(async () => ({ width: 1600, height: 900, close }));
@@ -728,10 +1231,95 @@ index 07d6db865f5d6bc19d712fcc2d0c3bb1415f0504..c02427520ddea9f5108ce1dddfc49beb
    it("compressImageToByteLimit refuses sources above the decode-safety ceiling", async () => {
      const bitmapSpy = vi.fn();
      vi.stubGlobal("createImageBitmap", bitmapSpy);
-@@ -379,6 +445,31 @@ describe("HEIC attachment preparation", () => {
-     ]);
+@@ -215,7 +345,61 @@ describe("compressImageForStash", () => {
    });
+ });
  
++describe("composer image thumbnails", () => {
++  it("gives the compressed file its source's thumbnail without decoding it again", async () => {
++    stubCanvasPipeline(() => 3);
++    const source = makeFile(3);
++    const compressed = makeFile(2, "image/webp");
++    // Compression can finish before the placeholder's thumbnail does.
++    const pendingThumbnail = createComposerImageThumbnail(source);
++
++    await inheritComposerImageThumbnail(source, compressed);
++
++    const sourceThumbnail = await pendingThumbnail;
++    expect(sourceThumbnail).toMatch(/^data:image\/png;base64,/);
++    expect(readComposerImageThumbnail(compressed)).toBe(sourceThumbnail);
++    expect(await createComposerImageThumbnail(compressed)).toBe(sourceThumbnail);
++    expect(createImageBitmap).toHaveBeenCalledTimes(1);
++  });
++});
++
+ describe("HEIC attachment preparation", () => {
++  it("shares the native decode and shows its thumbnail before JPEG encoding finishes", async () => {
++    const { close } = stubCanvasPipeline(() => 3);
++    let finishEncoding!: (blob: Blob) => void;
++    const jpeg = new Promise<Blob>((resolve) => {
++      finishEncoding = resolve;
++    });
++    const Canvas = globalThis.OffscreenCanvas;
++    vi.stubGlobal(
++      "OffscreenCanvas",
++      class extends Canvas {
++        override convertToBlob(options?: ImageEncodeOptions) {
++          return options?.type === "image/jpeg" ? jpeg : super.convertToBlob(options);
++        }
++      },
++    );
++    const original = makeHeicFile();
++    const preparation = prepareImageForAttachment(original, 1024);
++    const queued = prepareImageForAttachment(makeHeicFile({ name: "next.heic" }), 1024);
++    const results = Promise.all([preparation, queued]);
++    try {
++      const thumbnail = await createComposerImageThumbnail(original);
++      expect(thumbnail).toMatch(/^data:image\/png;base64,/);
++      expect(mocks.heicTo).not.toHaveBeenCalled();
++      expect(createImageBitmap).toHaveBeenCalledTimes(1);
++      expect(close).not.toHaveBeenCalled();
++    } finally {
++      finishEncoding(new Blob([new Uint8Array(4)], { type: "image/jpeg" }));
++      await results;
++    }
++    const [result, next] = await results;
++    expect(result.ok && result.file.type).toBe("image/jpeg");
++    expect(result.ok && result.file.size).toBe(4);
++    expect(next.ok).toBe(true);
++    expect(close).toHaveBeenCalledTimes(2);
++  });
++
+   it("converts a HEIC photo with a missing MIME type into a named JPEG", async () => {
+     const original = makeHeicFile({
+       name: "IMG_1234.HEIC",
+@@ -238,6 +422,86 @@ describe("HEIC attachment preparation", () => {
+     expect(result.ok && result.file.lastModified).toBe(123);
+     expect(result.ok && result.recompressed).toBe(true);
+   });
++
++  it("resizes decoded HEIC pixels before encoding the JPEG", async () => {
++    const original = makeHeicFile({
++      name: "large.heic",
++      type: "image/heic",
++    });
++    const { close, canvasSizes } = stubCanvasPipeline(() => 200_000);
++    vi.mocked(createImageBitmap).mockRejectedValue(new Error("HEIC is not supported natively"));
++    mocks.heicTo.mockResolvedValueOnce({ width: 4000, height: 3000, close });
++
++    const result = await prepareImageForAttachment(original, 1_000_000);
++
++    expect(result.ok && result.file.name).toBe("large.jpg");
++    expect(result.ok && result.file.type).toBe("image/jpeg");
++    expect(result.ok && result.file.size).toBeLessThanOrEqual(1_000_000);
++    expect(close).toHaveBeenCalledTimes(1);
++    expect(createImageBitmap).toHaveBeenCalledTimes(1);
++    expect(canvasSizes).toEqual([
++      { width: 2000, height: 1500 },
++      { width: 256, height: 256 },
++    ]);
++  });
++
 +  it("re-encodes a converted HEIC JPEG over the byte cap without resizing it again", async () => {
 +    const original = makeHeicFile({ name: "large.heic", type: "image/heic" });
 +    const { close, canvasSizes } = stubCanvasPipeline((quality) =>
@@ -757,32 +1345,58 @@ index 07d6db865f5d6bc19d712fcc2d0c3bb1415f0504..c02427520ddea9f5108ce1dddfc49beb
 +    ]);
 +  });
 +
-   it("rejects oversized HEIC dimensions before loading the decoder", async () => {
-     const original = makeHeicFile({ width: 16_000, height: 4001 });
++  it("rejects oversized HEIC dimensions before loading the decoder", async () => {
++    const original = makeHeicFile({ width: 16_000, height: 4001 });
++
++    expect(await prepareImageForAttachment(original, 1024)).toEqual({
++      ok: false,
++      reason: "too-large",
++    });
++    expect(mocks.heicTo).not.toHaveBeenCalled();
++  });
++
++  it("finds HEIC metadata after a top-level box larger than the metadata read limit", async () => {
++    const original = makeHeicFile({ paddingBytes: 2 * 1024 * 1024 });
++    const { close } = stubCanvasPipeline(() => 4);
++    vi.mocked(createImageBitmap).mockRejectedValue(new Error("HEIC is not supported natively"));
++    mocks.heicTo.mockResolvedValueOnce({ width: 4000, height: 3000, close });
++
++    const result = await prepareImageForAttachment(original, 1024);
++
++    expect(mocks.heicTo).toHaveBeenCalledTimes(1);
++    expect(result.ok && result.file.type).toBe("image/jpeg");
++  });
++
++  it("rejects unsafe HEIC sources before loading the decoder", async () => {
++    const original = new File(["photo"], "large.heic", { type: "image/heic" });
++    Object.defineProperty(original, "size", { value: MAX_COMPRESSIBLE_SOURCE_BYTES + 1 });
++
++    expect(await prepareImageForAttachment(original, 1024)).toEqual({
++      ok: false,
++      reason: "too-large",
++    });
++    expect(mocks.heicTo).not.toHaveBeenCalled();
++  });
+ });
  
-@@ -503,22 +594,69 @@ describe("attachment max edge", () => {
+ describe("attachment max edge", () => {
+@@ -330,19 +594,70 @@ describe("attachment max edge", () => {
      expect(result.ok && result.imageSize).toEqual({ width: 1500, height: 2000 });
    });
  
--  it.each([
--    { label: "a 2000px PNG", header: pngHeader(2000, 1200), type: "image/png" },
--    {
--      label: "a 3000px GIF",
--      header: [0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0xb8, 0x0b, 0x10, 0x04],
--      type: "image/gif",
--    },
--  ])("passes $label through without decoding it", async ({ header, type }) => {
--    const { decode } = stubDecoder({ width: 3000, height: 1040 });
--    const original = image(header, "image", type);
+-  it.each([{ label: "a 2000px PNG", header: pngHeader(2000, 1200), type: "image/png" }])(
+-    "passes $label through without decoding it",
+-    async ({ header, type }) => {
+-      const { decode } = stubDecoder({ width: 3000, height: 1040 });
+-      const original = image(header, "image", type);
 +  it("passes a 2000px PNG through after checking its decoded size", async () => {
 +    const { decode, canvases } = stubDecoder({ width: 2000, height: 1200 });
 +    const original = image(pngHeader(2000, 1200), "image.png", "image/png");
- 
-     const result = await prepareImageForAttachment(original, 10 * 1024 * 1024);
- 
-     expect(result.ok && result.file).toBe(original);
-     expect(result.ok && result.recompressed).toBe(false);
--    expect(decode).not.toHaveBeenCalled();
++
++    const result = await prepareImageForAttachment(original, 10 * 1024 * 1024);
++
++    expect(result.ok && result.file).toBe(original);
++    expect(result.ok && result.recompressed).toBe(false);
 +    expect(decode).toHaveBeenCalledOnce();
 +    expect(canvases).toEqual([]);
 +  });
@@ -792,15 +1406,18 @@ index 07d6db865f5d6bc19d712fcc2d0c3bb1415f0504..c02427520ddea9f5108ce1dddfc49beb
 +    async (type) => {
 +      const { decode, canvases } = stubDecoder({ width: 3000, height: 1040 });
 +      const original = makeFile(1024, type);
-+
-+      const result = await prepareImageForAttachment(original, 10 * 1024 * 1024);
-+
+ 
+       const result = await prepareImageForAttachment(original, 10 * 1024 * 1024);
+ 
+-      expect(result.ok && result.file).toBe(original);
+-      expect(result.ok && result.recompressed).toBe(false);
+-      expect(decode).not.toHaveBeenCalled();
 +      expect(result.ok && result.recompressed).toBe(true);
 +      expect(result.ok && result.imageSize).toEqual({ width: 2000, height: 693 });
 +      expect(decode).toHaveBeenCalledOnce();
 +      expect(canvases).toEqual([{ width: 2000, height: 693 }]);
-+    },
-+  );
+     },
+   );
 +
 +  it("reuses the decoded bitmap when a resized PNG still exceeds the byte cap", async () => {
 +    const { close } = stubCanvasPipeline(() => 100_000);
@@ -838,14 +1455,92 @@ index 07d6db865f5d6bc19d712fcc2d0c3bb1415f0504..c02427520ddea9f5108ce1dddfc49beb
 +      reason: "too-large",
 +    });
 +    expect(close).toHaveBeenCalledOnce();
-   });
++  });
  });
  
+ describe("snapshot coordinates after compression", () => {
+@@ -372,7 +687,7 @@ describe("snapshot coordinates after compression", () => {
+     },
+   };
+ 
+-  it.each(["delivery"])(
++  it.each(["stash", "delivery"])(
+     "rescales the source and restores it with the compressed %s image",
+     async (path) => {
+       stubCanvasPipeline(() => 100);
+@@ -419,3 +734,67 @@ describe("snapshot coordinates after compression", () => {
+     },
+   );
+ });
++
++describe("readImageColorSpace", () => {
++  function displayP3IccProfile(): Uint8Array {
++    const primaries = [
++      [0x7258595a, 0.5151, 0.2412, -0.0011],
++      [0x6758595a, 0.292, 0.6922, 0.0419],
++      [0x6258595a, 0.1571, 0.0666, 0.7841],
++    ];
++    const profile = new DataView(new ArrayBuffer(132 + primaries.length * 32));
++    profile.setUint32(128, primaries.length);
++    primaries.forEach(([signature, ...xyz], index) => {
++      const tag = 132 + primaries.length * 12 + index * 20;
++      profile.setUint32(132 + index * 12, signature!);
++      profile.setUint32(136 + index * 12, tag);
++      profile.setUint32(140 + index * 12, 20);
++      profile.setUint32(tag, 0x58595a20);
++      xyz.forEach((value, axis) => profile.setInt32(tag + 8 + axis * 4, Math.round(value * 65536)));
++    });
++    return new Uint8Array(profile.buffer);
++  }
++
++  function jpegIccSegment(sequence: number, count: number, chunk: Uint8Array): number[] {
++    const payload = [
++      ..."ICC_PROFILE\0".split("").map((char) => char.charCodeAt(0)),
++      sequence,
++      count,
++      ...chunk,
++    ];
++    const length = payload.length + 2;
++    return [0xff, 0xe2, length >> 8, length & 0xff, ...payload];
++  }
++
++  const jpeg = (...prefix: number[]) =>
++    new Blob([
++      new Uint8Array([
++        0xff,
++        0xd8,
++        ...prefix,
++        ...jpegIccSegment(1, 1, displayP3IccProfile()),
++        0xff,
++        0xd9,
++      ]),
++    ]);
++
++  it("skips JPEG fill bytes and standalone markers before the ICC profile", async () => {
++    await expect(readImageColorSpace(jpeg())).resolves.toBe("display-p3");
++    await expect(readImageColorSpace(jpeg(0xff))).resolves.toBe("display-p3");
++    await expect(readImageColorSpace(jpeg(0xff, 0x01, 0xff, 0xd0))).resolves.toBe("display-p3");
++  });
++
++  it("assembles JPEG ICC profile chunks by sequence number, not file order", async () => {
++    const profile = displayP3IccProfile();
++    const first = jpegIccSegment(1, 2, profile.subarray(0, 120));
++    const second = jpegIccSegment(2, 2, profile.subarray(120));
++    const jpegFrom = (...segments: number[][]) =>
++      new Blob([new Uint8Array([0xff, 0xd8, ...segments.flat(), 0xff, 0xd9])]);
++
++    await expect(readImageColorSpace(jpegFrom(first, second))).resolves.toBe("display-p3");
++    await expect(readImageColorSpace(jpegFrom(second, first))).resolves.toBe("display-p3");
++    const stray = jpegIccSegment(0, 1, profile.subarray(0, 4));
++    await expect(readImageColorSpace(jpegFrom(stray, second, first))).resolves.toBe("display-p3");
++    await expect(readImageColorSpace(jpegFrom(second))).resolves.toBe("srgb");
++  });
++});
 diff --git a/apps/web/src/lib/imageCompression.ts b/apps/web/src/lib/imageCompression.ts
-index d1c4dd78bf91d475d92949623140deb872189cfd..8867d4db3cedf699922ce178dc7945c45e896f69 100644
+index 90e824de5b7b543fc4b95b33524e4ba74682ca57..889147e2f3dcdf2f1a2b1352faf1e629424051c6 100644
 --- a/apps/web/src/lib/imageCompression.ts
 +++ b/apps/web/src/lib/imageCompression.ts
-@@ -10,7 +10,8 @@ import {
+@@ -11,7 +11,8 @@ import {
    createCanvas,
    type EncodeCanvas,
    encodeCanvasOnThisThread,
@@ -855,7 +1550,7 @@ index d1c4dd78bf91d475d92949623140deb872189cfd..8867d4db3cedf699922ce178dc7945c4
    iccProfileIsDisplayP3,
    type ImageSize,
    MAX_IMAGE_METADATA_BYTES,
-@@ -404,8 +405,10 @@ async function reencodeWithinBudget(
+@@ -405,8 +406,10 @@ async function reencodeWithinBudget(
    file: File,
    budgetChars: number,
    preferredMimeType?: "image/jpeg",
@@ -866,7 +1561,7 @@ index d1c4dd78bf91d475d92949623140deb872189cfd..8867d4db3cedf699922ce178dc7945c4
      return { ok: false, reason: "too-large" };
    }
  
-@@ -413,8 +416,9 @@ async function reencodeWithinBudget(
+@@ -414,8 +417,9 @@ async function reencodeWithinBudget(
    let colorSpace: PredefinedColorSpace;
    try {
      colorSpace = await readImageColorSpace(file);
@@ -877,7 +1572,7 @@ index d1c4dd78bf91d475d92949623140deb872189cfd..8867d4db3cedf699922ce178dc7945c4
      return { ok: false, reason: "unreadable" };
    }
  
-@@ -488,26 +492,13 @@ export async function compressImageForStash(
+@@ -489,26 +493,13 @@ export async function compressImageForStash(
    }
  }
  
@@ -910,7 +1605,7 @@ index d1c4dd78bf91d475d92949623140deb872189cfd..8867d4db3cedf699922ce178dc7945c4
  }
  
  export async function compressImageToByteLimit(
-@@ -516,21 +507,33 @@ export async function compressImageToByteLimit(
+@@ -517,21 +508,33 @@ export async function compressImageToByteLimit(
    options?: { preferredMimeType?: "image/jpeg"; sourceSizeBytes?: number },
  ): Promise<CompressImageFileResult> {
    if (file.size === 0) return { ok: false, reason: "unreadable" };
@@ -1016,7 +1711,7 @@ index 96c3bcdbf7f12c78a5e2bb1764b7e5c137b22b40..c85be30bb40f38cbfe4c68d0bb5f9d0d
    );
  });
 diff --git a/apps/web/src/lib/previewAnnotation.test.ts b/apps/web/src/lib/previewAnnotation.test.ts
-index 56439437d3d3ffba8a7baee34e291702c8d45471..e72e510dca4fd676f646ae945107580c6d9abb89 100644
+index 6eda630cecbf5ac0458ced15b184df673443069e..e72e510dca4fd676f646ae945107580c6d9abb89 100644
 --- a/apps/web/src/lib/previewAnnotation.test.ts
 +++ b/apps/web/src/lib/previewAnnotation.test.ts
 @@ -30,7 +30,8 @@ describe("preview annotation capture", () => {
@@ -1029,10 +1724,11 @@ index 56439437d3d3ffba8a7baee34e291702c8d45471..e72e510dca4fd676f646ae945107580c
      expect(capture.status).toBe("captured");
      if (capture.status !== "captured") throw new Error("Expected a screenshot file");
      expect(capture.file.name).toBe("preview-annotation-annotation_1.png");
-@@ -41,12 +42,55 @@ describe("preview annotation capture", () => {
+@@ -40,4 +41,56 @@ describe("preview annotation capture", () => {
+     );
      expect(fetch).not.toHaveBeenCalled();
    });
- 
++
 +  it("resizes a Retina annotation screenshot to 2000px before attaching it", async () => {
 +    const bytes = Buffer.from(annotation.screenshot!.dataUrl.split(",")[1]!, "base64");
 +    bytes.writeUInt32BE(4000, 16);
@@ -1076,16 +1772,14 @@ index 56439437d3d3ffba8a7baee34e291702c8d45471..e72e510dca4fd676f646ae945107580c
 +    expect(capture.file.name).toBe("preview-annotation-annotation_1.png");
 +  });
 +
-   // regression: #12636 desktop annotation screenshots must be decoded without fetch (CSP)
-   it.each(["data:image/jpeg;base64,AA==", "data:image/png;base64,", "data:image/png;base64,%%%"])(
-     "reports a malformed screenshot as failed: %s",
--    (dataUrl) => {
++  // regression: #12636 desktop annotation screenshots must be decoded without fetch (CSP)
++  it.each(["data:image/jpeg;base64,AA==", "data:image/png;base64,", "data:image/png;base64,%%%"])(
++    "reports a malformed screenshot as failed: %s",
 +    async (dataUrl) => {
-       const picked = { ...annotation, screenshot: { ...annotation.screenshot!, dataUrl } };
--      expect(capturePreviewAnnotationScreenshot(picked)).toEqual({ status: "failed" });
++      const picked = { ...annotation, screenshot: { ...annotation.screenshot!, dataUrl } };
 +      expect(await capturePreviewAnnotationScreenshot(picked)).toEqual({ status: "failed" });
-     },
-   );
++    },
++  );
  });
 diff --git a/apps/web/src/lib/previewAnnotation.ts b/apps/web/src/lib/previewAnnotation.ts
 index 8f8b944e2fa1ce73444ca9f27e41d37da76b07af..fdd8b9af2e1ca40c29b5d3eb0885a10e47de1b11 100644
@@ -1127,7 +1821,7 @@ index 8f8b944e2fa1ce73444ca9f27e41d37da76b07af..fdd8b9af2e1ca40c29b5d3eb0885a10e
      return { status: "failed" };
    }
 diff --git a/docs/user/composer.md b/docs/user/composer.md
-index 506bbcec52b6d275b11f96e9ed95fee134b5cd50..479152c0360b891450934b32e13e3f20e376298a 100644
+index 4f7dec345269226ced9d6da2e71877e542f3184e..d155225d91d01b7afa5a4e9448fb632a62484620 100644
 --- a/docs/user/composer.md
 +++ b/docs/user/composer.md
 @@ -25,7 +25,7 @@ Attach up to **100 files** per message:

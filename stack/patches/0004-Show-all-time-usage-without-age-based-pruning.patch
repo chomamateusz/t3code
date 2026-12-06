@@ -112,13 +112,13 @@ Tests:
 Model/harness: GPT-6 / Codex; port to 965ddc1d6c: Claude Opus 5.5 / Claude Code; Cursor history floor on b6ac2449f1: Claude Opus 5.5 / Claude Code.
 ---
  apps/server/src/serverSettings.test.ts        |   2 +
- apps/server/src/usage/UsageService.test.ts    | 360 +++++++++++++++---
- apps/server/src/usage/UsageService.ts         | 132 +++++--
- apps/server/src/usage/usageScanCache.test.ts  |  36 +-
- apps/server/src/usage/usageScanCache.ts       |  42 +-
+ apps/server/src/usage/UsageService.test.ts    | 281 ++++++++++++++++--
+ apps/server/src/usage/UsageService.ts         | 122 ++++++--
+ apps/server/src/usage/usageScanCache.test.ts  |  36 ++-
+ apps/server/src/usage/usageScanCache.ts       |  42 ++-
  .../settings/KeybindingsSettings.logic.ts     |   8 +-
- apps/web/src/components/usage/UsagePage.tsx   |  51 ++-
- .../usage/usagePagePreferences.test.ts        |   6 +
+ apps/web/src/components/usage/UsagePage.tsx   |  51 ++--
+ .../usage/usagePagePreferences.test.ts        |  52 ++++
  .../components/usage/usagePagePreferences.ts  |   2 +-
  .../src/components/usage/usageRange.test.ts   |  44 +++
  apps/web/src/components/usage/usageRange.ts   |  26 ++
@@ -127,26 +127,26 @@ Model/harness: GPT-6 / Codex; port to 965ddc1d6c: Claude Opus 5.5 / Claude Code;
  packages/contracts/src/settings.ts            |   2 +-
  .../src/server/CursorUsageAccounts.ts         |   3 +-
  .../src/server/accountCache.ts                |   3 +
- 16 files changed, 613 insertions(+), 116 deletions(-)
+ 16 files changed, 609 insertions(+), 77 deletions(-)
+ create mode 100644 apps/web/src/components/usage/usagePagePreferences.test.ts
  create mode 100644 apps/web/src/components/usage/usageRange.test.ts
  create mode 100644 apps/web/src/components/usage/usageRange.ts
 
 diff --git a/apps/server/src/serverSettings.test.ts b/apps/server/src/serverSettings.test.ts
-index 154679c36e3676ca168e9ac2a76b5aae3eec89ab..4e3f4f8ba5dcd518d0e3e2cb3cb4bb9721c6c522 100644
+index d73f23d6b945677b3535894a4904708ab560ad5e..ee364b372fd440dff76d9b74e839882c3dcd04a5 100644
 --- a/apps/server/src/serverSettings.test.ts
 +++ b/apps/server/src/serverSettings.test.ts
-@@ -699,7 +699,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
-           storageCleanup: { worktreeSettledAfterDays: 0, worktreeKeepWhen: "any-local-files" },
-         });
-         assert.deepStrictEqual(updated.usageLimitSources, saved.usageLimitSources);
-+        assert.equal(updated.usageHistoryRetentionDays, "unlimited");
-         const persisted = yield* readPersisted;
-+        assert.equal(persisted.usageHistoryRetentionDays, "unlimited");
-         assert.deepStrictEqual(persisted.usagePriceOverrides, { "example-model": prices });
-         assert.deepStrictEqual(persisted.usageModelAliases, usageModelAliases);
-         assert.deepStrictEqual(persisted.usageLimitSources, usageLimitSources);
+@@ -354,6 +354,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
+       );
+       assert.equal(afterProviderSave.responseStreamingMode, "paragraph");
+       assert.equal(afterProviderSave.providerInstances[instanceId]?.displayName, "Kilo");
++      assert.equal((yield* serverSettings.getSettings).usageHistoryRetentionDays, "unlimited");
++      assert.equal(afterProviderSave.usageHistoryRetentionDays, "unlimited");
+     }).pipe(Effect.provide(layerServerSettings())),
+   );
+ 
 diff --git a/apps/server/src/usage/UsageService.test.ts b/apps/server/src/usage/UsageService.test.ts
-index 6c5e8a9c957d1405a4cdbe257577c5130dabb179..93d550992d7ae4c752de7c2ef0f146d87bf2b89b 100644
+index 155b4353e8be037202d4410df5e78abb3900d586..0b03b92ab9e819b034ca2d0f8554cc7052239c40 100644
 --- a/apps/server/src/usage/UsageService.test.ts
 +++ b/apps/server/src/usage/UsageService.test.ts
 @@ -138,6 +138,11 @@ const WINDOW: UsageSummaryInput = {
@@ -161,7 +161,7 @@ index 6c5e8a9c957d1405a4cdbe257577c5130dabb179..93d550992d7ae4c752de7c2ef0f146d8
  const setup = Effect.gen(function* () {
    const home = yield* Effect.promise(() =>
      NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "usage-service-test-")),
-@@ -324,6 +329,7 @@ function totalOutputTokens(summary: { buckets: readonly { totals: { outputTokens
+@@ -310,6 +315,7 @@ function totalOutputTokens(summary: { buckets: readonly { totals: { outputTokens
  }
  
  const CURSOR_NOW = Date.parse("2026-08-02T12:00:00Z");
@@ -169,7 +169,7 @@ index 6c5e8a9c957d1405a4cdbe257577c5130dabb179..93d550992d7ae4c752de7c2ef0f146d8
  const HOUR_MS = 60 * 60 * 1000;
  
  function makeFakeCursor() {
-@@ -1913,10 +1919,49 @@ describe("UsageService", () => {
+@@ -1210,9 +1216,99 @@ describe("UsageService", () => {
      }),
    );
  
@@ -211,42 +211,6 @@ index 6c5e8a9c957d1405a4cdbe257577c5130dabb179..93d550992d7ae4c752de7c2ef0f146d8
 +    }),
 +  );
 +
-   it.effect.each([
--    { label: "default", retention: undefined, cutoff: CURSOR_NOW - 92 * 24 * HOUR_MS },
--    { label: "unlimited", retention: "unlimited" as const, cutoff: 0 },
--    { label: "36500 days", retention: 36500, cutoff: 0 },
-+    { label: "default", retention: undefined, cutoff: CURSOR_HISTORY_START },
-+    { label: "92 days", retention: 92, cutoff: CURSOR_NOW - 92 * 24 * HOUR_MS },
-+    { label: "unlimited", retention: "unlimited" as const, cutoff: CURSOR_HISTORY_START },
-+    { label: "36500 days", retention: 36500, cutoff: CURSOR_HISTORY_START },
-   ])(
-     "propagates the $label cutoff and restores the Cursor account cache after a restart",
-     ({ retention, cutoff }) =>
-@@ -2013,7 +2058,7 @@ describe("UsageService", () => {
-       const sources = yield* Fiber.join(wider);
-       assert.deepStrictEqual(cursor.state.calls, [
-         { sinceMs: input.retentionCutoffMs, untilMs: CURSOR_NOW },
--        { sinceMs: 0, untilMs: input.retentionCutoffMs },
-+        { sinceMs: CURSOR_HISTORY_START, untilMs: input.retentionCutoffMs },
-       ]);
-       assert.strictEqual(sources[0]?.status, "ok");
-       assert.deepStrictEqual(
-@@ -2173,7 +2218,10 @@ describe("UsageService", () => {
-           layerService({
-             prefix: "usage-service-cursor-large-account",
-             home,
--            settings: withDefaultInstances(settings, "cursor"),
-+            settings: {
-+              ...withDefaultInstances(settings, "cursor"),
-+              usageHistoryRetentionDays: 92,
-+            },
-             platform: "darwin",
-             environment: {},
-             secretStore: {
-@@ -2195,6 +2243,56 @@ describe("UsageService", () => {
-     }),
-   );
- 
 +  it.effect("loads all-time Cursor history too large for one read down to its start", () =>
 +    Effect.gen(function* () {
 +      const { settings, home } = yield* setup;
@@ -297,19 +261,28 @@ index 6c5e8a9c957d1405a4cdbe257577c5130dabb179..93d550992d7ae4c752de7c2ef0f146d8
 +    }),
 +  );
 +
-   it.effect("keeps a new Cursor key's refresh visible beside a failing key", () =>
-     Effect.gen(function* () {
-       const { settings, home } = yield* setup;
-@@ -3671,7 +3769,7 @@ describe("UsageService", () => {
+   it.effect.each([
+-    { label: "default", retention: undefined, cutoff: CURSOR_NOW - 92 * 24 * HOUR_MS },
+-    { label: "unlimited", retention: "unlimited" as const, cutoff: 0 },
++    { label: "default", retention: undefined, cutoff: CURSOR_HISTORY_START },
++    { label: "92 days", retention: 92, cutoff: CURSOR_NOW - 92 * 24 * HOUR_MS },
++    { label: "unlimited", retention: "unlimited" as const, cutoff: CURSOR_HISTORY_START },
++    { label: "36500 days", retention: 36500, cutoff: CURSOR_HISTORY_START },
+   ])(
+     "propagates the $label cutoff and restores the Cursor account cache after a restart",
+     ({ retention, cutoff }) =>
+@@ -2194,8 +2290,8 @@ describe("UsageService", () => {
+       }),
    );
  
-   it.effect.each([4, 5, 6, 7, 8, 10, 11, 12, 13, 14])(
+-  it.effect.each([4, 14])(
 -    "upgrades a v%s cache: reparses live Codex usage, keeps deleted rollouts, removes the old file",
++  it.effect.each([4, 6, 14])(
 +    "upgrades a v%s cache: reparses live Codex usage, keeps deleted rollouts and the old file",
      (version) =>
        Effect.gen(function* () {
          yield* TestClock.setTime(Date.parse("2026-08-02T12:00:00Z"));
-@@ -3717,12 +3815,27 @@ describe("UsageService", () => {
+@@ -2241,12 +2337,27 @@ describe("UsageService", () => {
              stateDir,
              version === 4 ? "usage-scan-cache.json" : `usage-scan-cache-v${version}.json`,
            );
@@ -338,7 +311,7 @@ index 6c5e8a9c957d1405a4cdbe257577c5130dabb179..93d550992d7ae4c752de7c2ef0f146d8
              const document = decodeUnknownJsonString(await NodeFSP.readFile(cachePath, "utf8")) as {
                files: Record<string, { r: unknown[][]; mr: number; cs: Record<string, unknown> }>;
              };
-@@ -3757,6 +3870,11 @@ describe("UsageService", () => {
+@@ -2281,6 +2392,11 @@ describe("UsageService", () => {
                    encodeUnknownJsonString({ ...document, version: olderVersion, files: {} }),
                  );
                }
@@ -350,7 +323,7 @@ index 6c5e8a9c957d1405a4cdbe257577c5130dabb179..93d550992d7ae4c752de7c2ef0f146d8
              }
              await NodeFSP.rm(deleted);
              await NodeFSP.mkdir(`${cachePath}.stale`);
-@@ -3773,12 +3891,24 @@ describe("UsageService", () => {
+@@ -2297,12 +2413,24 @@ describe("UsageService", () => {
            );
            yield* upgraded.awaitPersisted;
            assert.strictEqual(SCAN_CACHE_FILE_NAME, "usage-scan-cache-v18.json");
@@ -381,8 +354,8 @@ index 6c5e8a9c957d1405a4cdbe257577c5130dabb179..93d550992d7ae4c752de7c2ef0f146d8
          }).pipe(
            Effect.provide(
              layerService({
-@@ -3901,7 +4031,7 @@ describe("UsageService", () => {
-     }),
+@@ -2325,7 +2453,7 @@ describe("UsageService", () => {
+       }),
    );
  
 -  it.effect("preserves saved tokens, costs and sessions after transcript cleanup and restart", () =>
@@ -390,7 +363,7 @@ index 6c5e8a9c957d1405a4cdbe257577c5130dabb179..93d550992d7ae4c752de7c2ef0f146d8
      Effect.gen(function* () {
        const { transcript, settings, home } = yield* setup;
        const alias = NodePath.join(home, "claude-alias");
-@@ -3909,26 +4039,38 @@ describe("UsageService", () => {
+@@ -2333,26 +2461,38 @@ describe("UsageService", () => {
          NodeFSP.symlink(NodePath.join(home, "claude"), alias, "junction"),
        );
        const content = claudeLine(1, 5);
@@ -434,7 +407,7 @@ index 6c5e8a9c957d1405a4cdbe257577c5130dabb179..93d550992d7ae4c752de7c2ef0f146d8
          assert.deepStrictEqual(moved.buckets, first.buckets);
          assert.strictEqual(moved.sources[0]?.distinctSessions, 1);
          yield* restarted.awaitPersisted;
-@@ -3939,7 +4081,7 @@ describe("UsageService", () => {
+@@ -2363,7 +2503,7 @@ describe("UsageService", () => {
            NodeFSP.rm(NodePath.join(home, "claude", "projects"), { recursive: true }),
          );
          const afterRootCleanup = yield* UsageService.make;
@@ -443,7 +416,7 @@ index 6c5e8a9c957d1405a4cdbe257577c5130dabb179..93d550992d7ae4c752de7c2ef0f146d8
          assert.deepStrictEqual(missingRoot.buckets, first.buckets);
          assert.strictEqual(missingRoot.sources[0]?.distinctSessions, 1);
          assert.strictEqual(missingRoot.sources[0]?.status, "ok");
-@@ -3949,7 +4091,7 @@ describe("UsageService", () => {
+@@ -2373,7 +2513,7 @@ describe("UsageService", () => {
            await NodeFSP.rename(replacementProjects, projects);
            await NodeFSP.writeFile(NodePath.join(projects, "new.jsonl"), claudeLine(2, 7));
          });
@@ -452,7 +425,7 @@ index 6c5e8a9c957d1405a4cdbe257577c5130dabb179..93d550992d7ae4c752de7c2ef0f146d8
          assert.strictEqual(totalOutputTokens(recreated), 12);
          assert.deepStrictEqual(recreated.sources[0]?.fingerprint, first.sources[0]?.fingerprint);
  
-@@ -3973,11 +4115,109 @@ describe("UsageService", () => {
+@@ -2397,11 +2537,109 @@ describe("UsageService", () => {
          assert.strictEqual(merged.costUsd, recreated.buckets[0]?.costUsd);
  
          const outsideWindow = yield* restarted.readSummary({
@@ -563,7 +536,7 @@ index 6c5e8a9c957d1405a4cdbe257577c5130dabb179..93d550992d7ae4c752de7c2ef0f146d8
        }).pipe(
          Effect.scoped,
          Effect.provide(
-@@ -4003,7 +4243,8 @@ describe("UsageService", () => {
+@@ -2427,7 +2665,8 @@ describe("UsageService", () => {
    );
  
    it.effect.each([
@@ -573,100 +546,11 @@ index 6c5e8a9c957d1405a4cdbe257577c5130dabb179..93d550992d7ae4c752de7c2ef0f146d8
      { label: "unlimited", retention: "unlimited" as const, expected: 15 },
    ])(
      "retains deleted transcripts according to $label across restart and settings changes",
-@@ -4108,7 +4349,15 @@ describe("UsageService", () => {
-         yield* service.awaitPersisted;
-         const restarted = yield* UsageService.make;
-         assert.strictEqual(totalOutputTokens(yield* restarted.readSummary(window)), 11);
--      }).pipe(Effect.provide(layerService({ prefix: "usage-retention-race", home, settings })));
-+      }).pipe(
-+        Effect.provide(
-+          layerService({
-+            prefix: "usage-retention-race",
-+            home,
-+            settings: { ...settings, usageHistoryRetentionDays: 92 },
-+          }),
-+        ),
-+      );
-     }),
-   );
- 
-@@ -4318,38 +4567,41 @@ describe("UsageService", () => {
-       }),
-   );
- 
--  it.effect("reports saved usage of a removed directory only for windows it reaches", () =>
--    Effect.gen(function* () {
--      yield* TestClock.setTime(Date.parse("2026-08-12T00:00:00Z"));
--      const { transcript, settings, home } = yield* setup;
--      // Saved usage is pruned after the retention window, so pin "now" near the write.
--      yield* TestClock.setTime(Date.parse("2026-08-15T00:00:00Z"));
--      yield* Effect.promise(async () => {
--        await NodeFSP.writeFile(transcript, claudeLine(1, 5));
--        const lastWrite = Date.parse("2026-08-01T10:00:00Z") / 1000;
--        await NodeFSP.utimes(transcript, lastWrite, lastWrite);
--      });
--      const service = yield* UsageService.make.pipe(
--        Effect.provide(layerService({ prefix: "usage-service-saved-window-test", home, settings })),
--      );
--      const first = yield* service.readSummary(WINDOW);
--      yield* Effect.promise(() =>
--        NodeFSP.rm(NodePath.join(home, "claude", "projects"), { recursive: true }),
--      );
-+  it.effect(
-+    "keeps saved sources discoverable while filtering records to the requested window",
-+    () =>
-+      Effect.gen(function* () {
-+        const { transcript, settings, home } = yield* setup;
-+        yield* TestClock.setTime(Date.parse("2026-08-15T00:00:00Z"));
-+        yield* Effect.promise(async () => {
-+          await NodeFSP.writeFile(transcript, claudeLine(1, 5));
-+          const lastWrite = Date.parse("2026-08-01T10:00:00Z") / 1000;
-+          await NodeFSP.utimes(transcript, lastWrite, lastWrite);
-+        });
-+        const service = yield* UsageService.make.pipe(
-+          Effect.provide(
-+            layerService({ prefix: "usage-service-saved-window-test", home, settings }),
-+          ),
-+        );
-+        const first = yield* service.readSummary(WINDOW);
-+        yield* Effect.promise(() =>
-+          NodeFSP.rm(NodePath.join(home, "claude", "projects"), { recursive: true }),
-+        );
- 
--      const reached = yield* service.readSummary(WINDOW);
--      assert.deepStrictEqual(reached.buckets, first.buckets);
--      assert.strictEqual(reached.sources[0]?.status, "ok");
-+        const reached = yield* service.readSummary(WINDOW);
-+        assert.deepStrictEqual(reached.buckets, first.buckets);
-+        assert.strictEqual(reached.sources[0]?.status, "ok");
- 
--      const later = yield* service.readSummary({
--        timeZone: "UTC",
--        sinceDay: UsageDay.make("2026-08-10"),
--        untilDay: UsageDay.make("2026-08-12"),
--      });
--      assert.deepStrictEqual(later.buckets, []);
--      assert.strictEqual(later.sources[0]?.status, "missing");
--      assert.strictEqual(later.sources[0]?.scannedFiles, 0);
--    }),
-+        const later = yield* service.readSummary({
-+          timeZone: "UTC",
-+          sinceDay: UsageDay.make("2026-08-10"),
-+          untilDay: UsageDay.make("2026-08-12"),
-+        });
-+        assert.deepStrictEqual(later.buckets, []);
-+        assert.strictEqual(later.sources[0]?.status, "missing");
-+        assert.strictEqual(later.sources[0]?.scannedFiles, 0);
-+        assert.strictEqual(later.sources[0]?.distinctSessions, 0);
-+      }),
-   );
- 
-   it.effect("does not share an in-flight scan after custom prices change", () =>
 diff --git a/apps/server/src/usage/UsageService.ts b/apps/server/src/usage/UsageService.ts
-index 99582cf392dab901a7f69ca806f72bcae14d291e..8c1261c2882698613bd95aeb230f5125d83bf165 100644
+index 845cbdf4ccd6ff94376c867f7c999fffaef3f113..c51eebc69aa59fd7c07f8f1e705b7cc6ca75ddf6 100644
 --- a/apps/server/src/usage/UsageService.ts
 +++ b/apps/server/src/usage/UsageService.ts
-@@ -26,6 +26,8 @@ import * as FileSystem from "effect/FileSystem";
+@@ -28,6 +28,8 @@ import * as FileSystem from "effect/FileSystem";
  import * as Layer from "effect/Layer";
  import * as Option from "effect/Option";
  import * as Path from "effect/Path";
@@ -675,25 +559,25 @@ index 99582cf392dab901a7f69ca806f72bcae14d291e..8c1261c2882698613bd95aeb230f5125
  import * as Schema from "effect/Schema";
  import * as Semaphore from "effect/Semaphore";
  import { HttpClient, HttpClientResponse } from "effect/http";
-@@ -70,6 +72,7 @@ import {
+@@ -76,6 +78,7 @@ import {
+   LEGACY_SCAN_CACHE_FILE_NAMES,
    makeScanCacheWriter,
-   pruneScanCache,
    SCAN_CACHE_FILE_NAME,
 +  isScanCacheTooLargeError,
    type CachedFile,
    type ScanCache,
  } from "./usageScanCache.ts";
-@@ -88,6 +91,7 @@ const MTIME_SLACK_MS = 36 * 60 * 60 * 1000;
+@@ -94,6 +97,7 @@ const MTIME_SLACK_MS = 36 * 60 * 60 * 1000;
  const MAX_HOURLY_WINDOW_MS = 24 * 60 * 60 * 1000;
  
  const STALE_TEMP_DIRECTORY_MS = 60 * 60 * 1000;
 +const SCAN_YIELD_ITEMS = 1_000;
  
  const TRANSCRIPT_READ_CONCURRENCY = 4;
- 
-@@ -126,6 +130,14 @@ const RatesCacheFile = Schema.Struct({
- const decodeRatesCache = Schema.decodeUnknownEffect(Schema.fromJsonString(RatesCacheFile));
- const encodeRatesCache = Schema.encodeEffect(Schema.fromJsonString(RatesCacheFile));
+ const TRANSCRIPT_DIR_CONCURRENCY = 4;
+@@ -159,6 +163,14 @@ const encodePersistedSummaryCache = Schema.encodeEffect(
+   Schema.fromJsonString(PersistedSummaryCacheFile),
+ );
  
 +// Node refuses these for the file's length, not the disk, so a later start cannot load it either.
 +const isTooLongToRead = (
@@ -706,9 +590,9 @@ index 99582cf392dab901a7f69ca806f72bcae14d291e..8c1261c2882698613bd95aeb230f5125
  const ScanCacheJson = Schema.fromJsonString(Schema.Unknown);
  const decodeScanCacheFile = Schema.decodeUnknownEffect(ScanCacheJson);
  const encodeUsageRecordKey = Schema.encodeSync(ScanCacheJson);
-@@ -219,6 +231,10 @@ export const make = Effect.gen(function* () {
-     coveredSince.set(coverageKey(source), windowStartMs);
-     cacheDirty = true;
+@@ -452,6 +464,10 @@ export const make = Effect.gen(function* () {
+     }
+     return newest;
    };
 +  // The saved cache may hold the only copy of deleted transcripts' usage, so a read failure
 +  // that says nothing about its content, or a save the loader could not read back, keeps it
@@ -717,10 +601,11 @@ index 99582cf392dab901a7f69ca806f72bcae14d291e..8c1261c2882698613bd95aeb230f5125
    const isWithinDirectory = (filePath: string, dir: string) => {
      const relative = path.relative(dir, filePath);
      return relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
-@@ -532,19 +548,72 @@ export const make = Effect.gen(function* () {
-     return { dirs, pending };
+@@ -846,19 +862,72 @@ export const make = Effect.gen(function* () {
    });
  
+   let scanCacheLoaded = false;
++
 +  const stopSavingScanCache = Effect.fn("UsageService.stopSavingScanCache")(function* (
 +    error: PlatformError.PlatformError,
 +  ) {
@@ -754,7 +639,6 @@ index 99582cf392dab901a7f69ca806f72bcae14d291e..8c1261c2882698613bd95aeb230f5125
 +    },
 +    Effect.catchTags({ PlatformError: stopSavingScanCache }),
 +  );
-+
    // Share first loads so concurrent readers cannot scan against a still-empty cache.
    const ensureScanCacheLoaded = yield* Effect.cached(
      Effect.gen(function* () {
@@ -793,8 +677,8 @@ index 99582cf392dab901a7f69ca806f72bcae14d291e..8c1261c2882698613bd95aeb230f5125
 +        );
          cacheDirty = document !== null;
        }
-       if (document === null) return;
-@@ -570,13 +639,10 @@ export const make = Effect.gen(function* () {
+       if (document === null) {
+@@ -1050,13 +1119,10 @@ export const make = Effect.gen(function* () {
    // Serialize writes so concurrently finished window scans cannot overwrite newer snapshots.
    const persistLock = yield* Semaphore.make(1);
  
@@ -809,16 +693,16 @@ index 99582cf392dab901a7f69ca806f72bcae14d291e..8c1261c2882698613bd95aeb230f5125
      const tempPrefixes = [SCAN_CACHE_FILE_NAME, ...LEGACY_SCAN_CACHE_FILE_NAMES].map(
        (fileName) => `${fileName}.`,
      );
-@@ -598,7 +664,7 @@ export const make = Effect.gen(function* () {
+@@ -1078,7 +1144,7 @@ export const make = Effect.gen(function* () {
  
    // Clear dirty before encoding to retain concurrent changes; restore it on failure for retry.
    const persistCaches = Effect.gen(function* () {
 -    if (cacheDirty) {
 +    if (cacheDirty && !scanCacheFrozen) {
        cacheDirty = false;
+       const snapshotFileCacheVersion = fileCacheVersion;
        yield* Effect.sync(() =>
-         writeScanCache(fileCache, {
-@@ -614,9 +680,15 @@ export const make = Effect.gen(function* () {
+@@ -1100,9 +1166,15 @@ export const make = Effect.gen(function* () {
              return removeSupersededCacheFiles;
            }),
          ),
@@ -836,61 +720,76 @@ index 99582cf392dab901a7f69ca806f72bcae14d291e..8c1261c2882698613bd95aeb230f5125
            }),
          ),
        );
-@@ -1020,11 +1092,18 @@ export const make = Effect.gen(function* () {
+@@ -1794,17 +1866,24 @@ export const make = Effect.gen(function* () {
          return within;
        };
      };
--    const filesByDir = scannedDirs.map(({ provider, dir, files }) => {
+-
+     interface DirFileEntry extends ScannedFile {
+       readonly preFiltered: boolean;
+     }
+ 
+-    const filesByDir: DirFileEntry[][] = scannedDirs.map(({ provider, dir, files }) => {
 +    let itemsUntilYield = SCAN_YIELD_ITEMS;
-+    const filesByDir = [];
++    const filesByDir: DirFileEntry[][] = [];
 +    for (const { provider, dir, files } of scannedDirs) {
-       const retainedFiles = [...(files ?? [])];
-       const livePaths = new Set(retainedFiles.map((file) => file.path));
-       const isRetained = withinDir(dir);
-       for (const [filePath, entry] of fileCache) {
-+        itemsUntilYield -= 1;
-+        if (itemsUntilYield === 0) {
-+          itemsUntilYield = SCAN_YIELD_ITEMS;
-+          yield* Effect.yieldNow;
-+        }
-         if (
-           entry.provider !== provider ||
-           entry.mtimeMs < retainedSinceMs ||
-@@ -1041,17 +1120,19 @@ export const make = Effect.gen(function* () {
-           malformedRecords: entry.malformedRecords,
-         });
+       const retainedFiles: ScannedFile[] = [...(files ?? [])];
+       if (transcriptFormats.has(provider)) {
+         const livePaths = new Set(retainedFiles.map((file) => file.path));
+         const isRetained = withinDir(dir);
+-        for (const [filePath, entry] of fileCache) {
++        const cachedEntries = [...fileCache.entries()];
++        for (const [filePath, entry] of cachedEntries) {
++          itemsUntilYield -= 1;
++          if (itemsUntilYield === 0) {
++            itemsUntilYield = SCAN_YIELD_ITEMS;
++            yield* Effect.yieldNow;
++          }
+           if (
+             entry.provider !== provider ||
+             entry.mtimeMs < retainedSinceMs ||
+@@ -1858,8 +1937,8 @@ export const make = Effect.gen(function* () {
+           kept.push({ ...file, records, malformedRecords, preFiltered: true });
+         }
        }
--      return retainedFiles.flatMap((file) => {
--        // A keyed copy outside the window still claims its key, so a later copy is not counted.
--        const records = file.records.filter(
--          (record) => record.dedupeKey !== null || inWindow(record.timestampMs),
--        );
--        const malformedRecords = file.malformedRecords.filter(inWindow);
--        return records.length === 0 && malformedRecords.length === 0
--          ? []
--          : [{ ...file, records, malformedRecords }];
--      });
+-      return kept;
 -    });
-+      filesByDir.push(
-+        retainedFiles.flatMap((file) => {
-+          // A keyed copy outside the window still claims its key, so a later copy is not counted.
-+          const records = file.records.filter(
-+            (record) => record.dedupeKey !== null || inWindow(record.timestampMs),
-+          );
-+          const malformedRecords = file.malformedRecords.filter(inWindow);
-+          return records.length === 0 && malformedRecords.length === 0
-+            ? []
-+            : [{ ...file, records, malformedRecords }];
-+        }),
-+      );
++      filesByDir.push(kept);
 +    }
      // Usage two transcripts share counts in the first one, so saved files take the order an exact
      // scan reads them in: walked files in walk order, then the directory's deleted files.
      for (const { provider, dir, walked } of fromMemory ? [] : scannedDirs) {
-@@ -1181,6 +1262,11 @@ export const make = Effect.gen(function* () {
+@@ -1995,6 +2074,7 @@ export const make = Effect.gen(function* () {
+ 
+     const allFiles: DirFileEntry[] = [];
+     const activeCachedFiles = new Map<DirFileEntry, CachedFile>();
++    const isolatedCachedFiles = new Set<CachedFile>();
+     const seenCachedFiles = new Set<CachedFile>();
+     const duplicateCachedFiles = new Set<CachedFile>();
+     const externalCollisions = new Set<string>();
+@@ -2017,6 +2097,9 @@ export const make = Effect.gen(function* () {
+             : undefined;
+         if (activeCached !== undefined) {
+           activeCachedFiles.set(file, activeCached);
++          if (isDaily && isIsolatedCachedFile(activeCached)) {
++            isolatedCachedFiles.add(activeCached);
++          }
+           if (seenCachedFiles.has(activeCached)) duplicateCachedFiles.add(activeCached);
+           else seenCachedFiles.add(activeCached);
+         } else {
+@@ -2102,7 +2185,7 @@ export const make = Effect.gen(function* () {
+         const canUseRollup =
+           isDaily &&
+           cached !== undefined &&
+-          isIsolatedCachedFile(cached) &&
++          isolatedCachedFiles.has(cached) &&
+           !duplicateCachedFiles.has(cached) &&
+           (externalCollisions.size === 0 ||
+             !getFileMeta(cached).uniqueDedupeKeys.some((key) => externalCollisions.has(key))) &&
+@@ -2157,6 +2240,11 @@ export const make = Effect.gen(function* () {
          scannedFiles += 1;
          const eventOccurrences = new Map<string, number>();
-         for (const rawRecord of file.records) {
+         for (const rawRecord of records) {
 +          itemsUntilYield -= 1;
 +          if (itemsUntilYield === 0) {
 +            itemsUntilYield = SCAN_YIELD_ITEMS;
@@ -900,7 +799,7 @@ index 99582cf392dab901a7f69ca806f72bcae14d291e..8c1261c2882698613bd95aeb230f5125
            let usageRecord = record;
            if (
 diff --git a/apps/server/src/usage/usageScanCache.test.ts b/apps/server/src/usage/usageScanCache.test.ts
-index 25ee37b6935ae6683156d532e26320be467a2c5c..f71db2cb43f4c848feaf57632645d2989e50601f 100644
+index 3c62ca1f218add7db42ddccc88f9f937151319c0..4799743a17b4886433a0be53c269b957c05d0298 100644
 --- a/apps/server/src/usage/usageScanCache.test.ts
 +++ b/apps/server/src/usage/usageScanCache.test.ts
 @@ -1,7 +1,15 @@
@@ -920,7 +819,7 @@ index 25ee37b6935ae6683156d532e26320be467a2c5c..f71db2cb43f4c848feaf57632645d298
    makeScanCacheWriter,
    type CachedFile,
    type ScanCache,
-@@ -398,6 +406,32 @@ describe("scan cache round trip", () => {
+@@ -347,6 +355,32 @@ describe("scan cache round trip", () => {
      expect(document.sources).toEqual(sources);
    });
  
@@ -954,7 +853,7 @@ index 25ee37b6935ae6683156d532e26320be467a2c5c..f71db2cb43f4c848feaf57632645d298
      expect(decodeScanCache(null, TEST_FORMAT_MAP).size).toBe(0);
      expect(decodeScanCache("nonsense", TEST_FORMAT_MAP).size).toBe(0);
 diff --git a/apps/server/src/usage/usageScanCache.ts b/apps/server/src/usage/usageScanCache.ts
-index 5f0946b2b5abbc709ee15a8eac9c203e786577f2..99a736f23ce7bfb5b81bc501063ee518fff5ad1e 100644
+index c4806d4bbd9683c9ff4ebff35741ac6ad28834e5..6fa701c935b772b3f90706ee6b38b891bcc730dc 100644
 --- a/apps/server/src/usage/usageScanCache.ts
 +++ b/apps/server/src/usage/usageScanCache.ts
 @@ -1,3 +1,5 @@
@@ -1028,7 +927,7 @@ index 5f0946b2b5abbc709ee15a8eac9c203e786577f2..99a736f23ce7bfb5b81bc501063ee518
    // Snapshot now: the encoding runs later, while the file is written.
    return (cache, extra) => encode([...cache], extra);
 diff --git a/apps/web/src/components/settings/KeybindingsSettings.logic.ts b/apps/web/src/components/settings/KeybindingsSettings.logic.ts
-index 9d4bb2728268148467ea0af8f29bdc49ffa41bcd..0e7d6b2d79566198f28271985a5feaa15a7bda81 100644
+index 525071ba86908073e17493a1a70bcecb6871b15f..b146fcfeb6a82e4b080ee01dc7f71ec95586b7fa 100644
 --- a/apps/web/src/components/settings/KeybindingsSettings.logic.ts
 +++ b/apps/web/src/components/settings/KeybindingsSettings.logic.ts
 @@ -31,7 +31,9 @@ import { METRIC_OPTIONS, WINDOW_OPTIONS } from "../usage/usageShortcuts";
@@ -1200,22 +1099,63 @@ index a8d143fd5e2932e78685cf3aa72cf7d1e3f77888..fbd3fced62cd331cd98b5fd9ccd573e8
                aria-label={gt`Usage period`}
                size="compact"
 diff --git a/apps/web/src/components/usage/usagePagePreferences.test.ts b/apps/web/src/components/usage/usagePagePreferences.test.ts
-index 075076a9b3c52a45673bfb11db385e02c65db2d8..220a71fdb440d37b4e3bf72e0675bd6cc1084913 100644
---- a/apps/web/src/components/usage/usagePagePreferences.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..220a71fdb440d37b4e3bf72e0675bd6cc1084913
+--- /dev/null
 +++ b/apps/web/src/components/usage/usagePagePreferences.test.ts
-@@ -24,6 +24,12 @@ afterEach(() => {
- });
- 
- describe("Usage page preferences", () => {
+@@ -0,0 +1,52 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
++
++import { readUsagePagePreferences, saveUsagePagePreferences } from "./usagePagePreferences";
++
++const key = "t3code:usage-page-preferences:v1";
++let values: Map<string, string>;
++let storage: Pick<Storage, "getItem" | "setItem">;
++
++beforeEach(() => {
++  values = new Map();
++  storage = {
++    getItem: (key) => values.get(key) ?? null,
++    setItem: (key, value) => {
++      values.set(key, value);
++    },
++  };
++  vi.stubGlobal("window", { localStorage: storage });
++  vi.spyOn(console, "error").mockImplementation(() => {});
++});
++
++afterEach(() => {
++  vi.restoreAllMocks();
++  vi.unstubAllGlobals();
++});
++
++describe("Usage page preferences", () => {
 +  it("round-trips the all-time range with provider preferences", () => {
 +    const preferences = { metric: "cost", windowDays: "all", hiddenProviders: ["codex"] } as const;
 +    saveUsagePagePreferences(preferences);
 +    expect(readUsagePagePreferences()).toEqual(preferences);
 +  });
 +
-   it("round-trips hidden providers and reads older saves without them", () => {
-     saveUsagePagePreferences({ metric: "cost", windowDays: 7, hiddenProviders: ["codex"] });
-     expect(readUsagePagePreferences().hiddenProviders).toEqual(["codex"]);
++  it("round-trips hidden providers and reads older saves without them", () => {
++    saveUsagePagePreferences({ metric: "cost", windowDays: 7, hiddenProviders: ["codex"] });
++    expect(readUsagePagePreferences().hiddenProviders).toEqual(["codex"]);
++
++    values.set(key, '{"metric":"tokens","windowDays":30}');
++    expect(readUsagePagePreferences()).toEqual({ metric: "tokens", windowDays: 30 });
++  });
++
++  // regression: #10189 an invalid saved usage selection was never replaced
++  it.each([
++    "not-json",
++    '{"metric":"unknown","windowDays":7}',
++    '{"metric":"cost","windowDays":365}',
++  ])("replaces invalid preferences on the next save: %s", (value) => {
++    values.set(key, value);
++    expect(readUsagePagePreferences()).toEqual({ metric: "limits", windowDays: 30 });
++    saveUsagePagePreferences({ metric: "tokens", windowDays: 7 });
++    expect(readUsagePagePreferences()).toEqual({ metric: "tokens", windowDays: 7 });
++  });
++});
 diff --git a/apps/web/src/components/usage/usagePagePreferences.ts b/apps/web/src/components/usage/usagePagePreferences.ts
 index 1aeaefc43da12b6834fd5c7c89c14d238d0a2878..98bb7e393b33f2d0111cbae92d5a77e53798e23e 100644
 --- a/apps/web/src/components/usage/usagePagePreferences.ts
@@ -1359,10 +1299,10 @@ index f8c04e3ac10b4fccdda7ec40ef59c4c3e970e5be..c8d4dd15dc0929495c81da8afd71a608
  - **Custom data directories**: Honors `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `GROK_HOME`, `PI_CODING_AGENT_DIR` / `PI_CODING_AGENT_SESSION_DIR`, `OPENCODE_DATA_DIR`, `ANTIGRAVITY_DATA_DIR`, and `XDG_DATA_HOME` (Muse). Use absolute or `~/` paths. Set `T3CODE_HOST_ID` to pin a container's host identity.
  - **Exclusions**: Codex and Claude Code 2.0.63+ text-generation runs (titles, commits, PR text, review guides) are not included.
 diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
-index e9b5ed781ba4566360c79cfb0d3aa26d24247ca2..57dd21b988566cdd1700fbb617328ae58c900c26 100644
+index c6aeec41acbcb14fcbcc5e6be52691f01ce957ef..bc7a88ecc6efe091eaffc2762a226e6411403495 100644
 --- a/packages/contracts/src/settings.ts
 +++ b/packages/contracts/src/settings.ts
-@@ -1676,7 +1676,7 @@ export const ServerSettings = Schema.Struct({
+@@ -1678,7 +1678,7 @@ export const ServerSettings = Schema.Struct({
    ),
  
    usageHistoryRetentionDays: UsageHistoryRetentionDays.pipe(

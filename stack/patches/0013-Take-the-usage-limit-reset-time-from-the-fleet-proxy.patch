@@ -85,23 +85,23 @@ Tests:
 
 Model/harness: port to 965ddc1d6c: Claude Opus 5.5 / Claude Code.
 ---
- .../Adapters/ClaudeAdapterV2.test.ts          | 172 ++++++++++
+ .../Adapters/ClaudeAdapterV2.test.ts          | 245 ++++++++++++++
  .../Adapters/ClaudeAdapterV2.ts               |  50 ++-
  .../src/provider/Drivers/ClaudeDriver.ts      |   1 +
  .../src/provider/Drivers/ClaudeSkills.ts      |  29 +-
  .../provider/fleetProxyLimits.fixture.json    | 207 ++++++++++++
  .../src/provider/fleetProxyLimits.test.ts     | 306 ++++++++++++++++++
  apps/server/src/provider/fleetProxyLimits.ts  | 238 ++++++++++++++
- 7 files changed, 989 insertions(+), 14 deletions(-)
+ 7 files changed, 1062 insertions(+), 14 deletions(-)
  create mode 100644 apps/server/src/provider/fleetProxyLimits.fixture.json
  create mode 100644 apps/server/src/provider/fleetProxyLimits.test.ts
  create mode 100644 apps/server/src/provider/fleetProxyLimits.ts
 
 diff --git a/apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts b/apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts
-index ccec2ea86693f870403e632cc91aa8edc0a4ead2..e5ff8fd8c8d19a20098e623b7258bbf54bdc1c2b 100644
+index 2cf602634bc12c317ecd0bcbdd636f1c2cc3a83d..74abc0b839b6ba89574a3cd8bef7ce354fc67457 100644
 --- a/apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts
 +++ b/apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.test.ts
-@@ -79,6 +79,7 @@ import * as Scope from "effect/Scope";
+@@ -73,6 +73,7 @@ import * as Scope from "effect/Scope";
  import * as Stream from "effect/Stream";
  import * as TestClock from "effect/testing/TestClock";
  import { Tool } from "effect/ai";
@@ -109,15 +109,15 @@ index ccec2ea86693f870403e632cc91aa8edc0a4ead2..e5ff8fd8c8d19a20098e623b7258bbf5
  import { formatClaudeResumeCompactionQuestion } from "@t3tools/shared/claudeCompaction";
  import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
  import * as HostProcess from "@t3tools/shared/HostProcess";
-@@ -114,6 +115,7 @@ import {
-   resolveClaudeModelSettingsKey,
- } from "../../provider/ClaudeCodeModelRoutes.ts";
+@@ -102,6 +103,7 @@ import {
+   withClaudeCodeModelRoutes,
+ } from "../../provider/ClaudeModelCatalog.ts";
  import { resolveProviderCatalog } from "../../provider/ModelManifest.ts";
 +import fleetLimitsSample from "../../provider/fleetProxyLimits.fixture.json" with { type: "json" };
  import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
- import { AGENT_FEEDBACK_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
  import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
-@@ -4126,6 +4128,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
+ import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+@@ -3435,6 +3437,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
      readonly offer?: (message: SDKUserMessage) => Effect.Effect<void>;
      readonly promptSuggestions?: boolean;
      readonly routeModelCatalog?: ClaudeAdapterV2.ClaudeAdapterV2Options["routeModelCatalog"];
@@ -125,7 +125,7 @@ index ccec2ea86693f870403e632cc91aa8edc0a4ead2..e5ff8fd8c8d19a20098e623b7258bbf5
    }) =>
      Effect.gen(function* () {
        const fileSystem = yield* FileSystem.FileSystem;
-@@ -4192,6 +4195,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
+@@ -3501,6 +3504,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
          idAllocator,
          ...(options?.onSessionInit ? { onSessionInit: options.onSessionInit } : {}),
          ...(options?.routeModelCatalog ? { routeModelCatalog: options.routeModelCatalog } : {}),
@@ -135,7 +135,7 @@ index ccec2ea86693f870403e632cc91aa8edc0a4ead2..e5ff8fd8c8d19a20098e623b7258bbf5
          continuationRequests: {
            offer: (request) =>
              Effect.sync(() => {
-@@ -11593,6 +11599,172 @@ describe("ClaudeAdapterV2 background wake turns", () => {
+@@ -8796,6 +8802,245 @@ describe("ClaudeAdapterV2 background wake turns", () => {
      ),
    );
  
@@ -305,11 +305,84 @@ index ccec2ea86693f870403e632cc91aa8edc0a4ead2..e5ff8fd8c8d19a20098e623b7258bbf5
 +    ),
 +  );
 +
-   it.effect("keeps the measured context when a usage limit ends the turn", () =>
-     Effect.gen(function* () {
-       const harness = yield* makeWakeHarness;
++  it.effect("keeps the measured context when a usage limit ends the turn", () =>
++    Effect.gen(function* () {
++      const harness = yield* makeWakeHarness;
++      yield* harness.runtime.startTurn(
++        makeClaudeTestTurnInput({
++          threadId: harness.threadId,
++          providerThread: harness.providerThread,
++          now: yield* DateTime.now,
++          attemptId: RunAttemptId.make("attempt-limit-context"),
++          text: "Continue.",
++          attachments: [],
++        }),
++      );
++      yield* Queue.offer(
++        harness.sdkMessages,
++        makeAssistantTextFrame({ uuid: "00000000-0000-4000-8000-000000000660", text: "Working." }),
++      );
++      // The CLI answers a 429 with a locally generated frame that reports no usage.
++      yield* Queue.offer(
++        harness.sdkMessages,
++        claudeSdkFrame({
++          type: "assistant",
++          message: {
++            model: "<synthetic>",
++            id: "00000000-0000-4000-8000-000000000661",
++            type: "message",
++            role: "assistant",
++            content: [{ type: "text", text: "You've hit your session limit" }],
++            stop_reason: "stop_sequence",
++            stop_sequence: "",
++            usage: {
++              input_tokens: 0,
++              output_tokens: 0,
++              cache_creation_input_tokens: 0,
++              cache_read_input_tokens: 0,
++            },
++          },
++          parent_tool_use_id: null,
++          error: "rate_limit",
++          uuid: "00000000-0000-4000-8000-000000000661",
++          session_id: WAKE_NATIVE_SESSION,
++        }),
++      );
++      yield* Queue.offer(
++        harness.sdkMessages,
++        makeResultFrame({
++          uuid: "00000000-0000-4000-8000-000000000662",
++          result: "You've hit your session limit",
++          terminalReason: "api_error",
++          isError: true,
++          apiErrorStatus: 429,
++        }),
++      );
++      const terminal = yield* Queue.take(harness.terminalReceipts);
++      assert.equal(terminal.status, "failed");
++      const reportedContext = harness.events.flatMap((event) =>
++        event.type === "provider_turn.updated" && event.providerTurn.tokenUsage
++          ? [event.providerTurn.tokenUsage.usedTokens]
++          : [],
++      );
++      assert.deepEqual(reportedContext, [2]);
++    }).pipe(
++      Effect.provide(
++        Layer.mergeAll(
++          IdAllocator.layer,
++          McpProviderSessions.layer,
++          NodeServices.layer,
++          NodeCrypto.layer,
++        ),
++      ),
++    ),
++  );
++
+   const usageStreamFrame = (event: unknown, parentToolUseId: string | null = null) =>
+     claudeSdkFrame({
+       type: "stream_event",
 diff --git a/apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts b/apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts
-index 9ca2ce67cbaa76d6ae5c3ed7bd07810e0d87647a..5d7c2aea3a2448885f5aa9aa77b94d898e210f68 100644
+index 4633a924ae904f80829246d0558e1f62531aff4d..872d628c8da6eb5636e3c8076366594e95b2a681 100644
 --- a/apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts
 +++ b/apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts
 @@ -40,6 +40,7 @@ import {
@@ -328,7 +401,7 @@ index 9ca2ce67cbaa76d6ae5c3ed7bd07810e0d87647a..5d7c2aea3a2448885f5aa9aa77b94d89
  
  import { resolveAttachmentPath } from "../../attachmentStore.ts";
  import { snapshotMcpApp } from "../../mcpApps/McpAppSnapshot.ts";
-@@ -6378,6 +6380,7 @@ export interface ClaudeAdapterV2Options {
+@@ -6489,6 +6491,7 @@ export interface ClaudeAdapterV2Options {
      cwd: string | null,
      launchSettings?: ClaudeSdkSettings,
    ) => Effect.Effect<ClaudeModelCatalog>;
@@ -336,7 +409,7 @@ index 9ca2ce67cbaa76d6ae5c3ed7bd07810e0d87647a..5d7c2aea3a2448885f5aa9aa77b94d89
    readonly continuationRequests?: {
      readonly offer: (
        request: ProviderContinuationRequests.ProviderContinuationRequest,
-@@ -13395,15 +13398,39 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
+@@ -13521,15 +13524,39 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                resetTimes.length > 0 && resetTimes.every((time) => time !== null)
                  ? resetTimes.reduce((latest, time) => (time! > latest ? time! : latest), "")
                  : null;
@@ -384,7 +457,7 @@ index 9ca2ce67cbaa76d6ae5c3ed7bd07810e0d87647a..5d7c2aea3a2448885f5aa9aa77b94d89
              // Claude answers a steer it has not read yet as the next native turn, which echoes
              // the steer. A result without echoes cannot prove that turn will come.
              if (
-@@ -16559,7 +16586,12 @@ export const createClaudeAdapterV2 = Effect.fn("ClaudeAdapterV2Driver.create")(
+@@ -16714,7 +16741,12 @@ export const createClaudeAdapterV2 = Effect.fn("ClaudeAdapterV2Driver.create")(
      input: ProviderAdapterDriverCreateInput<ClaudeSettings>,
      hooks: Pick<
        ClaudeAdapterV2Options,

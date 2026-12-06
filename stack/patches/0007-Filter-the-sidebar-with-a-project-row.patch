@@ -157,10 +157,9 @@ Port to a86306b39d: Sidebar.tsx conflicted only in imports: upstream ccecc0ab89 
 Port to cba2f06bc7: upstream bce7294f7b (#48707) moved the row status helpers to client-runtime's thread status, so resolveSidebarThreadTopStatus takes ThreadListStatusInput and resolveThreadListRowStatus and the row recedes through shouldRecedeThreadListRow. Project badges filter through filterVisibleThreadListThreads with scopedEnvironmentIds. The row partition now comes from upstream's partitionThreadList, whose snooze and settlement environment lookup equals resolveSidebarThreadShelfState (kept for the badges), so the manual partition loop goes. The combobox helper imports go and the test imports follow. SidebarThreadHeader.tsx imports FolderPlusIcon beside upstream's HistoryIcon.
 ---
  .../web/src/components/ProjectComboboxRow.tsx |  18 -
- .../components/Sidebar.drag.browser.test.tsx  |   4 +-
- apps/web/src/components/Sidebar.logic.test.ts | 398 ++++++++-
+ apps/web/src/components/Sidebar.logic.test.ts | 408 ++++++++-
  apps/web/src/components/Sidebar.logic.ts      | 388 ++++++++-
- apps/web/src/components/Sidebar.tsx           | 586 +++++--------
+ apps/web/src/components/Sidebar.tsx           | 599 +++++--------
  .../components/settings/LabsSettingsPanel.tsx |  59 +-
  .../ProjectManualOrderList.browser.test.tsx   |  67 ++
  .../settings/ProjectManualOrderList.tsx       | 130 +++
@@ -174,13 +173,14 @@ Port to cba2f06bc7: upstream bce7294f7b (#48707) moved the row status helpers to
  .../web/src/hooks/useSidebarProjectRowData.ts | 156 ++++
  apps/web/src/shortcutModifierState.ts         | 103 ++-
  apps/web/src/sidebarEnvironmentScope.ts       |   6 +
+ apps/web/src/sidebarProjectGrouping.ts        |   2 +-
  apps/web/src/sidebarProjectRow.test.ts        | 796 ++++++++++++++++++
  apps/web/src/sidebarProjectRow.ts             | 459 ++++++++++
- apps/web/src/uiStateStore.test.ts             | 260 +++++-
+ apps/web/src/uiStateStore.test.ts             | 243 +++++-
  apps/web/src/uiStateStore.ts                  | 223 ++++-
  docs/user/thread-sidebar.md                   |  13 +
  .../add-project-tab-reaches-submit.e2e.ts     |   3 +-
- 24 files changed, 4871 insertions(+), 627 deletions(-)
+ 24 files changed, 4904 insertions(+), 598 deletions(-)
  delete mode 100644 apps/web/src/components/ProjectComboboxRow.tsx
  create mode 100644 apps/web/src/components/settings/ProjectManualOrderList.browser.test.tsx
  create mode 100644 apps/web/src/components/settings/ProjectManualOrderList.tsx
@@ -216,47 +216,23 @@ index 0ecc4ece2d0c22889694e468f5221a92d4b279aa..00000000000000000000000000000000
 -    </span>
 -  );
 -}
-diff --git a/apps/web/src/components/Sidebar.drag.browser.test.tsx b/apps/web/src/components/Sidebar.drag.browser.test.tsx
-index 7f6c613703cf9cd2b3b4d8c5c115db287c75da94..8954558dc088ad54143ae20e1c22560243d09849 100644
---- a/apps/web/src/components/Sidebar.drag.browser.test.tsx
-+++ b/apps/web/src/components/Sidebar.drag.browser.test.tsx
-@@ -51,7 +51,9 @@ it("shows the titled preview inside and outside search results from a collapsed
-     // AppRoot brings its own router.
-     router: false,
-   });
--  const folder = page.getByRole("button", { name: /^render/ });
-+  const folder = page
-+    .getByTestId("sidebar-project-folder")
-+    .getByRole("button", { name: /^render/ });
-   await expect.element(folder).toHaveAttribute("aria-expanded", "true");
-   // A removed row fades out as a clone without its test id, so match the live row only.
-   const secondRow = page.getByTestId("sidebar-row-folder").filter({ hasText: second.title });
 diff --git a/apps/web/src/components/Sidebar.logic.test.ts b/apps/web/src/components/Sidebar.logic.test.ts
-index 06f96510675145d28d9edebc0a80410cd60f1a49..9b707b45718d8e9fc6737f401df6fe5922f518e0 100644
+index 9d1da5599a434708a0ce438d06a9b88ec33ffc12..7c7145fe23654d623253748f84f7d9a35b900577 100644
 --- a/apps/web/src/components/Sidebar.logic.test.ts
 +++ b/apps/web/src/components/Sidebar.logic.test.ts
-@@ -3,17 +3,15 @@ import { threadKey } from "@t3tools/client-runtime/state/entities";
+@@ -2,8 +2,8 @@ import { presentThreadShell } from "@t3tools/client-runtime/state/models";
+ import { threadKey } from "@t3tools/client-runtime/state/entities";
  import { isThreadWorking as isSidebarThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
  import * as DateTime from "effect/DateTime";
- import { deriveActiveWorkStartedAt } from "../session-logic.ts";
 -import { describe, expect, it } from "vite-plus/test";
-+import { describe, expect, it, vi } from "vite-plus/test";
- import * as Cause from "effect/Cause";
 -import { AsyncResult } from "effect/reactivity";
++import { describe, expect, it, vi } from "vite-plus/test";
 +import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
  import {
    hasUnseenCompletion,
    resolveThreadListStatus,
-   shouldRecedeThreadListRow,
- } from "@t3tools/client-runtime/state/thread-status";
- import {
--  ADD_PROJECT_SCOPE_ITEM_VALUE,
--  filterSidebarProjectScopeItems,
-   shouldCreateNewThreadInCurrentProject,
-   resolveScopedNewThreadProjectRef,
-   deleteSelectedThreadEntries,
-@@ -21,6 +19,12 @@ import {
-   orderItemsByPreferredIds,
+@@ -16,6 +16,12 @@ import {
+   getFallbackThreadIdAfterDelete,
    pinOrderKeyBetween,
    resolveSidebarSweepKeys,
 +  resolveSidebarThreadTopStatus,
@@ -266,12 +242,12 @@ index 06f96510675145d28d9edebc0a80410cd60f1a49..9b707b45718d8e9fc6737f401df6fe59
 +  sameSidebarProjectBadges,
 +  sameSidebarProjectBadgeThreads,
    resolveThreadStatusPill,
-   resolveWindowTitleThreadStatus,
-   resolveWorkingStartedAt,
-@@ -48,7 +52,14 @@ import {
+   sortInboxThreadsByReturn,
+   resolveSidebarDropTarget,
+@@ -36,7 +42,14 @@ import {
+   sortActiveThreadsByOrderKey,
    sortPinnedThreadsByOrderKey,
  } from "@t3tools/client-runtime/state/thread-sort";
- import { resolveProjectExpanded } from "../uiStateStore";
 -import { EnvironmentId, ProjectId, ProviderInstanceId, RunId, ThreadId } from "@t3tools/contracts";
 +import {
 +  EnvironmentId,
@@ -282,18 +258,37 @@ index 06f96510675145d28d9edebc0a80410cd60f1a49..9b707b45718d8e9fc6737f401df6fe59
 +  ThreadId,
 +} from "@t3tools/contracts";
  
- import {
-   DEFAULT_INTERACTION_MODE,
-@@ -1822,21 +1833,368 @@ describe("resolveScopedNewThreadProjectRef", () => {
+ import { DEFAULT_INTERACTION_MODE, DEFAULT_RUNTIME_MODE, type Thread } from "../types";
+ import { makeThreadFixture, type ThreadFixtureOverrides } from "../test-fixtures";
+@@ -968,4 +981,393 @@ describe("resolveScopedNewThreadProjectRef", () => {
+       }),
+     ).toBe(remote);
    });
- });
- 
--describe("filterSidebarProjectScopeItems", () => {
--  it("hides Add project and All projects while searching", () => {
--    const items = [
--      { value: ADD_PROJECT_SCOPE_ITEM_VALUE, label: "Add project" },
--      { value: "all", label: "All projects" },
--      { value: "p1", label: "project" },
++  it("leaves Shift+click, no scope and several scoped projects to the existing rule", () => {
++    expect(
++      resolveScopedNewThreadProjectRef({
++        shiftKey: true,
++        scopedProjectGroups: [api],
++        viewed: viewedWeb,
++      }),
++    ).toBeNull();
++    expect(
++      resolveScopedNewThreadProjectRef({
++        shiftKey: false,
++        scopedProjectGroups: [],
++        viewed: viewedWeb,
++      }),
++    ).toBeNull();
++    expect(
++      resolveScopedNewThreadProjectRef({
++        shiftKey: false,
++        scopedProjectGroups: [api, web],
++        viewed: viewedWeb,
++      }),
++    ).toBeNull();
++  });
++});
++
 +describe("sidebar project thread badges", () => {
 +  const now = "2026-03-09T10:10:00.000Z";
 +  const visited = "2026-03-09T10:04:00.000Z";
@@ -505,16 +500,7 @@ index 06f96510675145d28d9edebc0a80410cd60f1a49..9b707b45718d8e9fc6737f401df6fe59
 +      { ...baseThread(), environmentId: remoteId },
 +      { ...baseThread(), projectId: ProjectId.make("other"), runtime },
 +      { ...baseThread(), projectId: ProjectId.make("unrelated") },
-     ];
--    const filter = (query: string) =>
--      filterSidebarProjectScopeItems({
--        items,
--        query,
--        matches: (item, q) => item.label.includes(q),
--      }).map((item) => item.value);
--
--    expect(filter("")).toEqual([ADD_PROJECT_SCOPE_ITEM_VALUE, "all", "p1"]);
--    expect(filter("project")).toEqual(["p1"]);
++    ];
 +    const all = buildSidebarProjectBadges(groups, threads, { ...defaults });
 +    expect(all[0]!.counts).toMatchObject({ input: 1, done: 1 });
 +    const local = buildSidebarProjectBadges(groups, threads, {
@@ -666,7 +652,7 @@ index 06f96510675145d28d9edebc0a80410cd60f1a49..9b707b45718d8e9fc6737f401df6fe59
 +      release();
 +      registry.dispose();
 +    }
-   });
++  });
  });
 diff --git a/apps/web/src/components/Sidebar.logic.ts b/apps/web/src/components/Sidebar.logic.ts
 index ce0435b5f174772df4253f3864fc0f3110f06831..7005d2d24c7b2a2f77483cc5bc2b84716870860c 100644
@@ -1103,10 +1089,10 @@ index ce0435b5f174772df4253f3864fc0f3110f06831..7005d2d24c7b2a2f77483cc5bc2b8471
    thread: Pick<SidebarThreadSummary, "latestRun" | "runtime">,
  ): string | null {
 diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
-index 612829c40d1321af30b420fe3b30adff01082961..deb737bc6628a567af67e9c7e97f4959433ad4c6 100644
+index 1e58ac0865bd9f83e33548069750014a31642b4c..98c44d0a65ab239f9518f00b07c7ceae2a2c91f0 100644
 --- a/apps/web/src/components/Sidebar.tsx
 +++ b/apps/web/src/components/Sidebar.tsx
-@@ -73,18 +73,10 @@ import {
+@@ -75,18 +75,10 @@ import {
  } from "@t3tools/contracts";
  import { resolveListedAncestorThreadRef } from "@t3tools/client-runtime/state/threads";
  
@@ -1126,7 +1112,7 @@ index 612829c40d1321af30b420fe3b30adff01082961..deb737bc6628a567af67e9c7e97f4959
    useRef,
    useState,
    useSyncExternalStore,
-@@ -116,26 +108,33 @@ import { useSidebarPendingFileDropStore } from "../sidebarPendingFileDropStore";
+@@ -118,26 +110,33 @@ import { useSidebarPendingFileDropStore } from "../sidebarPendingFileDropStore";
  import { SidebarFolderDrop } from "./sidebar/SidebarFolderDrop";
  import {
    buildProjectGroups,
@@ -1164,7 +1150,7 @@ index 612829c40d1321af30b420fe3b30adff01082961..deb737bc6628a567af67e9c7e97f4959
  import { resolveProjectExpanded, useUiStateStore } from "../uiStateStore";
  import {
    getThreadKeysToDeselectAfterDelete,
-@@ -147,7 +146,6 @@ import {
+@@ -149,7 +148,6 @@ import {
    useThreadActions,
  } from "../hooks/useThreadActions";
  import { useHandleNewThread } from "../hooks/useHandleNewThread";
@@ -1172,7 +1158,7 @@ index 612829c40d1321af30b420fe3b30adff01082961..deb737bc6628a567af67e9c7e97f4959
  import { useProjectPin } from "../hooks/useProjectGroupUpdate";
  import { useSidebarProjectGroups } from "../hooks/useSidebarProjectGroups";
  import { isCommandPaletteOpen, openCommandPalette } from "../commandPaletteBus";
-@@ -193,8 +191,6 @@ import {
+@@ -195,8 +193,6 @@ import {
  import type { SidebarThreadSummary } from "../types";
  import { resolveSidebarRowLayout } from "./sidebar/sidebarRowLayout";
  import { cn } from "~/lib/utils";
@@ -1181,7 +1167,7 @@ index 612829c40d1321af30b420fe3b30adff01082961..deb737bc6628a567af67e9c7e97f4959
  import {
    buildDraftActionMenuItems,
    buildThreadActionMenuItems,
-@@ -209,14 +205,11 @@ import {
+@@ -211,14 +207,11 @@ import {
    buildBulkTitleRegenerationContextMenuItem,
    buildBulkUnpinContextMenuItem,
    deleteSelectedThreadEntries,
@@ -1196,7 +1182,7 @@ index 612829c40d1321af30b420fe3b30adff01082961..deb737bc6628a567af67e9c7e97f4959
    resolveAdjacentThreadId,
    resolveSidebarSweepKeys,
    resolveSidebarDropTarget,
-@@ -248,7 +241,6 @@ import {
+@@ -250,7 +243,6 @@ import {
    snoozeWakeLabel,
    type SnoozePreset,
  } from "./Sidebar.snooze";
@@ -1204,7 +1190,7 @@ index 612829c40d1321af30b420fe3b30adff01082961..deb737bc6628a567af67e9c7e97f4959
  import { deriveProviderEntriesByEnvironment } from "../providerInstances";
  import { useStableCallback } from "../hooks/useStableCallback";
  import {
-@@ -260,25 +252,13 @@ import { stackedThreadToast, toastManager } from "./ui/toast";
+@@ -262,25 +254,13 @@ import { stackedThreadToast, toastManager } from "./ui/toast";
  import { titleRegenerationToast } from "./threadTitleRegenerationToast";
  import { copyThreadReference } from "../lib/copyThreadReference";
  import { threadChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
@@ -1232,7 +1218,7 @@ index 612829c40d1321af30b420fe3b30adff01082961..deb737bc6628a567af67e9c7e97f4959
  import {
    composerDraftHasUserContent,
    DraftId,
-@@ -901,19 +881,6 @@ function useSidebarLookups() {
+@@ -903,19 +883,6 @@ function useSidebarLookups() {
    };
  }
  
@@ -1252,7 +1238,7 @@ index 612829c40d1321af30b420fe3b30adff01082961..deb737bc6628a567af67e9c7e97f4959
  function canOperateThreads(
    threads: ReadonlyArray<Pick<SidebarThreadSummary, "environmentId">>,
    triage = false,
-@@ -960,6 +927,7 @@ function readRouteThreadKey(router: AnyRouter): string | null {
+@@ -962,6 +929,7 @@ function readRouteThreadKey(router: AnyRouter): string | null {
  
  export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReveal }) {
    const gt = useGT();
@@ -1260,7 +1246,7 @@ index 612829c40d1321af30b420fe3b30adff01082961..deb737bc6628a567af67e9c7e97f4959
    const messages = useMessages();
    const {
      projects,
-@@ -1068,17 +1036,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1070,17 +1038,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
    const projectGroupsRef = useRef(projectGroups);
    const persistedProjectScopeKeys = useUiStateStore((store) => store.sidebarProjectScopeKeys);
    const setPersistedProjectScopeKeys = useUiStateStore((store) => store.setSidebarProjectScopeKeys);
@@ -1283,7 +1269,7 @@ index 612829c40d1321af30b420fe3b30adff01082961..deb737bc6628a567af67e9c7e97f4959
    const chosenEnvironmentScope = resolveSidebarEnvironmentScope({
      environments,
      keys: persistedEnvironmentScopeKeys,
-@@ -1089,9 +1057,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1091,9 +1059,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
        : new Set(chosenEnvironmentScope.map((environment) => environment.environmentId));
    const allProjectSnapshotsReady = useAllEnvironmentProjectSnapshotsReady();
    const allProjectConfigsReady = useAtomValue(environmentProjects.projectConfigsReadyAtom);
@@ -1293,7 +1279,7 @@ index 612829c40d1321af30b420fe3b30adff01082961..deb737bc6628a567af67e9c7e97f4959
    // Hold dropped rows until server placement is confirmed; block another pickup from replacing the hold.
    const [optimisticDrop, setOptimisticDrop] = useState<SidebarOptimisticDrop | null>(null);
    const threadSearchInputRef = useRef<HTMLInputElement>(null);
-@@ -1165,29 +1130,40 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1167,29 +1132,40 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      chosenEnvironmentIds,
      { projects, settings: projectGroupingSettings, primaryEnvironmentId },
    );
@@ -1352,10 +1338,10 @@ index 612829c40d1321af30b420fe3b30adff01082961..deb737bc6628a567af67e9c7e97f4959
 -          ),
 -        );
 +  const chosenScopeProjectKeys = sidebarProjectMemberScope(projectGroups, chosenProjectSelection);
-   const threads = useQuietThreadShells();
+   const isSearchingThreads = threadSearchQuery.trim().length > 0;
+   const threads = useQuietThreadShells(isSearchingThreads);
    const promotingDraftThreadKeys = usePromotingDraftThreadKeys();
-   const listedThreads =
-@@ -1238,59 +1214,119 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1240,59 +1216,119 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
          ? threads.find((candidate) => threadShellKey(candidate) === key)
          : undefined,
    });
@@ -1513,7 +1499,7 @@ index 612829c40d1321af30b420fe3b30adff01082961..deb737bc6628a567af67e9c7e97f4959
    };
    const revealActiveRow = useActiveRowReveal(routeReveal, routeRevealKey, routeKeyInPlace);
    const [departingThreadKey, setDepartingThreadKey] = useState<string | null>(null);
-@@ -1300,37 +1336,25 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1302,33 +1338,21 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
    const departRouteThread = (threadKey: string) => setDepartingThreadKey(threadKey);
    const stayOnRouteThread = (threadKey: string) =>
      setDepartingThreadKey((current) => (current === threadKey ? null : current));
@@ -1551,15 +1537,32 @@ index 612829c40d1321af30b420fe3b30adff01082961..deb737bc6628a567af67e9c7e97f4959
 +    ),
 +  );
 +  const scopedProjectRefs = visibleProjectGroups.flatMap((project) => project.memberProjectRefs);
-   const threadSearch = useThreadSearch(
+   const searchEnvironmentLabels =
+     environmentLabelById.size > 1
+       ? Object.fromEntries(
+@@ -1342,13 +1366,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      filterSidebarEnvironmentIds(connectedEnvironmentIds, scopedProjectKeys, scopedEnvironmentIds),
      threadSearchQuery,
--    scopedProjectGroups.length === 0
-+    scopedProjectKeys === null
-       ? {}
-       : { projectIds: scopedProjectRefs.map((projectRef) => projectRef.projectId) },
-   );
-@@ -1379,15 +1403,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+     {
+-      ...(scopedProjectGroups.length === 0
+-      ? {}
+-      : { projectIdsByEnvironment: groupProjectIdsByEnvironment(scopedProjectRefs) }),
+-    ...(searchEnvironmentLabels === undefined
+-      ? {}
+-      : { environmentLabels: searchEnvironmentLabels }),
+-  });
++      ...(scopedProjectKeys === null
++        ? {}
++        : { projectIdsByEnvironment: groupProjectIdsByEnvironment(scopedProjectRefs) }),
++      ...(searchEnvironmentLabels === undefined
++        ? {}
++        : { environmentLabels: searchEnvironmentLabels }),
++    },
++  );
+   const routeDraftIdForRows = routeTarget?.kind === "draft" ? routeTarget.draftId : null;
+   const draftTerminalLabels = useDraftTerminalLabels();
+   const visibleDraftSessionCount = useComposerDraftStore((store) => {
+@@ -1394,15 +1419,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      setProjectGroupPinned,
      toggleProjectGroupPin,
    } = useProjectPin();
@@ -1580,7 +1583,7 @@ index 612829c40d1321af30b420fe3b30adff01082961..deb737bc6628a567af67e9c7e97f4959
        openProjectSettings(projectGroup);
      },
    );
-@@ -1499,12 +1525,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1514,12 +1541,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      routeRowThreadKey,
      departingThreadKey,
      folderGroups: boringSidebarEnabled
@@ -1597,7 +1600,7 @@ index 612829c40d1321af30b420fe3b30adff01082961..deb737bc6628a567af67e9c7e97f4959
        : null,
      keepEmptyFolders: (group) =>
        scopedProjectGroups.length > 0 || (group.pinned && !group.archived),
-@@ -2911,12 +2935,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2951,12 +2976,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                ),
                canTriage: threadTriagePermitted(threadRef.environmentId),
                branch: thread.branch ?? null,
@@ -1613,7 +1616,7 @@ index 612829c40d1321af30b420fe3b30adff01082961..deb737bc6628a567af67e9c7e97f4959
                      }
                    : null,
                isPinned,
-@@ -2975,9 +3000,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3015,9 +3041,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
            case "filter-by-project":
              if (threadProjectGroup) {
                setProjectScopeKeys(
@@ -1629,7 +1632,7 @@ index 612829c40d1321af30b420fe3b30adff01082961..deb737bc6628a567af67e9c7e97f4959
                );
              }
              return;
-@@ -3312,245 +3340,23 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3352,245 +3381,23 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                    onChange={setEnvironmentScopeKeys}
                  />
                }
@@ -1891,7 +1894,7 @@ index 612829c40d1321af30b420fe3b30adff01082961..deb737bc6628a567af67e9c7e97f4959
                onNewThread={handleNewThreadClick}
                newThreadDisabled={projects.length === 0}
                newThreadShortcutLabel={newThreadShortcutLabel}
-@@ -3706,7 +3512,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3746,7 +3553,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                    </span>
                    <button
                      type="button"
@@ -1900,7 +1903,7 @@ index 612829c40d1321af30b420fe3b30adff01082961..deb737bc6628a567af67e9c7e97f4959
                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-sidebar-border px-2.5 py-1 text-2xs font-medium text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
                    >
                      <T>Show all projects</T>
-@@ -3714,7 +3520,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3754,7 +3561,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                  </>
                ) : (
                  sidebarEmptyThreadsLabel(
@@ -1914,7 +1917,7 @@ index 612829c40d1321af30b420fe3b30adff01082961..deb737bc6628a567af67e9c7e97f4959
                  )
                )}
 diff --git a/apps/web/src/components/settings/LabsSettingsPanel.tsx b/apps/web/src/components/settings/LabsSettingsPanel.tsx
-index 59454a5d99541dcc8ce1fa512fed682c2e958ace..b7f3cf32905eb7a9af5dbe7e92673ea603308e16 100644
+index ee4c8f2fea092611e44a33d516d8a938a3c6bf37..83182c073f2324a9887142969316a2ad227de0af 100644
 --- a/apps/web/src/components/settings/LabsSettingsPanel.tsx
 +++ b/apps/web/src/components/settings/LabsSettingsPanel.tsx
 @@ -1,4 +1,4 @@
@@ -1950,7 +1953,7 @@ index 59454a5d99541dcc8ce1fa512fed682c2e958ace..b7f3cf32905eb7a9af5dbe7e92673ea6
          {/* Clerk is only mounted when this build has T3 Connect. */}
          {hasCloudPublicConfig() ? <GuestLinksRowWithSignIn /> : <GuestLinksRow />}
          <LinkedEnvironmentsRow />
-@@ -80,6 +88,55 @@ function BoringSidebarRow() {
+@@ -81,6 +89,55 @@ function BoringSidebarRow() {
    );
  }
  
@@ -2216,10 +2219,10 @@ index 0000000000000000000000000000000000000000..bd8ca9312fb0c665ad94a56da6f584e6
 +  );
 +}
 diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/components/settings/settingsSearch.ts
-index 017fc7274d2889a1d3e0db09574be2c545ee5233..d79d20876a2bb46525c858062517928366c8dfa8 100644
+index ea9fd5902ff302c41b19bfd8cea0b8f05d0fc86f..e4aabbb52cf775f471d2a8a878c8512e0e64faca 100644
 --- a/apps/web/src/components/settings/settingsSearch.ts
 +++ b/apps/web/src/components/settings/settingsSearch.ts
-@@ -540,6 +540,16 @@ export const SETTINGS_SEARCH_ITEMS = [
+@@ -561,6 +561,16 @@ const SETTINGS_SEARCH_ITEMS = [
      searchTerms: [msg("beta boring sidebar folder rows multiline branch pull request details")],
    },
  
@@ -4022,7 +4025,7 @@ index 97f4fcd67e646229311089e1b20a8de7acb15299..30532ec817b5048a897dbae53f162180
    tooltip = label,
    className,
 diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
-index f929b3264816948e425643e19558fa8ba2c08083..a27e54a8d17a90437c85bb97c8ce37bd588a35c9 100644
+index ae732f7290dfa6b3e2dec2149189508c52f0884b..613ea3fec7634ab143411075a93462eb517edbae 100644
 --- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
 +++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
 @@ -92,21 +92,18 @@ import {
@@ -4488,6 +4491,19 @@ index 91f74cf474dd4acedfe0c119c0f32e3f25abba7b..13940f5f50b83e346a6c7a13a87c7541
    if (input.hasSettledThreads === true) {
      if (input.selectedProjects === true) {
        return machine === null
+diff --git a/apps/web/src/sidebarProjectGrouping.ts b/apps/web/src/sidebarProjectGrouping.ts
+index 2e8a094640f8464993e8ca9e8bb86bfcd400b7ad..e380931bea5b77e26aa84d5772271cea5760030f 100644
+--- a/apps/web/src/sidebarProjectGrouping.ts
++++ b/apps/web/src/sidebarProjectGrouping.ts
+@@ -94,7 +94,7 @@ export function getSidebarProjectSettingsKey(
+   );
+ }
+ 
+-function resolveSidebarProjectScopeKey(input: {
++export function resolveSidebarProjectScopeKey(input: {
+   readonly groups: ReadonlyArray<SidebarProjectSnapshot>;
+   readonly key: string | null;
+   readonly settings?: ProjectGroupingSettings;
 diff --git a/apps/web/src/sidebarProjectRow.test.ts b/apps/web/src/sidebarProjectRow.test.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..4292e3c0c70686c4dbd882723d4d13c02116199e
@@ -5756,16 +5772,14 @@ index 0000000000000000000000000000000000000000..e232ff826e46a094b2a857cafe249656
 +  };
 +}
 diff --git a/apps/web/src/uiStateStore.test.ts b/apps/web/src/uiStateStore.test.ts
-index 730855ee1dd28727eab20ab54c1a8ef939035633..c71b7551bc25241e037d708f2f84135058ec3d48 100644
+index 33998fd0934c14ed9c875861c9075f0f18ae4fdd..123cc06c027512424e3e5a281989f98f0c1ebb79 100644
 --- a/apps/web/src/uiStateStore.test.ts
 +++ b/apps/web/src/uiStateStore.test.ts
-@@ -10,8 +10,13 @@ import {
+@@ -9,6 +9,11 @@ import {
    type PersistedUiState,
    persistState,
    reorderProjects,
 +  revealSidebarProjectScope,
-   resolveProjectExpanded,
-   setProjectExpanded,
 +  setSidebarEnvironmentScopeKeys,
 +  setSidebarProjectScopeKeys,
 +  setSidebarProjectExcludeKeys,
@@ -5773,7 +5787,7 @@ index 730855ee1dd28727eab20ab54c1a8ef939035633..c71b7551bc25241e037d708f2f841350
    type UiState,
  } from "./uiStateStore";
  
-@@ -21,6 +26,9 @@ function makeUiState(overrides: Partial<UiState> = {}): UiState {
+@@ -18,6 +23,9 @@ function makeUiState(overrides: Partial<UiState> = {}): UiState {
      projectOrder: [],
      sidebarProjectScopeKeys: [],
      sidebarEnvironmentScopeKeys: [],
@@ -5783,7 +5797,7 @@ index 730855ee1dd28727eab20ab54c1a8ef939035633..c71b7551bc25241e037d708f2f841350
      threadLastVisitedAtById: {},
      defaultAdvertisedEndpointKey: null,
      pullRequestMergeMethod: "merge",
-@@ -28,7 +36,113 @@ function makeUiState(overrides: Partial<UiState> = {}): UiState {
+@@ -25,7 +33,113 @@ function makeUiState(overrides: Partial<UiState> = {}): UiState {
    };
  }
  
@@ -5897,7 +5911,7 @@ index 730855ee1dd28727eab20ab54c1a8ef939035633..c71b7551bc25241e037d708f2f841350
    it("stores server timestamps without moving visit state backwards", () => {
      const threadId = ThreadId.make("thread-1");
      const initialState = makeUiState();
-@@ -112,6 +226,51 @@ describe("parsePersistedState", () => {
+@@ -81,6 +195,51 @@ describe("parsePersistedState", () => {
      ).toEqual(expected);
    });
  
@@ -5949,7 +5963,7 @@ index 730855ee1dd28727eab20ab54c1a8ef939035633..c71b7551bc25241e037d708f2f841350
    it("hydrates raw UI-owned state without server entities", () => {
      const parsed = parsePersistedState({
        projectExpandedById: {
-@@ -137,6 +296,9 @@ describe("parsePersistedState", () => {
+@@ -106,6 +265,9 @@ describe("parsePersistedState", () => {
        defaultAdvertisedEndpointKey: "desktop-core:lan:http",
        sidebarProjectScopeKeys: [],
        sidebarEnvironmentScopeKeys: [],
@@ -5959,7 +5973,7 @@ index 730855ee1dd28727eab20ab54c1a8ef939035633..c71b7551bc25241e037d708f2f841350
        pullRequestMergeMethod: "merge",
      });
    });
-@@ -206,6 +368,7 @@ describe("uiStateStore persistence", () => {
+@@ -154,6 +316,7 @@ describe("uiStateStore persistence", () => {
          "environment:thread-1": "2026-02-25T12:35:00.000Z",
        },
        defaultAdvertisedEndpointKey: "desktop-core:lan:http",
@@ -5967,7 +5981,7 @@ index 730855ee1dd28727eab20ab54c1a8ef939035633..c71b7551bc25241e037d708f2f841350
      });
  
      persistState(state);
-@@ -223,8 +386,11 @@ describe("uiStateStore persistence", () => {
+@@ -171,8 +334,11 @@ describe("uiStateStore persistence", () => {
        },
        defaultAdvertisedEndpointKey: "desktop-core:lan:http",
        sidebarProjectScopeKeys: [],
@@ -5980,28 +5994,11 @@ index 730855ee1dd28727eab20ab54c1a8ef939035633..c71b7551bc25241e037d708f2f841350
        pullRequestMergeMethod: "merge",
      });
      expect(parsePersistedState(persisted)).toEqual({
-@@ -232,24 +398,80 @@ describe("uiStateStore persistence", () => {
-     });
+@@ -197,4 +363,79 @@ describe("uiStateStore persistence", () => {
+       "environment-remote-mac",
+     ]);
    });
- 
--  it("restores the sidebar project scope across reloads", () => {
--    const keys = ["github.com/pingdotgg/t3code", "github.com/pingdotgg/uploadthing"];
--    persistState(
--      makeUiState({
--        sidebarProjectScopeKeys: keys,
--        sidebarEnvironmentScopeKeys: ["environment-remote-mac"],
--      }),
--    );
--
--    const persisted = JSON.parse(
--      localStorageStub.getItem(PERSISTED_STATE_KEY) ?? "{}",
--    ) as PersistedUiState;
--
--    expect(parsePersistedState(persisted).sidebarProjectScopeKeys).toEqual(keys);
--    expect(parsePersistedState(persisted).sidebarEnvironmentScopeKeys).toEqual([
--      "environment-remote-mac",
--    ]);
--  });
++
 +  it.each(
 +    [
 +      { top: ["current"], active: ["machine"], all: ["all"], expected: ["current"] },
@@ -6076,11 +6073,9 @@ index 730855ee1dd28727eab20ab54c1a8ef939035633..c71b7551bc25241e037d708f2f841350
 +      expect(state.sidebarProjectFilterMode).toBe(mode);
 +    },
 +  );
- 
-   it("keeps a single-project scope readable by older clients", () => {
-     persistState(makeUiState({ sidebarProjectScopeKeys: ["github.com/pingdotgg/t3code"] }));
+ });
 diff --git a/apps/web/src/uiStateStore.ts b/apps/web/src/uiStateStore.ts
-index bde94d9548673ed4e0ce0cd40cb6a2002cac884f..e3ffc3e67a01a790eafe05fd5955b99dc2682c46 100644
+index 67f5bdd9ef218d72d2670854176372c533a81f80..f2fcf5654e7e0ab4059959dadc724918a78450fb 100644
 --- a/apps/web/src/uiStateStore.ts
 +++ b/apps/web/src/uiStateStore.ts
 @@ -2,7 +2,16 @@ import { Debouncer } from "@tanstack/react-pacer";
