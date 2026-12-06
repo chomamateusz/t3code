@@ -58,18 +58,18 @@ Model/harness: GPT-6 / Codex; port to 965ddc1d6c: Claude Opus 5.5 / Claude Code.
 ---
  apps/desktop/src/app/DesktopApp.ts            | 16 ++++
  .../src/electron/ElectronProtocol.test.ts     | 87 ++++++++++++++++++-
- apps/desktop/src/electron/ElectronProtocol.ts | 50 +++++++++--
+ apps/desktop/src/electron/ElectronProtocol.ts | 49 +++++++++--
  .../src/settings/DesktopAppSettings.test.ts   | 14 +++
  .../src/settings/DesktopAppSettings.ts        | 28 ++++++
  .../desktop/src/updates/updatesTestHarness.ts |  1 +
  apps/desktop/src/window/DesktopWindow.test.ts |  1 +
- 7 files changed, 186 insertions(+), 11 deletions(-)
+ 7 files changed, 186 insertions(+), 10 deletions(-)
 
 diff --git a/apps/desktop/src/app/DesktopApp.ts b/apps/desktop/src/app/DesktopApp.ts
-index e5d95fbaee295f7597cc3947a73feee65dc564df..70ce17f88c4779e2f8ebb76d9c12544a1bbb7c43 100644
+index 14b4ea389969ec03f1133522f97f14868478c8be..0657e58732b1a5caad7644901f2d00d9436b3cce 100644
 --- a/apps/desktop/src/app/DesktopApp.ts
 +++ b/apps/desktop/src/app/DesktopApp.ts
-@@ -208,6 +208,22 @@ const startLocalBackend = Effect.gen(function* () {
+@@ -209,6 +209,22 @@ const startLocalBackend = Effect.gen(function* () {
  
    const settings = yield* desktopSettings.get;
    const electronProtocol = yield* ElectronProtocol.ElectronProtocol;
@@ -198,7 +198,7 @@ index 4368034268d7e9a2c1617f5c3706aa174a6a4b6a..6d505d75390cd7dc1cac012328fceb5d
      }).pipe(Effect.provide(Layer.merge(layerProtocol, NodeServices.layer))),
    );
 diff --git a/apps/desktop/src/electron/ElectronProtocol.ts b/apps/desktop/src/electron/ElectronProtocol.ts
-index 43208638f12d81d2a4b26f33ea46aa24777fdaba..e075cdcdba8df9e3614c537581ef374e9739077c 100644
+index 33acd33e2bd802a22286ce77f8cdda362a2366ca..720c586c894a70e404c2c070447c7dbd84d45ad5 100644
 --- a/apps/desktop/src/electron/ElectronProtocol.ts
 +++ b/apps/desktop/src/electron/ElectronProtocol.ts
 @@ -28,6 +28,10 @@ export function getDesktopUrl(isDevelopment: boolean): string {
@@ -238,7 +238,7 @@ index 43208638f12d81d2a4b26f33ea46aa24777fdaba..e075cdcdba8df9e3614c537581ef374e
      readonly registerDesktopProtocol: (
        input: DesktopProtocolRegistrationInput,
      ) => Effect.Effect<void, ElectronProtocolRegistrationError, Scope.Scope>;
-@@ -212,31 +228,42 @@ const serveDesktopAsset = Effect.fn("desktop.protocol.serveAsset")(function* (
+@@ -212,16 +228,18 @@ const serveDesktopAsset = Effect.fn("desktop.protocol.serveAsset")(function* (
    const fileSystem = yield* FileSystem.FileSystem;
    const path = yield* Path.Path;
    const url = new URL(request.url);
@@ -259,20 +259,16 @@ index 43208638f12d81d2a4b26f33ea46aa24777fdaba..e075cdcdba8df9e3614c537581ef374e
 -    return new Response(null, { status: 404 });
 +    return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
    }
-   const stat = yield* fileSystem.stat(assetPath).pipe(Effect.orElseSucceed(() => null));
-   let filePath = assetPath;
-   if (stat?.type !== "File") {
-     const wantsHtml = request.headers.get("accept")?.includes("text/html") ?? false;
-     if (path.extname(assetPath) !== "" && !wantsHtml) {
--      return new Response(null, { status: 404 });
-+      return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
-     }
-     filePath = path.join(root, "index.html");
+   // Only app routes fall back to index.html; bundled chunks can skip stat and rely on readFile.
+   const mayFallbackToIndex =
+@@ -232,7 +250,16 @@ const serveDesktopAsset = Effect.fn("desktop.protocol.serveAsset")(function* (
+     if (stat?.type !== "File") filePath = path.join(root, "index.html");
    }
    const contents = yield* fileSystem.readFile(filePath).pipe(Effect.orElseSucceed(() => null));
 -  if (contents === null) return new Response(null, { status: 404 });
-+  if (contents === null)
++  if (contents === null) {
 +    return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
++  }
 +  const relativePath = path.relative(root, filePath).split(path.sep).join("/");
 +  const cacheControl =
 +    path.extname(filePath).toLowerCase() === ".html"
@@ -280,14 +276,18 @@ index 43208638f12d81d2a4b26f33ea46aa24777fdaba..e075cdcdba8df9e3614c537581ef374e
 +      : /^assets\/.*-[\w-]{8,}\.[^/.]+$/.test(relativePath)
 +        ? "public, max-age=31536000, immutable"
 +        : "no-cache";
-   return new Response(request.method === "HEAD" ? null : new Uint8Array(contents), {
+   // Slice the exact view instead of copying, without exposing the rest of a pooled Buffer slab.
+   const body =
+     contents.buffer instanceof ArrayBuffer
+@@ -241,6 +268,7 @@ const serveDesktopAsset = Effect.fn("desktop.protocol.serveAsset")(function* (
+   return new Response(request.method === "HEAD" ? null : body, {
      headers: {
        "content-type": Option.getOrElse(Mime.getType(filePath), () => "application/octet-stream"),
 +      "cache-control": cacheControl,
      },
    });
  });
-@@ -287,7 +314,16 @@ export const make = Effect.gen(function* () {
+@@ -290,7 +318,16 @@ export const make = Effect.gen(function* () {
      },
    );
  
