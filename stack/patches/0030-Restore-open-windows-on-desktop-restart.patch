@@ -1,0 +1,2001 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mateusz Choma <chomamateusz@gmail.com>
+Date: Sun, 6 Dec 2026 23:17:46 +0100
+Subject: =?UTF-8?q?=F0=9F=AA=9F=20Restore=20open=20windows=20on=20desktop?=
+ =?UTF-8?q?=20restart?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- Persist the main window's restorable hash route alongside its bounds and maximized state in desktop settings.
+- Persist all open secondary thread windows (route, display bounds, maximized state) on open, navigation, move, resize, maximize, unmaximize, user close, and shutdown, while ignoring modal and non-restorable routes.
+- Mark desktop state as quitting before destroying windows in before-quit-for-update and when closing secondary windows with main on Windows/Linux so restarts and updates preserve the open window set.
+- Restore the main window route and every saved secondary window once on initial startup, placing windows back on connected displays or cascading onto the active monitor while preserving off-monitor bounds until moved.
+
+Files:
+
+apps/desktop:
+- apps/desktop/src/app/DesktopLifecycle.ts
+- apps/desktop/src/app/DesktopLifecycle.test.ts
+- apps/desktop/src/settings/DesktopAppSettings.ts
+- apps/desktop/src/settings/DesktopAppSettings.test.ts
+- apps/desktop/src/updates/updatesTestHarness.ts
+- apps/desktop/src/window/DesktopWindow.ts
+- apps/desktop/src/window/DesktopWindow.test.ts
+- apps/desktop/src/window/ThreadWindows.ts
+- apps/desktop/src/window/ThreadWindows.test.ts
+
+Tests:
+- apps/desktop/src/settings/DesktopAppSettings.test.ts
+- apps/desktop/src/window/ThreadWindows.test.ts
+- apps/desktop/src/window/DesktopWindow.test.ts
+- apps/desktop/src/app/DesktopLifecycle.test.ts
+- apps/desktop/src/app/DesktopApp.test.ts
+- apps/desktop/src/updates/DesktopUpdates.test.ts
+---
+ apps/desktop/src/app/DesktopLifecycle.test.ts |  29 +-
+ apps/desktop/src/app/DesktopLifecycle.ts      |   8 +-
+ .../src/settings/DesktopAppSettings.test.ts   | 103 +++-
+ .../src/settings/DesktopAppSettings.ts        | 176 +++++-
+ .../desktop/src/updates/updatesTestHarness.ts |   3 +-
+ apps/desktop/src/window/DesktopWindow.test.ts | 570 +++++++++++++++++-
+ apps/desktop/src/window/DesktopWindow.ts      | 461 +++++++++++---
+ apps/desktop/src/window/ThreadWindows.test.ts |  81 ++-
+ apps/desktop/src/window/ThreadWindows.ts      |  55 +-
+ 9 files changed, 1365 insertions(+), 121 deletions(-)
+
+diff --git a/apps/desktop/src/app/DesktopLifecycle.test.ts b/apps/desktop/src/app/DesktopLifecycle.test.ts
+index cb5ed82c53d01242624867cc49dfd47f4cb833f1..3be9be315b19b379c1199976382f0bc53a63d31c 100644
+--- a/apps/desktop/src/app/DesktopLifecycle.test.ts
++++ b/apps/desktop/src/app/DesktopLifecycle.test.ts
+@@ -123,6 +123,7 @@ describe("DesktopLifecycle", () => {
+     (platform) => {
+       const appListeners = new Map<string, (...args: readonly unknown[]) => void>();
+       let windowsDestroyed = false;
++      let quittingWhenDestroyed = false;
+       const layerEnvironment = Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
+         platform,
+         isDevelopment: false,
+@@ -133,9 +134,30 @@ describe("DesktopLifecycle", () => {
+         Layer.provideMerge(layerElectronApp(appListeners)),
+         Layer.provideMerge(layerElectronTheme),
+         Layer.provideMerge(
+-          layerElectronWindow(
+-            Effect.sync(() => {
+-              windowsDestroyed = true;
++          Layer.effect(
++            ElectronWindow.ElectronWindow,
++            Effect.gen(function* () {
++              const state = yield* DesktopState.DesktopState;
++              return {
++                create: () => Effect.die("unexpected window creation"),
++                main: Effect.die("unexpected main window read"),
++                currentMainOrFirst: Effect.die("unexpected current window read"),
++                focusedMainOrFirst: Effect.die("unexpected focused window read"),
++                registerAppWindow: () => Effect.void,
++                isAppWebContentsSync: () => false,
++                appWindowForSender: () => Effect.succeedNone,
++                focusedAppWindowOrMain: Effect.succeedNone,
++                setMain: () => Effect.void,
++                clearMain: () => Effect.void,
++                prepareReveal: () => Effect.succeed(false),
++                reveal: () => Effect.void,
++                sendAll: () => Effect.void,
++                destroyAll: Effect.gen(function* () {
++                  quittingWhenDestroyed = yield* Ref.get(state.quitting);
++                  windowsDestroyed = true;
++                }),
++                syncAllAppearance: () => Effect.void,
++              };
+             }),
+           ),
+         ),
+@@ -166,6 +188,7 @@ describe("DesktopLifecycle", () => {
+             "cancelling this event prevents the updater from completing its relaunch",
+           );
+           assert.isTrue(windowsDestroyed);
++          assert.isTrue(quittingWhenDestroyed);
+ 
+           const state = yield* DesktopState.DesktopState;
+           assert.isTrue(yield* Ref.get(state.quitting));
+diff --git a/apps/desktop/src/app/DesktopLifecycle.ts b/apps/desktop/src/app/DesktopLifecycle.ts
+index 75be283007eabd2f3d796da800120bec372ab126..6fa100d3076b5a35541b38f4f42b840bb490d021 100644
+--- a/apps/desktop/src/app/DesktopLifecycle.ts
++++ b/apps/desktop/src/app/DesktopLifecycle.ts
+@@ -273,8 +273,12 @@ export const make = DesktopLifecycle.of({
+       // and windows could still be open when the process exits (visible on
+       // macOS). Destroy them inline.
+       Effect.runSyncWith(context)(
+-        electronWindow.destroyAll.pipe(
+-          Effect.andThen(logLifecycleInfo("allowing updater-controlled quit")),
++        Effect.gen(function* () {
++          const state = yield* DesktopState.DesktopState;
++          yield* Ref.set(state.quitting, true);
++          yield* electronWindow.destroyAll;
++          yield* logLifecycleInfo("allowing updater-controlled quit");
++        }).pipe(
+           Effect.catchCause((cause) =>
+             logLifecycleError("failed to destroy windows before updater quit", { cause }),
+           ),
+diff --git a/apps/desktop/src/settings/DesktopAppSettings.test.ts b/apps/desktop/src/settings/DesktopAppSettings.test.ts
+index abaa47816834cc0bfb906ec897e8620194bebd92..dfec14ee42c11cb50d42471a548a15836808f5f6 100644
+--- a/apps/desktop/src/settings/DesktopAppSettings.test.ts
++++ b/apps/desktop/src/settings/DesktopAppSettings.test.ts
+@@ -35,7 +35,22 @@ const DesktopSettingsPatch = Schema.Struct({
+       }),
+     ),
+   ),
++  threadWindows: Schema.optionalKey(
++    Schema.Array(
++      Schema.Struct({
++        route: Schema.String,
++        bounds: Schema.Struct({
++          x: Schema.Number,
++          y: Schema.Number,
++          width: Schema.Number,
++          height: Schema.Number,
++        }),
++        isMaximized: Schema.Boolean,
++      }),
++    ),
++  ),
+   mainWindowMaximized: Schema.optionalKey(Schema.Boolean),
++  mainWindowRoute: Schema.optionalKey(Schema.NullOr(Schema.String)),
+   serverExposureMode: Schema.optionalKey(Schema.Literals(["local-only", "network-accessible"])),
+   tailscaleServeEnabled: Schema.optionalKey(Schema.Boolean),
+   tailscaleServePort: Schema.optionalKey(Schema.Number),
+@@ -206,7 +221,9 @@ describe("DesktopSettings", () => {
+           localEnvironmentEnabled: true,
+           mainWindowBounds: { x: 120, y: 80, width: 1280, height: 900 },
+           mainWindowMaximized: false,
++          mainWindowRoute: null,
+           threadWindowBounds: null,
++          threadWindows: [],
+           serverExposureMode: "network-accessible",
+           tailscaleServeEnabled: true,
+           tailscaleServePort: 8443,
+@@ -252,8 +269,8 @@ describe("DesktopSettings", () => {
+         assert.isNull((yield* settings.get).threadWindowBounds);
+         yield* settings.setMainWindowBounds({ x: -1200, y: 40, width: 400, height: 360 }, true);
+         const threadWindowBounds = { x: 1100, y: 80, width: 760, height: 820 };
+-        const first = yield* settings.setThreadWindowBounds(threadWindowBounds);
+-        const second = yield* settings.setThreadWindowBounds({ ...threadWindowBounds });
++        const first = yield* settings.setThreadWindows([], threadWindowBounds);
++        const second = yield* settings.setThreadWindows([], { ...threadWindowBounds });
+         assert.isFalse(second.changed);
+         assert.strictEqual(second.settings, first.settings);
+         yield* settings.setServerExposureMode("network-accessible");
+@@ -294,7 +311,9 @@ describe("DesktopSettings", () => {
+           localEnvironmentEnabled: true,
+           mainWindowBounds: null,
+           mainWindowMaximized: false,
++          mainWindowRoute: null,
+           threadWindowBounds: null,
++          threadWindows: [],
+           serverExposureMode: "local-only",
+           tailscaleServeEnabled: false,
+           tailscaleServePort: 443,
+@@ -325,7 +344,9 @@ describe("DesktopSettings", () => {
+           localEnvironmentEnabled: true,
+           mainWindowBounds: null,
+           mainWindowMaximized: false,
++          mainWindowRoute: null,
+           threadWindowBounds: null,
++          threadWindows: [],
+           serverExposureMode: "local-only",
+           tailscaleServeEnabled: false,
+           tailscaleServePort: 443,
+@@ -426,4 +447,82 @@ describe("DesktopSettings", () => {
+       }),
+     ),
+   );
++
++  it.effect("persists and normalizes open secondary windows and main window route", () =>
++    withSettings(
++      Effect.gen(function* () {
++        const environment = yield* DesktopEnvironment.DesktopEnvironment;
++        const fileSystem = yield* FileSystem.FileSystem;
++        const settings = yield* DesktopAppSettings.DesktopAppSettings;
++
++        const windows: readonly DesktopAppSettings.PersistedThreadWindow[] = [
++          {
++            route: "/local/thread-1",
++            bounds: { x: 2560, y: 30, width: 1280, height: 1050 },
++            isMaximized: true,
++          },
++          {
++            route: "/projects/demo",
++            bounds: { x: 3840, y: 30, width: 1280, height: 1050 },
++            isMaximized: false,
++          },
++        ];
++
++        assert.isTrue((yield* settings.setMainWindowRoute("/local/main-thread")).changed);
++        assert.isFalse((yield* settings.setMainWindowRoute("/local/main-thread")).changed);
++        const first = yield* settings.setThreadWindows(windows, windows[0]!.bounds);
++        assert.isTrue(first.changed);
++        const duplicate = yield* settings.setThreadWindows(
++          windows.map((entry) => ({ ...entry, bounds: { ...entry.bounds } })),
++          { ...windows[0]!.bounds },
++        );
++        assert.isFalse(duplicate.changed);
++
++        const reloaded = yield* settings.load;
++        assert.equal(reloaded.mainWindowRoute, "/local/main-thread");
++        assert.deepEqual(reloaded.threadWindows, windows);
++        assert.deepEqual(reloaded.threadWindowBounds, windows[0]!.bounds);
++
++        yield* fileSystem.writeFileString(
++          environment.desktopSettingsPath,
++          JSON.stringify({
++            mainWindowRoute: "/settings/general",
++            threadWindows: [
++              {
++                route: "/local/valid",
++                bounds: { x: 10, y: 20, width: 800, height: 600 },
++                isMaximized: true,
++              },
++              {
++                route: "/settings/general",
++                bounds: { x: 10, y: 20, width: 800, height: 600 },
++                isMaximized: false,
++              },
++              {
++                route: "/local/too-small",
++                bounds: { x: 10, y: 20, width: 100, height: 100 },
++                isMaximized: false,
++              },
++              "corrupt",
++            ],
++          }),
++        );
++        const filtered = yield* settings.load;
++        assert.isNull(filtered.mainWindowRoute);
++        assert.deepEqual(filtered.threadWindows, [
++          {
++            route: "/local/valid",
++            bounds: { x: 10, y: 20, width: 800, height: 600 },
++            isMaximized: true,
++          },
++        ]);
++
++        assert.isTrue((yield* settings.setThreadWindows([])).changed);
++        assert.notInclude(
++          yield* fileSystem.readFileString(environment.desktopSettingsPath),
++          `"threadWindows"`,
++        );
++      }),
++    ),
++  );
+ });
+diff --git a/apps/desktop/src/settings/DesktopAppSettings.ts b/apps/desktop/src/settings/DesktopAppSettings.ts
+index 005d96b577f9b0260ffddfa6ef432529a70598fb..0cbe6009de4d7f3df24cbc770557d13663cc0e1d 100644
+--- a/apps/desktop/src/settings/DesktopAppSettings.ts
++++ b/apps/desktop/src/settings/DesktopAppSettings.ts
+@@ -32,8 +32,10 @@ export interface DesktopSettings {
+   readonly localEnvironmentEnabled: boolean;
+   readonly linuxPasswordStore: LinuxPasswordStorePreference;
+   readonly threadWindowBounds: DesktopWindowBounds | null;
++  readonly threadWindows: readonly PersistedThreadWindow[];
+   readonly mainWindowBounds: DesktopWindowBounds | null;
+   readonly mainWindowMaximized: boolean;
++  readonly mainWindowRoute: string | null;
+   readonly serverExposureMode: DesktopServerExposureMode;
+   readonly tailscaleServeEnabled: boolean;
+   readonly tailscaleServePort: number;
+@@ -65,6 +67,13 @@ export const DesktopWindowBoundsSchema = Schema.Struct({
+   height: Schema.Int.check(Schema.isGreaterThanOrEqualTo(MIN_MAIN_WINDOW_SIZE.height)),
+ });
+ export type DesktopWindowBounds = typeof DesktopWindowBoundsSchema.Type;
++export const MAX_PERSISTED_THREAD_WINDOWS = 20;
++const PersistedThreadWindowSchema = Schema.Struct({
++  route: Schema.String,
++  bounds: DesktopWindowBoundsSchema,
++  isMaximized: Schema.Boolean,
++});
++export type PersistedThreadWindow = typeof PersistedThreadWindowSchema.Type;
+ export const DEFAULT_MAIN_WINDOW_SIZE = {
+   width: 1100,
+   height: 780,
+@@ -76,7 +85,9 @@ export const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
+   linuxPasswordStore: DEFAULT_LINUX_PASSWORD_STORE,
+   mainWindowBounds: null,
+   threadWindowBounds: null,
++  threadWindows: [],
+   mainWindowMaximized: false,
++  mainWindowRoute: null,
+   serverExposureMode: "local-only",
+   tailscaleServeEnabled: false,
+   tailscaleServePort: DEFAULT_TAILSCALE_SERVE_PORT,
+@@ -105,7 +116,9 @@ const DesktopSettingsDocument = Schema.Struct({
+   linuxPasswordStore: optionalReadableKey(Schema.Unknown),
+   mainWindowBounds: optionalReadableKey(Schema.NullOr(DesktopWindowBoundsDocument)),
+   threadWindowBounds: optionalReadableKey(Schema.NullOr(DesktopWindowBoundsDocument)),
++  threadWindows: optionalReadableKey(Schema.Array(Schema.Unknown)),
+   mainWindowMaximized: optionalReadableKey(Schema.Boolean),
++  mainWindowRoute: optionalReadableKey(Schema.NullOr(Schema.String)),
+   serverExposureMode: optionalReadableKey(DesktopServerExposureModeSchema),
+   tailscaleServeEnabled: optionalReadableKey(Schema.Boolean),
+   tailscaleServePort: optionalReadableKey(Schema.Number),
+@@ -165,13 +178,17 @@ export class DesktopAppSettings extends Context.Service<
+     readonly setLocalEnvironmentEnabled: (
+       enabled: boolean,
+     ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
+-    readonly setThreadWindowBounds: (
+-      bounds: DesktopWindowBounds,
++    readonly setThreadWindows: (
++      windows: readonly PersistedThreadWindow[],
++      lastBounds?: DesktopWindowBounds | null,
+     ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
+     readonly setMainWindowBounds: (
+       bounds: DesktopWindowBounds,
+       isMaximized: boolean,
+     ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
++    readonly setMainWindowRoute: (
++      route: string | null,
++    ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
+     readonly setServerExposureMode: (
+       mode: DesktopServerExposureMode,
+     ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
+@@ -220,6 +237,109 @@ export function normalizeMainWindowBounds(value: unknown): DesktopWindowBounds |
+   return Option.getOrNull(decodeDesktopWindowBounds(value));
+ }
+ 
++const NON_RESTORABLE_ROUTE_ROOTS = new Set([
++  "approve-agent",
++  "connect",
++  "connect-agent",
++  "draft",
++  "guest",
++  "new",
++  "pair",
++  "settings",
++  "usage",
++  "welcome",
++]);
++
++const SINGLE_SEGMENT_RESTORABLE_ROUTES = new Set(["issues", "pull-requests", "workflows"]);
++
++function hasDisallowedRouteChar(value: string): boolean {
++  for (let index = 0; index < value.length; index += 1) {
++    const code = value.charCodeAt(index);
++    if (code <= 0x20 || code === 0x7f) return true;
++  }
++  return false;
++}
++
++export function normalizeRestorableWindowRoute(
++  value: unknown,
++  options?: { readonly allowRoot?: boolean },
++): string | null {
++  if (typeof value !== "string" || value.length === 0 || value.length > 2048) return null;
++  const withoutHash = value.startsWith("#") ? value.slice(1) : value;
++  const path = (withoutHash.split("?", 1)[0] ?? "").split("#", 1)[0] ?? "";
++  if (!path.startsWith("/") || hasDisallowedRouteChar(path)) return null;
++  const segments = path.split("/").filter((segment) => segment !== "");
++  if (segments.length === 0) return options?.allowRoot === true ? "/" : null;
++  const decoded: string[] = [];
++  for (const segment of segments) {
++    if (segment === "." || segment === "..") return null;
++    try {
++      const part = decodeURIComponent(segment);
++      if (part === "." || part === "..") return null;
++      decoded.push(part);
++    } catch {
++      return null;
++    }
++  }
++  const first = decoded[0];
++  if (first === undefined || NON_RESTORABLE_ROUTE_ROOTS.has(first)) return null;
++  const normalized = `/${segments.join("/")}`;
++  if (segments.length === 1) {
++    return SINGLE_SEGMENT_RESTORABLE_ROUTES.has(first) ? normalized : null;
++  }
++  if (first === "projects") return segments.length === 2 ? normalized : null;
++  if (first === "threads") return segments.length === 3 ? normalized : null;
++  if (first === "linked") return segments.length === 4 ? normalized : null;
++  return segments.length === 2 ? normalized : null;
++}
++
++function normalizePersistedThreadWindow(value: unknown): PersistedThreadWindow | null {
++  if (typeof value !== "object" || value === null) return null;
++  const candidate = value as Record<string, unknown>;
++  const route = normalizeRestorableWindowRoute(candidate.route, { allowRoot: true });
++  const bounds = normalizeMainWindowBounds(candidate.bounds);
++  if (route === null || bounds === null) return null;
++  return {
++    route,
++    bounds,
++    isMaximized: candidate.isMaximized === true,
++  };
++}
++
++function normalizePersistedThreadWindows(value: unknown): readonly PersistedThreadWindow[] {
++  if (!Array.isArray(value)) return [];
++  const normalized: PersistedThreadWindow[] = [];
++  for (const item of value) {
++    const entry = normalizePersistedThreadWindow(item);
++    if (entry !== null) {
++      normalized.push(entry);
++      if (normalized.length >= MAX_PERSISTED_THREAD_WINDOWS) break;
++    }
++  }
++  return normalized;
++}
++
++function persistedThreadWindowsEqual(
++  left: readonly PersistedThreadWindow[],
++  right: readonly PersistedThreadWindow[],
++): boolean {
++  if (left.length !== right.length) return false;
++  for (let index = 0; index < left.length; index += 1) {
++    const a = left[index];
++    const b = right[index];
++    if (
++      a === undefined ||
++      b === undefined ||
++      a.route !== b.route ||
++      a.isMaximized !== b.isMaximized ||
++      !desktopWindowBoundsEquivalence(a.bounds, b.bounds)
++    ) {
++      return false;
++    }
++  }
++  return true;
++}
++
+ function normalizeDesktopSettingsDocument(
+   parsed: DesktopSettingsDocument,
+   appVersion: string,
+@@ -242,7 +362,9 @@ function normalizeDesktopSettingsDocument(
+     linuxPasswordStore: normalizeLinuxPasswordStorePreference(parsed.linuxPasswordStore),
+     mainWindowBounds,
+     threadWindowBounds: normalizeMainWindowBounds(parsed.threadWindowBounds),
++    threadWindows: normalizePersistedThreadWindows(parsed.threadWindows),
+     mainWindowMaximized: mainWindowBounds !== null && parsed.mainWindowMaximized === true,
++    mainWindowRoute: normalizeRestorableWindowRoute(parsed.mainWindowRoute),
+     serverExposureMode:
+       parsed.serverExposureMode === "network-accessible" ? "network-accessible" : "local-only",
+     tailscaleServeEnabled: parsed.tailscaleServeEnabled === true,
+@@ -276,12 +398,18 @@ function toDesktopSettingsDocument(
+   }
+   if (settings.threadWindowBounds !== null)
+     document.threadWindowBounds = settings.threadWindowBounds;
++  if (settings.threadWindows.length > 0) {
++    document.threadWindows = [...settings.threadWindows];
++  }
+   if (settings.mainWindowBounds !== null) {
+     document.mainWindowBounds = settings.mainWindowBounds;
+   }
+   if (settings.mainWindowMaximized) {
+     document.mainWindowMaximized = true;
+   }
++  if (settings.mainWindowRoute !== null) {
++    document.mainWindowRoute = settings.mainWindowRoute;
++  }
+   if (settings.serverExposureMode !== defaults.serverExposureMode) {
+     document.serverExposureMode = settings.serverExposureMode;
+   }
+@@ -328,14 +456,34 @@ function setServerExposureMode(
+       };
+ }
+ 
+-function setThreadWindowBounds(
++function setThreadWindows(
+   settings: DesktopSettings,
+-  bounds: DesktopWindowBounds,
++  windows: readonly PersistedThreadWindow[],
++  lastBounds?: DesktopWindowBounds | null,
+ ): DesktopSettings {
+-  return settings.threadWindowBounds !== null &&
+-    desktopWindowBoundsEquivalence(settings.threadWindowBounds, bounds)
++  const normalizedWindows = normalizePersistedThreadWindows(windows);
++  const nextThreadWindowBounds =
++    lastBounds !== undefined && lastBounds !== null ? lastBounds : settings.threadWindowBounds;
++  const boundsUnchanged =
++    nextThreadWindowBounds === settings.threadWindowBounds ||
++    (nextThreadWindowBounds !== null &&
++      settings.threadWindowBounds !== null &&
++      desktopWindowBoundsEquivalence(nextThreadWindowBounds, settings.threadWindowBounds));
++  if (persistedThreadWindowsEqual(settings.threadWindows, normalizedWindows) && boundsUnchanged) {
++    return settings;
++  }
++  return {
++    ...settings,
++    threadWindows: normalizedWindows,
++    threadWindowBounds: nextThreadWindowBounds,
++  };
++}
++
++function setMainWindowRoute(settings: DesktopSettings, route: string | null): DesktopSettings {
++  const normalized = route === null ? null : normalizeRestorableWindowRoute(route);
++  return settings.mainWindowRoute === normalized
+     ? settings
+-    : { ...settings, threadWindowBounds: bounds };
++    : { ...settings, mainWindowRoute: normalized };
+ }
+ 
+ function setMainWindowBounds(
+@@ -591,8 +739,8 @@ export const make = Effect.gen(function* () {
+       );
+       return yield* SynchronizedRef.setAndGet(settingsRef, settings);
+     }).pipe(Effect.withSpan("desktop.settings.load")),
+-    setThreadWindowBounds: Effect.fn("desktop.settings.setThreadWindowBounds")((bounds) =>
+-      persist((settings) => setThreadWindowBounds(settings, bounds)),
++    setThreadWindows: Effect.fn("desktop.settings.setThreadWindows")((windows, lastBounds) =>
++      persist((settings) => setThreadWindows(settings, windows, lastBounds)),
+     ),
+     setMainWindowBounds: Effect.fn("desktop.settings.setMainWindowBounds")(
+       function* (bounds, isMaximized) {
+@@ -607,6 +755,9 @@ export const make = Effect.gen(function* () {
+         return yield* persist((settings) => setMainWindowBounds(settings, bounds, isMaximized));
+       },
+     ),
++    setMainWindowRoute: Effect.fn("desktop.settings.setMainWindowRoute")((route) =>
++      persist((settings) => setMainWindowRoute(settings, route)),
++    ),
+     setServerExposureMode: Effect.fn("desktop.settings.setServerExposureMode")(function* (mode) {
+       yield* Effect.annotateCurrentSpan({ mode });
+ 
+@@ -680,14 +831,17 @@ export const layerTest = (initialSettings: DesktopSettings = DEFAULT_DESKTOP_SET
+             return update((settings) => setRendererCacheVersion(settings, version));
+           },
+         ),
+-        setThreadWindowBounds: Effect.fn("DesktopAppSettings.setThreadWindowBounds")((bounds) =>
+-          update((settings) => setThreadWindowBounds(settings, bounds)),
++        setThreadWindows: Effect.fn("DesktopAppSettings.setThreadWindows")((windows, lastBounds) =>
++          update((settings) => setThreadWindows(settings, windows, lastBounds)),
+         ),
+         setMainWindowBounds: Effect.fn("DesktopAppSettings.setMainWindowBounds")(
+           function (bounds, isMaximized) {
+             return update((settings) => setMainWindowBounds(settings, bounds, isMaximized));
+           },
+         ),
++        setMainWindowRoute: Effect.fn("DesktopAppSettings.setMainWindowRoute")((route) =>
++          update((settings) => setMainWindowRoute(settings, route)),
++        ),
+         setServerExposureMode: Effect.fn("DesktopAppSettings.setServerExposureMode")(
+           function (mode) {
+             return update((settings) => setServerExposureMode(settings, mode));
+diff --git a/apps/desktop/src/updates/updatesTestHarness.ts b/apps/desktop/src/updates/updatesTestHarness.ts
+index 66cd0b4211fb44c63437a4afb260141bbd995a39..4224ff449d583d2e12eac0daf5cf64e0e4d38084 100644
+--- a/apps/desktop/src/updates/updatesTestHarness.ts
++++ b/apps/desktop/src/updates/updatesTestHarness.ts
+@@ -241,8 +241,9 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
+           get: Effect.sync(() => testSettings),
+           load: Effect.sync(() => testSettings),
+           setRendererCacheVersion: () => Effect.die("unexpected renderer cache version update"),
+-          setThreadWindowBounds: () => Effect.die("unexpected thread window bounds update"),
++          setThreadWindows: () => Effect.die("unexpected thread windows update"),
+           setMainWindowBounds: () => Effect.die("unexpected main window bounds update"),
++          setMainWindowRoute: () => Effect.die("unexpected main window route update"),
+           setServerExposureMode: () => Effect.die("unexpected server exposure update"),
+           setTailscaleServe: () => Effect.die("unexpected Tailscale Serve update"),
+           setUpdateChannel: (channel) =>
+diff --git a/apps/desktop/src/window/DesktopWindow.test.ts b/apps/desktop/src/window/DesktopWindow.test.ts
+index 2b92285ce54dd840e0160c4e63b8170d1d783df9..a74f6fe9c0345d45b4fc44b2e8f3d9f0859aa25b 100644
+--- a/apps/desktop/src/window/DesktopWindow.test.ts
++++ b/apps/desktop/src/window/DesktopWindow.test.ts
+@@ -29,8 +29,17 @@ vi.mock("electron", async (importOriginal) => ({
+     getAllDisplays: vi.fn(() => [
+       {
+         bounds: { x: 0, y: 0, width: 1920, height: 1080 },
++        workArea: { x: 0, y: 30, width: 1920, height: 1050 },
+       },
+     ]),
++    getPrimaryDisplay: vi.fn(() => ({
++      bounds: { x: 0, y: 0, width: 1920, height: 1080 },
++      workArea: { x: 0, y: 30, width: 1920, height: 1050 },
++    })),
++    getDisplayMatching: vi.fn(() => ({
++      bounds: { x: 0, y: 0, width: 1920, height: 1080 },
++      workArea: { x: 0, y: 30, width: 1920, height: 1050 },
++    })),
+   },
+ }));
+ 
+@@ -70,8 +79,32 @@ const environmentInput = {
+ } satisfies DesktopEnvironment.MakeDesktopEnvironmentInput;
+ 
+ function makeFakeBrowserWindow() {
+-  const windowListeners = new Map<string, (...args: readonly unknown[]) => unknown>();
+-  const webContentsListeners = new Map<string, (...args: readonly unknown[]) => void>();
++  const windowListenerLists = new Map<string, Array<(...args: readonly unknown[]) => unknown>>();
++  const windowListeners = {
++    get(eventName: string) {
++      const list = windowListenerLists.get(eventName);
++      if (!list || list.length === 0) return undefined;
++      return (...args: readonly unknown[]) => {
++        let last: unknown;
++        for (const listener of list.slice()) {
++          last = listener(...args);
++        }
++        return last;
++      };
++    },
++  };
++  const webContentsListenerLists = new Map<string, Array<(...args: readonly unknown[]) => void>>();
++  const webContentsListeners = {
++    get(eventName: string) {
++      const list = webContentsListenerLists.get(eventName);
++      if (!list || list.length === 0) return undefined;
++      return (...args: readonly unknown[]) => {
++        for (const listener of list.slice()) {
++          listener(...args);
++        }
++      };
++    },
++  };
+   let zoomLevel = 0;
+   const webContents = {
+     id: 1,
+@@ -101,7 +134,9 @@ function makeFakeBrowserWindow() {
+       goForward: vi.fn(),
+     },
+     on: vi.fn((eventName: string, listener: (...args: readonly unknown[]) => void) => {
+-      webContentsListeners.set(eventName, listener);
++      const list = webContentsListenerLists.get(eventName) ?? [];
++      list.push(listener);
++      webContentsListenerLists.set(eventName, list);
+     }),
+     once: vi.fn<(eventName: string, listener: (...args: readonly unknown[]) => void) => void>(),
+     openDevTools: vi.fn(),
+@@ -117,6 +152,7 @@ function makeFakeBrowserWindow() {
+ 
+   const window = {
+     close: vi.fn(),
++    destroy: vi.fn(),
+     focus: vi.fn(),
+     getBounds: vi.fn(() => ({ x: 0, y: 0, width: 1100, height: 780 })),
+     getNormalBounds: vi.fn(() => ({ x: 0, y: 0, width: 1100, height: 780 })),
+@@ -128,10 +164,14 @@ function makeFakeBrowserWindow() {
+     loadURL: vi.fn<(url: string) => Promise<void>>(() => Promise.resolve()),
+     maximize: vi.fn(),
+     on: vi.fn((eventName: string, listener: (...args: readonly unknown[]) => void) => {
+-      windowListeners.set(eventName, listener);
++      const list = windowListenerLists.get(eventName) ?? [];
++      list.push(listener);
++      windowListenerLists.set(eventName, list);
+     }),
+     once: vi.fn((eventName: string, listener: (...args: readonly unknown[]) => void) => {
+-      windowListeners.set(eventName, listener);
++      const list = windowListenerLists.get(eventName) ?? [];
++      list.push(listener);
++      windowListenerLists.set(eventName, list);
+     }),
+     restore: vi.fn(),
+     setBackgroundColor: vi.fn(),
+@@ -241,6 +281,7 @@ const desktopWindowBoundsEquivalence = Schema.toEquivalence(
+ 
+ function layerTest(input: {
+   readonly window: Electron.BrowserWindow;
++  readonly windows?: readonly Electron.BrowserWindow[];
+   readonly createCount: Ref.Ref<number>;
+   readonly mainWindow: Ref.Ref<Option.Option<Electron.BrowserWindow>>;
+   readonly createdWindowOptions?: Electron.BrowserWindowConstructorOptions[];
+@@ -248,6 +289,9 @@ function layerTest(input: {
+   readonly clientSettings?: DesktopClientSettings.DesktopClientSettings["Service"];
+   readonly mainWindowBoundsUpdates?: DesktopAppSettings.DesktopWindowBounds[];
+   readonly mainWindowMaximizedUpdates?: boolean[];
++  readonly mainWindowRouteUpdates?: (string | null)[];
++  readonly threadWindowsUpdates?: (readonly DesktopAppSettings.PersistedThreadWindow[])[];
++  readonly onDesktopSettingsChange?: (settings: DesktopAppSettings.DesktopSettings) => void;
+   readonly beforeMainWindowBoundsUpdate?: (
+     bounds: DesktopAppSettings.DesktopWindowBounds,
+   ) => Effect.Effect<void>;
+@@ -275,7 +319,28 @@ function layerTest(input: {
+     get: Effect.sync(() => desktopSettings),
+     load: Effect.sync(() => desktopSettings),
+     setRendererCacheVersion: () => Effect.die("unexpected renderer cache version update"),
+-    setThreadWindowBounds: () => Effect.die("unexpected thread window bounds update"),
++    setThreadWindows: (windows, lastBounds) =>
++      Effect.sync(() => {
++        const normalized = [...windows];
++        const nextThreadWindowBounds =
++          lastBounds !== undefined && lastBounds !== null
++            ? lastBounds
++            : desktopSettings.threadWindowBounds;
++        const changed =
++          JSON.stringify(desktopSettings.threadWindows) !== JSON.stringify(normalized) ||
++          JSON.stringify(desktopSettings.threadWindowBounds) !==
++            JSON.stringify(nextThreadWindowBounds);
++        if (changed) {
++          desktopSettings = {
++            ...desktopSettings,
++            threadWindows: normalized,
++            threadWindowBounds: nextThreadWindowBounds,
++          };
++          input.threadWindowsUpdates?.push(normalized);
++          input.onDesktopSettingsChange?.(desktopSettings);
++        }
++        return { settings: desktopSettings, changed };
++      }),
+     setMainWindowBounds: (bounds, isMaximized) =>
+       Effect.gen(function* () {
+         if (input.beforeMainWindowBoundsUpdate) {
+@@ -293,6 +358,19 @@ function layerTest(input: {
+           };
+           input.mainWindowBoundsUpdates?.push(bounds);
+           input.mainWindowMaximizedUpdates?.push(isMaximized);
++          input.onDesktopSettingsChange?.(desktopSettings);
++        }
++        return { settings: desktopSettings, changed };
++      }),
++    setMainWindowRoute: (route) =>
++      Effect.sync(() => {
++        const normalized =
++          route === null ? null : DesktopAppSettings.normalizeRestorableWindowRoute(route);
++        const changed = desktopSettings.mainWindowRoute !== normalized;
++        if (changed) {
++          desktopSettings = { ...desktopSettings, mainWindowRoute: normalized };
++          input.mainWindowRouteUpdates?.push(normalized);
++          input.onDesktopSettingsChange?.(desktopSettings);
+         }
+         return { settings: desktopSettings, changed };
+       }),
+@@ -309,13 +387,14 @@ function layerTest(input: {
+ 
+   const layerElectronWindow = Layer.succeed(ElectronWindow.ElectronWindow, {
+     create: (options) =>
+-      Effect.sync(() => {
++      Effect.gen(function* () {
+         input.createdWindowOptions?.push(options);
+-      }).pipe(
+-        Effect.andThen(Ref.update(input.createCount, (count) => count + 1)),
+-        Effect.andThen(input.onWindowCreate ?? Effect.void),
+-        Effect.as(input.window),
+-      ),
++        const index = yield* Ref.getAndUpdate(input.createCount, (count) => count + 1);
++        if (input.onWindowCreate) {
++          yield* input.onWindowCreate;
++        }
++        return input.windows?.[index] ?? input.window;
++      }),
+     main: Ref.get(input.mainWindow),
+     currentMainOrFirst: Ref.get(input.mainWindow).pipe(
+       Effect.map(Option.orElse(() => Option.fromNullishOr(input.fallbackWindow ?? null))),
+@@ -1991,4 +2070,471 @@ describe("DesktopWindow", () => {
+       }).pipe(Effect.provide(layer));
+     }),
+   );
++
++  it.effect("persists secondary windows across navigation, resize, maximize, close, and quit", () =>
++    Effect.gen(function* () {
++      const main = makeFakeBrowserWindow();
++      const secondaryOne = makeFakeBrowserWindow();
++      const secondaryTwo = makeFakeBrowserWindow();
++      secondaryOne.window.webContents.getURL = vi.fn(() => "t3code-dev://app/#/local/thread-1");
++      secondaryTwo.window.webContents.getURL = vi.fn(() => "t3code-dev://app/#/local/thread-2");
++      secondaryOne.getBounds.mockReturnValue({ x: 40, y: 60, width: 900, height: 700 });
++      secondaryOne.getNormalBounds.mockReturnValue({ x: 40, y: 60, width: 900, height: 700 });
++      secondaryTwo.getBounds.mockReturnValue({ x: 100, y: 120, width: 960, height: 720 });
++      secondaryTwo.getNormalBounds.mockReturnValue({ x: 100, y: 120, width: 960, height: 720 });
++
++      const createCount = yield* Ref.make(0);
++      const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
++      const mainWindowRouteUpdates: (string | null)[] = [];
++      const threadWindowsUpdates: (readonly DesktopAppSettings.PersistedThreadWindow[])[] = [];
++      const layer = layerTest({
++        window: main.window,
++        windows: [main.window, secondaryOne.window, secondaryTwo.window],
++        createCount,
++        mainWindow,
++        mainWindowRouteUpdates,
++        threadWindowsUpdates,
++      });
++
++      yield* Effect.gen(function* () {
++        const desktopWindow = yield* DesktopWindow.DesktopWindow;
++        const state = yield* DesktopState.DesktopState;
++        yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
++
++        main.webContentsListeners.get("did-navigate-in-page")?.(
++          {},
++          "t3code-dev://app/#/local/main-thread",
++          true,
++        );
++        main.webContentsListeners.get("did-navigate-in-page")?.(
++          {},
++          "t3code-dev://app/#/settings/general",
++          true,
++        );
++        yield* desktopWindow.flushMainWindowBounds;
++        assert.deepEqual(mainWindowRouteUpdates, ["/local/main-thread"]);
++
++        yield* desktopWindow.openThreadWindow({ environmentId: "local", threadId: "thread-1" });
++        yield* desktopWindow.openThreadWindow({ environmentId: "local", threadId: "thread-2" });
++        secondaryOne.windowListeners.get("ready-to-show")?.();
++        secondaryTwo.windowListeners.get("ready-to-show")?.();
++
++        secondaryOne.window.webContents.getURL = vi.fn(() => "t3code-dev://app/#/local/thread-9");
++        secondaryOne.webContentsListeners.get("did-navigate-in-page")?.(
++          {},
++          "t3code-dev://app/#/local/thread-9",
++          true,
++        );
++        secondaryOne.webContentsListeners.get("did-navigate-in-page")?.(
++          {},
++          "t3code-dev://app/#/settings/general",
++          true,
++        );
++        secondaryOne.isMaximized.mockReturnValue(true);
++        secondaryOne.windowListeners.get("maximize")?.();
++        yield* desktopWindow.flushThreadWindowBounds;
++
++        assert.deepEqual(threadWindowsUpdates.at(-1), [
++          {
++            route: "/local/thread-9",
++            bounds: { x: 40, y: 60, width: 900, height: 700 },
++            isMaximized: true,
++          },
++          {
++            route: "/local/thread-2",
++            bounds: { x: 100, y: 120, width: 960, height: 720 },
++            isMaximized: false,
++          },
++        ]);
++
++        secondaryTwo.windowListeners.get("closed")?.();
++        yield* Effect.yieldNow;
++        yield* desktopWindow.flushThreadWindowBounds;
++        assert.deepEqual(threadWindowsUpdates.at(-1), [
++          {
++            route: "/local/thread-9",
++            bounds: { x: 40, y: 60, width: 900, height: 700 },
++            isMaximized: true,
++          },
++        ]);
++
++        yield* Ref.set(state.quitting, true);
++        yield* desktopWindow.flushThreadWindowBounds;
++        secondaryOne.windowListeners.get("closed")?.();
++        yield* Effect.yieldNow;
++
++        assert.deepEqual(threadWindowsUpdates.at(-1), [
++          {
++            route: "/local/thread-9",
++            bounds: { x: 40, y: 60, width: 900, height: 700 },
++            isMaximized: true,
++          },
++        ]);
++      }).pipe(Effect.provide(layer));
++    }),
++  );
++
++  it.effect(
++    "restores main route and all secondary windows once on startup without duplicating on activate",
++    () =>
++      Effect.gen(function* () {
++        const main = makeFakeBrowserWindow();
++        const restoredOne = makeFakeBrowserWindow();
++        const restoredTwo = makeFakeBrowserWindow();
++        const recreatedMain = makeFakeBrowserWindow();
++        restoredOne.getBounds.mockReturnValue({ x: 100, y: 80, width: 900, height: 700 });
++        restoredOne.getNormalBounds.mockReturnValue({ x: 100, y: 80, width: 900, height: 700 });
++        restoredOne.maximize.mockImplementation(() => {
++          restoredOne.isMaximized.mockReturnValue(true);
++        });
++        const createCount = yield* Ref.make(0);
++        const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
++        const createdWindowOptions: Electron.BrowserWindowConstructorOptions[] = [];
++        const threadWindowsUpdates: (readonly DesktopAppSettings.PersistedThreadWindow[])[] = [];
++        const savedWindows: readonly DesktopAppSettings.PersistedThreadWindow[] = [
++          {
++            route: "/local/thread-a",
++            bounds: { x: 100, y: 80, width: 900, height: 700 },
++            isMaximized: true,
++          },
++          {
++            route: "/projects/demo",
++            bounds: { x: 3000, y: 80, width: 900, height: 700 },
++            isMaximized: false,
++          },
++        ];
++        const layer = layerTest({
++          window: main.window,
++          windows: [main.window, restoredOne.window, restoredTwo.window, recreatedMain.window],
++          createCount,
++          mainWindow,
++          createdWindowOptions,
++          threadWindowsUpdates,
++          desktopSettings: {
++            ...DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS,
++            mainWindowRoute: "/local/main-saved",
++            threadWindows: savedWindows,
++          },
++        });
++
++        yield* Effect.gen(function* () {
++          const desktopWindow = yield* DesktopWindow.DesktopWindow;
++          yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
++
++          assert.equal(yield* Ref.get(createCount), 3);
++          assert.deepEqual(main.loadURL.mock.calls, [["t3code-dev://app/#/local/main-saved"]]);
++          assert.deepEqual(restoredOne.loadURL.mock.calls, [["t3code-dev://app/#/local/thread-a"]]);
++          assert.deepEqual(restoredTwo.loadURL.mock.calls, [["t3code-dev://app/#/projects/demo"]]);
++          assert.equal(createdWindowOptions[1]?.x, 100);
++          assert.equal(createdWindowOptions[1]?.y, 80);
++          assert.equal(createdWindowOptions[2]?.x, 410);
++          assert.equal(createdWindowOptions[2]?.y, 165);
++
++          restoredOne.windowListeners.get("ready-to-show")?.();
++          restoredTwo.windowListeners.get("ready-to-show")?.();
++          assert.equal(restoredOne.maximize.mock.calls.length, 1);
++          assert.equal(restoredTwo.maximize.mock.calls.length, 0);
++
++          yield* desktopWindow.flushThreadWindowBounds;
++          assert.deepEqual(threadWindowsUpdates, []);
++
++          main.windowListeners.get("closed")?.();
++          yield* Effect.yieldNow;
++          yield* desktopWindow.activate;
++          assert.equal(yield* Ref.get(createCount), 4);
++        }).pipe(Effect.provide(layer));
++      }),
++  );
++
++  it.effect(
++    "keeps saved secondary windows across main close and subsequent before-quit flush on Linux",
++    () =>
++      Effect.gen(function* () {
++        const main = makeFakeBrowserWindow();
++        const secondary = makeFakeBrowserWindow();
++        const closeSecondary = vi.fn(() => {
++          secondary.windowListeners.get("closed")?.();
++        });
++        secondary.window.close = closeSecondary;
++        const createCount = yield* Ref.make(0);
++        const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
++        const threadWindowsUpdates: (readonly DesktopAppSettings.PersistedThreadWindow[])[] = [];
++        const savedWindows: readonly DesktopAppSettings.PersistedThreadWindow[] = [
++          {
++            route: "/local/thread-a",
++            bounds: { x: 100, y: 80, width: 900, height: 700 },
++            isMaximized: false,
++          },
++        ];
++        const layer = layerTest({
++          window: main.window,
++          windows: [main.window, secondary.window],
++          createCount,
++          mainWindow,
++          platform: "linux",
++          threadWindowsUpdates,
++          desktopSettings: {
++            ...DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS,
++            threadWindows: savedWindows,
++          },
++        });
++
++        yield* Effect.gen(function* () {
++          const desktopWindow = yield* DesktopWindow.DesktopWindow;
++          const state = yield* DesktopState.DesktopState;
++          yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
++          main.windowListeners.get("close")?.();
++          main.windowListeners.get("closed")?.();
++          yield* Effect.yieldNow;
++          yield* Ref.set(state.quitting, true);
++          yield* desktopWindow.flushThreadWindowBounds;
++          assert.equal(closeSecondary.mock.calls.length, 1);
++          assert.deepEqual(threadWindowsUpdates, []);
++        }).pipe(Effect.provide(layer));
++      }),
++  );
++
++  it.effect("reloads the current route after a renderer crash and clears route on home", () =>
++    Effect.gen(function* () {
++      const main = makeFakeBrowserWindow();
++      const createCount = yield* Ref.make(0);
++      const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
++      const mainWindowRouteUpdates: (string | null)[] = [];
++      const layer = layerTest({
++        window: main.window,
++        createCount,
++        mainWindow,
++        mainWindowRouteUpdates,
++        desktopSettings: {
++          ...DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS,
++          mainWindowRoute: "/local/thread-a",
++        },
++      });
++
++      yield* Effect.gen(function* () {
++        const desktopWindow = yield* DesktopWindow.DesktopWindow;
++        yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
++        assert.deepEqual(main.loadURL.mock.calls, [["t3code-dev://app/#/local/thread-a"]]);
++
++        main.webContentsListeners.get("did-navigate-in-page")?.(
++          {},
++          "t3code-dev://app/#/local/thread-b",
++          true,
++        );
++        yield* Effect.yieldNow;
++        assert.deepEqual(mainWindowRouteUpdates, ["/local/thread-b"]);
++
++        main.webContentsListeners.get("render-process-gone")?.(
++          {},
++          { reason: "crashed", exitCode: 1 },
++        );
++        yield* TestClock.adjust("500 millis");
++        assert.equal(main.loadURL.mock.calls.at(-1)?.[0], "t3code-dev://app/#/local/thread-b");
++
++        main.webContentsListeners.get("did-navigate-in-page")?.({}, "t3code-dev://app/#/", true);
++        yield* Effect.yieldNow;
++        assert.deepEqual(mainWindowRouteUpdates, ["/local/thread-b", null]);
++      }).pipe(Effect.provide(layer));
++    }),
++  );
++
++  it.effect(
++    "continues restoring remaining windows and keeps persistence enabled when one restore defects",
++    () =>
++      Effect.gen(function* () {
++        const main = makeFakeBrowserWindow();
++        const restoredTwo = makeFakeBrowserWindow();
++        const openedLater = makeFakeBrowserWindow();
++        const createCount = yield* Ref.make(0);
++        const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
++        const threadWindowsUpdates: (readonly DesktopAppSettings.PersistedThreadWindow[])[] = [];
++        let callIndex = 0;
++        const layer = layerTest({
++          window: main.window,
++          windows: [main.window, restoredTwo.window, restoredTwo.window, openedLater.window],
++          createCount,
++          mainWindow,
++          threadWindowsUpdates,
++          onWindowCreate: Effect.suspend(() => {
++            callIndex += 1;
++            return callIndex === 2 ? Effect.die("boom") : Effect.void;
++          }),
++          desktopSettings: {
++            ...DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS,
++            threadWindows: [
++              {
++                route: "/local/broken",
++                bounds: { x: 100, y: 80, width: 900, height: 700 },
++                isMaximized: false,
++              },
++              {
++                route: "/local/healthy",
++                bounds: { x: 140, y: 120, width: 900, height: 700 },
++                isMaximized: false,
++              },
++            ],
++          },
++        });
++
++        yield* Effect.gen(function* () {
++          const desktopWindow = yield* DesktopWindow.DesktopWindow;
++          yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
++          assert.deepEqual(restoredTwo.loadURL.mock.calls, [["t3code-dev://app/#/local/healthy"]]);
++
++          yield* desktopWindow.openThreadWindow({ environmentId: "local", threadId: "new-thread" });
++          assert.deepEqual(
++            threadWindowsUpdates.at(-1)?.map((entry) => entry.route),
++            ["/local/healthy", "/local/new-thread"],
++          );
++        }).pipe(Effect.provide(layer));
++      }),
++  );
++
++  it.effect(
++    "reopens all five windows with their routes, bounds, and maximized states after restart",
++    () =>
++      Effect.gen(function* () {
++        const allDisplays = [
++          {
++            bounds: { x: 0, y: 0, width: 2560, height: 1440 },
++            workArea: { x: 0, y: 30, width: 2560, height: 1410 },
++          },
++          {
++            bounds: { x: 2560, y: 0, width: 2560, height: 1440 },
++            workArea: { x: 2560, y: 30, width: 2560, height: 1410 },
++          },
++        ];
++        vi.mocked(Electron.screen.getAllDisplays).mockReturnValue(
++          allDisplays as unknown as Electron.Display[],
++        );
++        try {
++          let persistedSettings = DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS;
++          const makeSessionLayer = (
++            windows: readonly Electron.BrowserWindow[],
++            createdWindowOptions?: Electron.BrowserWindowConstructorOptions[],
++          ) =>
++            Effect.gen(function* () {
++              const createCount = yield* Ref.make(0);
++              const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(
++                Option.none(),
++              );
++              const layer = layerTest({
++                window: windows[0]!,
++                windows,
++                createCount,
++                mainWindow,
++                ...(createdWindowOptions ? { createdWindowOptions } : {}),
++                desktopSettings: persistedSettings,
++                onDesktopSettingsChange: (next) => {
++                  persistedSettings = next;
++                },
++              });
++              return { createCount, layer };
++            });
++
++          const session1Windows = Array.from({ length: 5 }, () => makeFakeBrowserWindow());
++          const [s1Main, s1W2, s1W3, s1W4, s1W5] = session1Windows as [
++            ReturnType<typeof makeFakeBrowserWindow>,
++            ReturnType<typeof makeFakeBrowserWindow>,
++            ReturnType<typeof makeFakeBrowserWindow>,
++            ReturnType<typeof makeFakeBrowserWindow>,
++            ReturnType<typeof makeFakeBrowserWindow>,
++          ];
++          const targetBounds = [
++            { x: 0, y: 30, width: 2560, height: 1410 },
++            { x: 2560, y: 30, width: 1280, height: 1410 },
++            { x: 3840, y: 30, width: 1280, height: 1410 },
++            { x: 100, y: 120, width: 1100, height: 780 },
++            { x: 2700, y: 120, width: 1100, height: 780 },
++          ] as const;
++          session1Windows.forEach((fake, index) => {
++            const bounds = targetBounds[index]!;
++            fake.getBounds.mockReturnValue(bounds);
++            fake.getNormalBounds.mockReturnValue(bounds);
++          });
++          s1Main.isMaximized.mockReturnValue(true);
++          s1W2.isMaximized.mockReturnValue(true);
++
++          const session1 = yield* makeSessionLayer(session1Windows.map((fake) => fake.window));
++          yield* Effect.gen(function* () {
++            const desktopWindow = yield* DesktopWindow.DesktopWindow;
++            const state = yield* DesktopState.DesktopState;
++            yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
++            s1Main.webContentsListeners.get("did-navigate-in-page")?.(
++              {},
++              "t3code-dev://app/#/local/thread-1",
++              true,
++            );
++            s1Main.windowListeners.get("maximize")?.();
++            yield* desktopWindow.openThreadWindow({ environmentId: "local", threadId: "thread-2" });
++            yield* desktopWindow.openThreadWindow({ environmentId: "local", threadId: "thread-3" });
++            yield* desktopWindow.openThreadWindow({ environmentId: "local", threadId: "thread-4" });
++            yield* desktopWindow.openThreadWindow({ environmentId: "local", threadId: "thread-5" });
++            for (const fake of [s1W2, s1W3, s1W4, s1W5]) {
++              fake.windowListeners.get("ready-to-show")?.();
++            }
++            s1W2.windowListeners.get("maximize")?.();
++            for (const fake of [s1W3, s1W4, s1W5]) {
++              fake.windowListeners.get("move")?.();
++            }
++            yield* Ref.set(state.quitting, true);
++            yield* desktopWindow.flushMainWindowBounds;
++            yield* desktopWindow.flushThreadWindowBounds;
++            for (const fake of session1Windows) {
++              fake.windowListeners.get("closed")?.();
++            }
++            yield* Effect.yieldNow;
++          }).pipe(Effect.provide(session1.layer));
++
++          assert.equal(persistedSettings.mainWindowRoute, "/local/thread-1");
++          assert.equal(persistedSettings.threadWindows.length, 4);
++
++          const session2Windows = Array.from({ length: 5 }, () => makeFakeBrowserWindow());
++          const session2Options: Electron.BrowserWindowConstructorOptions[] = [];
++          const session2 = yield* makeSessionLayer(
++            session2Windows.map((fake) => fake.window),
++            session2Options,
++          );
++          yield* Effect.gen(function* () {
++            const desktopWindow = yield* DesktopWindow.DesktopWindow;
++            yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
++            for (const fake of session2Windows) {
++              fake.windowListeners.get("ready-to-show")?.();
++            }
++          }).pipe(Effect.provide(session2.layer));
++
++          assert.equal(yield* Ref.get(session2.createCount), 5);
++          assert.deepEqual(
++            session2Windows.map((fake) => fake.loadURL.mock.calls[0]?.[0]),
++            [
++              "t3code-dev://app/#/local/thread-1",
++              "t3code-dev://app/#/local/thread-2",
++              "t3code-dev://app/#/local/thread-3",
++              "t3code-dev://app/#/local/thread-4",
++              "t3code-dev://app/#/local/thread-5",
++            ],
++          );
++          assert.deepEqual(
++            session2Options.map((option) => ({
++              x: option.x,
++              y: option.y,
++              width: option.width,
++              height: option.height,
++            })),
++            [...targetBounds],
++          );
++          assert.deepEqual(
++            session2Windows.map((fake) => fake.maximize.mock.calls.length),
++            [1, 1, 0, 0, 0],
++          );
++        } finally {
++          vi.mocked(Electron.screen.getAllDisplays).mockReturnValue([
++            {
++              bounds: { x: 0, y: 0, width: 1920, height: 1080 },
++              workArea: { x: 0, y: 30, width: 1920, height: 1050 },
++            },
++          ] as unknown as Electron.Display[]);
++        }
++      }),
++  );
+ });
+diff --git a/apps/desktop/src/window/DesktopWindow.ts b/apps/desktop/src/window/DesktopWindow.ts
+index 0ef08e7c95a8688e09a97c6a5a9880af9852fc02..72fd1aab1b4a7f4c7340b05588cfbba3f8707faa 100644
+--- a/apps/desktop/src/window/DesktopWindow.ts
++++ b/apps/desktop/src/window/DesktopWindow.ts
+@@ -53,7 +53,10 @@ import { copyContextMenuImage } from "./ContextMenuImage.ts";
+ import { SECONDARY_WINDOW_ARGUMENT } from "./AppWindowRole.ts";
+ import { installAppWindowRemoteRequestHeaderPolicy } from "./RemoteRequestHeaders.ts";
+ import {
+-  buildThreadWindowUrl,
++  buildAppWindowUrl,
++  buildThreadRoutePath,
++  extractRestorableWindowRoute,
++  resolveRestoredThreadWindowBounds,
+   resolveThreadWindowBounds,
+   type ThreadWindowRef,
+   windowFitsWithinDisplay,
+@@ -242,6 +245,74 @@ function readDisplayBoundsOrEmpty(): readonly DisplayBounds[] {
+   }
+ }
+ 
++interface PersistableWindowState {
++  readonly bounds: DesktopAppSettings.DesktopWindowBounds;
++  readonly isMaximized: boolean;
++}
++
++function readWindowPersistableState(
++  window: Electron.BrowserWindow,
++  previous: PersistableWindowState | null,
++): PersistableWindowState | null {
++  if (window.isDestroyed()) {
++    return null;
++  }
++  // Minimized windows report stale state on some platforms (macOS: not maximized, the
++  // pre-move normal frame; Windows: -32000), so they keep the state seen before minimizing.
++  if (window.isMinimized()) {
++    return previous;
++  }
++  const isMaximized = window.isMaximized();
++  const bounds =
++    window.isFullScreen() || isMaximized
++      ? normalBoundsOnWindowDisplay(
++          window.getNormalBounds(),
++          window.getBounds(),
++          readDisplayBoundsOrEmpty(),
++        )
++      : window.getBounds();
++  const persistableBounds = DesktopAppSettings.normalizeMainWindowBounds({
++    x: Math.round(bounds.x),
++    y: Math.round(bounds.y),
++    width: Math.round(bounds.width),
++    height: Math.round(bounds.height),
++  });
++  return persistableBounds === null ? null : { bounds: persistableBounds, isMaximized };
++}
++
++function readAllDisplaysOrEmpty(): readonly Electron.Display[] {
++  try {
++    return Electron.screen.getAllDisplays();
++  } catch {
++    return [];
++  }
++}
++
++function resolveAnchorWorkArea(
++  main: Option.Option<Electron.BrowserWindow>,
++  displays: readonly Electron.Display[],
++): DesktopAppSettings.DesktopWindowBounds {
++  const mainBounds = Option.map(main, (window) => window.getBounds());
++  try {
++    const anchor = Option.match(mainBounds, {
++      onNone: () => Electron.screen.getPrimaryDisplay(),
++      onSome: (bounds) => Electron.screen.getDisplayMatching(bounds),
++    });
++    return anchor.workArea ?? anchor.bounds;
++  } catch {
++    const fallback = displays[0];
++    return (
++      fallback?.workArea ??
++      fallback?.bounds ?? {
++        x: 0,
++        y: 0,
++        width: DesktopAppSettings.DEFAULT_MAIN_WINDOW_SIZE.width,
++        height: DesktopAppSettings.DEFAULT_MAIN_WINDOW_SIZE.height,
++      }
++    );
++  }
++}
++
+ function windowBoundsEqual(
+   left: DesktopAppSettings.DesktopWindowBounds,
+   right: DesktopAppSettings.DesktopWindowBounds,
+@@ -418,9 +489,24 @@ export const make = Effect.gen(function* () {
+   const revealMain = Effect.fn("desktop.window.revealMain")((window: Electron.BrowserWindow) =>
+     Effect.suspend(() => pendingMainReveals.get(window) ?? electronWindow.reveal(window)),
+   );
+-  let flushThreadWindowBounds: Effect.Effect<void> = Effect.void;
+   let flushMainWindowBounds: Effect.Effect<void> = Effect.void;
+-  const secondaryWindows = new Map<Electron.BrowserWindow, string>();
++  interface SecondaryWindowEntry {
++    route: string;
++    readonly persistedBounds: DesktopAppSettings.DesktopWindowBounds;
++    boundsPersistenceEnabled: boolean;
++    fallbackBounds: DesktopAppSettings.DesktopWindowBounds | null;
++    fallbackMaximized: boolean;
++    lastPersistableState: PersistableWindowState | null;
++    isMaximized: boolean;
++    revealed: boolean;
++  }
++  const secondaryWindows = new Map<Electron.BrowserWindow, SecondaryWindowEntry>();
++  const closingSecondaryWithMain = new WeakSet<Electron.BrowserWindow>();
++  let restoringThreadWindows = false;
++  let startupRestoreIncomplete = false;
++  let threadWindowsFrozen = false;
++  let restoredThreadWindowsOnStartup = false;
++  let lastMovedThreadWindowBounds: DesktopAppSettings.DesktopWindowBounds | null = null;
+   const liveSecondaryWindows = () =>
+     [...secondaryWindows.keys()].filter((window) => !window.isDestroyed());
+   const threadWindowMutex = yield* Semaphore.make(1);
+@@ -584,11 +670,13 @@ export const make = Effect.gen(function* () {
+     {
+       surface,
+       applicationUrl,
++      getApplicationUrl,
+       beforeReveal,
+       afterReveal,
+     }: {
+       readonly surface: "main" | "thread";
+       readonly applicationUrl: string;
++      readonly getApplicationUrl?: () => string;
+       readonly beforeReveal?: () => void;
+       readonly afterReveal?: Effect.Effect<void>;
+     },
+@@ -757,7 +845,7 @@ export const make = Effect.gen(function* () {
+       if (window.isDestroyed()) {
+         return;
+       }
+-      void window.loadURL(applicationUrl).catch(() => undefined);
++      void window.loadURL(getApplicationUrl?.() ?? applicationUrl).catch(() => undefined);
+     };
+     const scheduleDevelopmentLoadRetry = () => {
+       if (developmentLoadRetryFiber !== undefined || window.isDestroyed()) {
+@@ -1031,37 +1119,28 @@ export const make = Effect.gen(function* () {
+ 
+     pendingMainReveals.set(window, Effect.void);
+     let boundsPersistenceEnabled = persistedBounds === null || restoredPersistedBounds;
+-    let lastPersistableState: {
+-      readonly bounds: DesktopAppSettings.DesktopWindowBounds;
+-      readonly isMaximized: boolean;
+-    } | null = null;
++    let lastPersistableState: PersistableWindowState | null = null;
+     const readPersistableState = () => {
+-      if (window.isDestroyed()) {
+-        return null;
+-      }
+-      // Minimized windows report stale state on some platforms (macOS: not maximized, the
+-      // pre-move normal frame; Windows: -32000), so they keep the state seen before minimizing.
+-      if (window.isMinimized()) {
+-        return lastPersistableState;
+-      }
+-      const isMaximized = window.isMaximized();
+-      const bounds =
+-        window.isFullScreen() || isMaximized
+-          ? normalBoundsOnWindowDisplay(
+-              window.getNormalBounds(),
+-              window.getBounds(),
+-              readDisplayBoundsOrEmpty(),
+-            )
+-          : window.getBounds();
+-      const persistableBounds = DesktopAppSettings.normalizeMainWindowBounds({
+-        x: Math.round(bounds.x),
+-        y: Math.round(bounds.y),
+-        width: Math.round(bounds.width),
+-        height: Math.round(bounds.height),
+-      });
+-      lastPersistableState =
+-        persistableBounds === null ? null : { bounds: persistableBounds, isMaximized };
+-      return lastPersistableState;
++      const next = readWindowPersistableState(window, lastPersistableState);
++      lastPersistableState = next;
++      return next;
++    };
++    const baseUrl = getDesktopUrl(environment.isDevelopment);
++    let currentMainRoute = persistedSettings.mainWindowRoute;
++    const persistMainRoute = (rawUrl: string) => {
++      const extracted = extractRestorableWindowRoute(rawUrl, baseUrl, { allowRoot: true });
++      if (extracted === null) return;
++      const nextRoute = extracted === "/" ? null : extracted;
++      if (nextRoute === currentMainRoute) return;
++      currentMainRoute = nextRoute;
++      runFork(
++        desktopSettings.setMainWindowRoute(nextRoute).pipe(
++          Effect.asVoid,
++          Effect.catch((error) =>
++            logWindowWarning("failed to persist main window route", { message: error.message }),
++          ),
++        ),
++      );
+     };
+     const fallbackWindowBounds = boundsPersistenceEnabled
+       ? null
+@@ -1087,7 +1166,26 @@ export const make = Effect.gen(function* () {
+       boundsPersistenceEnabled = true;
+       boundsPersistence.schedule();
+     };
+-    flushMainWindowBounds = boundsPersistence.flush;
++    flushMainWindowBounds = boundsPersistence.flush.pipe(
++      Effect.andThen(
++        Effect.suspend(() => {
++          if (window.isDestroyed()) return Effect.void;
++          const extracted = extractRestorableWindowRoute(window.webContents.getURL(), baseUrl, {
++            allowRoot: true,
++          });
++          if (extracted === null) return Effect.void;
++          const liveRoute = extracted === "/" ? null : extracted;
++          if (liveRoute === currentMainRoute) return Effect.void;
++          currentMainRoute = liveRoute;
++          return desktopSettings.setMainWindowRoute(liveRoute).pipe(
++            Effect.asVoid,
++            Effect.catch((error) =>
++              logWindowWarning("failed to persist main window route", { message: error.message }),
++            ),
++          );
++        }),
++      ),
++    );
+ 
+     yield* previewManager.setMainWindow(window);
+     if (yield* Ref.get(desktopState.quitting)) {
+@@ -1131,16 +1229,37 @@ export const make = Effect.gen(function* () {
+       void runPromise(previewManager.prepareWebview(contents));
+     });
+ 
++    window.webContents.on("did-navigate-in-page", (_event, url, isMainFrame) => {
++      if (isMainFrame) persistMainRoute(url);
++    });
++    window.webContents.on("did-navigate", (_event, url) => {
++      persistMainRoute(url);
++    });
+     window.on("resize", scheduleBoundsPersist);
+     window.on("move", scheduleBoundsPersist);
+     window.on("maximize", scheduleBoundsPersist);
+     window.on("unmaximize", scheduleBoundsPersist);
+     window.on("close", () => {
+-      runFork(boundsPersistence.flush);
++      runFork(
++        Ref.get(desktopState.quitting).pipe(
++          Effect.flatMap((quitting) =>
++            quitting
++              ? Effect.void
++              : flushMainWindowBounds.pipe(
++                  Effect.andThen(
++                    environment.platform !== "darwin"
++                      ? threadWindowsPersistence.flush
++                      : Effect.void,
++                  ),
++                ),
++          ),
++        ),
++      );
+     });
+     const { loadApplication, revealWhenReady } = yield* installAppWindowWiring(window, {
+       surface: "main",
+-      applicationUrl: getDesktopUrl(environment.isDevelopment),
++      applicationUrl: buildAppWindowUrl(baseUrl, persistedSettings.mainWindowRoute),
++      getApplicationUrl: () => buildAppWindowUrl(baseUrl, currentMainRoute),
+       beforeReveal: () => {
+         pendingMainReveals.delete(window);
+         if (persistedSettings.mainWindowMaximized) window.maximize();
+@@ -1159,86 +1278,260 @@ export const make = Effect.gen(function* () {
+       boundsPersistence.clear();
+       void runPromise(electronWindow.clearMain(Option.some(window)));
+       if (environment.platform !== "darwin") {
+-        for (const window of liveSecondaryWindows()) window.close();
++        threadWindowsFrozen = true;
++        for (const secondary of liveSecondaryWindows()) {
++          closingSecondaryWithMain.add(secondary);
++          secondary.close();
++        }
+       }
+     });
+ 
+     return Option.some(window);
+   });
+ 
++  const snapshotThreadWindows = (): readonly DesktopAppSettings.PersistedThreadWindow[] => {
++    const baseUrl = getDesktopUrl(environment.isDevelopment);
++    const snapshots: DesktopAppSettings.PersistedThreadWindow[] = [];
++    for (const [window, entry] of secondaryWindows) {
++      if (window.isDestroyed()) continue;
++      const liveRoute = extractRestorableWindowRoute(window.webContents.getURL(), baseUrl, {
++        allowRoot: true,
++      });
++      if (liveRoute !== null) entry.route = liveRoute;
++      if (entry.revealed && entry.boundsPersistenceEnabled) {
++        const state = readWindowPersistableState(window, entry.lastPersistableState);
++        if (state !== null) {
++          entry.lastPersistableState = state;
++          entry.isMaximized = state.isMaximized;
++        }
++      }
++      const bounds = entry.boundsPersistenceEnabled
++        ? (entry.lastPersistableState?.bounds ?? entry.persistedBounds)
++        : entry.persistedBounds;
++      const isMaximized = entry.boundsPersistenceEnabled
++        ? (entry.lastPersistableState?.isMaximized ?? entry.isMaximized)
++        : entry.fallbackMaximized;
++      snapshots.push({
++        route: entry.route,
++        bounds,
++        isMaximized,
++      });
++    }
++    return snapshots;
++  };
++
++  const threadWindowsPersistence = makeBoundsPersistence(() => {
++    if (restoringThreadWindows || startupRestoreIncomplete || threadWindowsFrozen) return undefined;
++    return desktopSettings.setThreadWindows(snapshotThreadWindows(), lastMovedThreadWindowBounds);
++  }, "thread");
++
++  const createSecondaryWindow = Effect.fn("desktop.window.createSecondaryWindow")(
++    function* (input: {
++      readonly route: string;
++      readonly bounds: DesktopAppSettings.DesktopWindowBounds;
++      readonly persistedBounds: DesktopAppSettings.DesktopWindowBounds;
++      readonly restoredBounds: boolean;
++      readonly isMaximized: boolean;
++    }) {
++      const baseUrl = getDesktopUrl(environment.isDevelopment);
++      const applicationUrl = buildAppWindowUrl(baseUrl, input.route);
++      const options = yield* getAppWindowOptions(input.bounds, "thread");
++      if (yield* Ref.get(desktopState.quitting)) return Option.none<Electron.BrowserWindow>();
++      const window = yield* electronWindow.create(options, { auxiliary: true });
++      const entry: SecondaryWindowEntry = {
++        route: input.route,
++        persistedBounds: input.persistedBounds,
++        boundsPersistenceEnabled: input.restoredBounds,
++        fallbackBounds: null,
++        fallbackMaximized: input.isMaximized,
++        lastPersistableState: { bounds: input.bounds, isMaximized: input.isMaximized },
++        isMaximized: input.isMaximized,
++        revealed: false,
++      };
++      if (!input.restoredBounds) {
++        entry.fallbackBounds = readWindowPersistableState(window, null)?.bounds ?? input.bounds;
++      }
++      secondaryWindows.set(window, entry);
++      yield* electronWindow.registerAppWindow(window);
++
++      const updateSecondaryRoute = (rawUrl: string) => {
++        const nextRoute = extractRestorableWindowRoute(rawUrl, baseUrl, { allowRoot: true });
++        if (nextRoute === null || nextRoute === entry.route) return;
++        entry.route = nextRoute;
++        if (!restoringThreadWindows) runFork(threadWindowsPersistence.flush);
++      };
++      const updateSecondaryBounds = (immediate: boolean) => {
++        if (!entry.revealed) return;
++        const state = readWindowPersistableState(window, entry.lastPersistableState);
++        if (state === null) return;
++        if (
++          !entry.boundsPersistenceEnabled &&
++          entry.fallbackBounds !== null &&
++          windowBoundsEqual(state.bounds, entry.fallbackBounds) &&
++          state.isMaximized === entry.fallbackMaximized
++        ) {
++          return;
++        }
++        entry.boundsPersistenceEnabled = true;
++        entry.lastPersistableState = state;
++        entry.isMaximized = state.isMaximized;
++        lastMovedThreadWindowBounds = state.bounds;
++        if (immediate) runFork(threadWindowsPersistence.flush);
++        else threadWindowsPersistence.schedule();
++      };
++
++      window.webContents.on("did-navigate-in-page", (_event, url, isMainFrame) => {
++        if (isMainFrame) updateSecondaryRoute(url);
++      });
++      window.webContents.on("did-navigate", (_event, url) => {
++        updateSecondaryRoute(url);
++      });
++      window.on("move", () => updateSecondaryBounds(false));
++      window.on("resize", () => updateSecondaryBounds(false));
++      window.on("maximize", () => updateSecondaryBounds(true));
++      window.on("unmaximize", () => updateSecondaryBounds(true));
++      window.on("close", () => {
++        if (!entry.revealed || !entry.boundsPersistenceEnabled) return;
++        const state = readWindowPersistableState(window, entry.lastPersistableState);
++        if (state !== null) {
++          entry.lastPersistableState = state;
++          entry.isMaximized = state.isMaximized;
++          lastMovedThreadWindowBounds = state.bounds;
++        }
++      });
++      window.once("closed", () => {
++        secondaryWindows.delete(window);
++        if (closingSecondaryWithMain.has(window) || restoringThreadWindows) return;
++        runFork(
++          Ref.get(desktopState.quitting).pipe(
++            Effect.flatMap((quitting) => (quitting ? Effect.void : threadWindowsPersistence.flush)),
++          ),
++        );
++      });
++
++      const { loadApplication } = yield* installAppWindowWiring(window, {
++        surface: "thread",
++        applicationUrl,
++        getApplicationUrl: () => buildAppWindowUrl(baseUrl, entry.route),
++        beforeReveal: () => {
++          entry.revealed = true;
++          if (input.isMaximized) window.maximize();
++        },
++      });
++      if (yield* Ref.get(desktopState.quitting)) {
++        if (!window.isDestroyed()) window.destroy();
++        return Option.none<Electron.BrowserWindow>();
++      }
++      loadApplication();
++      return Option.some(window);
++    },
++  );
++
++  const restorePersistedThreadWindows = Effect.gen(function* () {
++    if (yield* Ref.get(desktopState.quitting)) return;
++    const { threadWindows: savedWindows } = yield* desktopSettings.get;
++    if (savedWindows.length === 0) return;
++    restoringThreadWindows = true;
++    startupRestoreIncomplete = true;
++    yield* Effect.gen(function* () {
++      const main = yield* electronWindow.main;
++      const displays = readAllDisplaysOrEmpty();
++      const anchorWorkArea = resolveAnchorWorkArea(main, displays);
++      for (const savedWindow of savedWindows.slice(
++        0,
++        DesktopAppSettings.MAX_PERSISTED_THREAD_WINDOWS,
++      )) {
++        if (yield* Ref.get(desktopState.quitting)) return;
++        const { bounds, restored } = resolveRestoredThreadWindowBounds({
++          saved: savedWindow.bounds,
++          displays,
++          anchorWorkArea,
++          occupiedOrigins: liveSecondaryWindows().map((window) => window.getNormalBounds()),
++        });
++        yield* createSecondaryWindow({
++          route: savedWindow.route,
++          bounds,
++          persistedBounds: savedWindow.bounds,
++          restoredBounds: restored,
++          isMaximized: savedWindow.isMaximized,
++        }).pipe(
++          Effect.catchCause((cause) =>
++            logWindowWarning("failed to restore secondary window", {
++              route: savedWindow.route,
++              cause,
++            }),
++          ),
++        );
++      }
++    }).pipe(
++      Effect.ensuring(
++        Effect.gen(function* () {
++          restoringThreadWindows = false;
++          if (!(yield* Ref.get(desktopState.quitting))) {
++            startupRestoreIncomplete = false;
++          }
++        }),
++      ),
++    );
++  }).pipe(
++    threadWindowMutex.withPermits(1),
++    Effect.withSpan("desktop.window.restorePersistedThreadWindows"),
++  );
++
+   const openThreadWindow = Effect.fn("DesktopWindow.openThreadWindow")(function* (
+     ref: ThreadWindowRef,
+   ) {
+     if (yield* Ref.get(desktopState.quitting)) return;
++    const baseUrl = getDesktopUrl(environment.isDevelopment);
+     const focus = (window: Electron.BrowserWindow) => {
+       if (window.isMinimized()) window.restore();
+       window.show();
+       window.focus();
+     };
+-    const existing = [...secondaryWindows].find(
+-      ([window, openedUrl]) =>
+-        !window.isDestroyed() && windowShowsThread(window.webContents.getURL() || openedUrl, ref),
+-    )?.[0];
++    const existing = [...secondaryWindows].find(([window, entry]) => {
++      if (window.isDestroyed()) return false;
++      const liveUrl = window.webContents.getURL();
++      const effectiveUrl = liveUrl.includes("#")
++        ? liveUrl
++        : buildAppWindowUrl(baseUrl, entry.route);
++      return windowShowsThread(effectiveUrl, ref);
++    })?.[0];
+     if (existing !== undefined) {
+       focus(existing);
+       return;
+     }
+     const main = yield* electronWindow.main;
+     const { threadWindowBounds: saved } = yield* desktopSettings.get;
+-    const displays = Electron.screen.getAllDisplays();
+-    const mainBounds = Option.map(main, (window) => window.getBounds());
+-    const anchor = Option.match(mainBounds, {
+-      onNone: () => Electron.screen.getPrimaryDisplay(),
+-      onSome: (bounds) => Electron.screen.getDisplayMatching(bounds),
+-    });
++    const displays = readAllDisplaysOrEmpty();
++    const anchorWorkArea = resolveAnchorWorkArea(main, displays);
+     const bounds = resolveThreadWindowBounds({
+       saved,
+-      displays,
+-      anchorWorkArea: anchor.workArea,
++      displays: displays.map((display) => ({ workArea: display.workArea ?? display.bounds })),
++      anchorWorkArea,
+       occupiedOrigins: liveSecondaryWindows().map((window) => window.getNormalBounds()),
+     });
+-    const options = yield* getAppWindowOptions(bounds, "thread");
+-    if (yield* Ref.get(desktopState.quitting)) return;
+-    const applicationUrl = buildThreadWindowUrl(getDesktopUrl(environment.isDevelopment), ref);
+-    const window = yield* electronWindow.create(options, { auxiliary: true });
+-    secondaryWindows.set(window, applicationUrl);
+-    window.once("closed", () => secondaryWindows.delete(window));
+-    yield* electronWindow.registerAppWindow(window);
+-
+-    const persistence = makeBoundsPersistence(() => {
+-      if (window.isDestroyed()) return undefined;
+-      const normalBounds = DesktopAppSettings.normalizeMainWindowBounds(window.getNormalBounds());
+-      return normalBounds === null
+-        ? undefined
+-        : desktopSettings.setThreadWindowBounds(normalBounds);
+-    }, "thread");
+-    const schedule = () => {
+-      flushThreadWindowBounds = persistence.flush;
+-      persistence.schedule();
+-    };
+-    window.on("move", schedule);
+-    window.on("resize", schedule);
+-    window.on("close", () => {
+-      flushThreadWindowBounds = persistence.flush;
+-      runFork(persistence.flush);
++    const created = yield* createSecondaryWindow({
++      route: buildThreadRoutePath(ref),
++      bounds,
++      persistedBounds: bounds,
++      restoredBounds: true,
++      isMaximized: false,
+     });
+-    window.once("closed", persistence.clear);
+-    const { loadApplication } = yield* installAppWindowWiring(window, {
+-      surface: "thread",
+-      applicationUrl,
+-    });
+-    if (yield* Ref.get(desktopState.quitting)) {
+-      if (!window.isDestroyed()) window.destroy();
+-      return;
++    if (Option.isSome(created) && !(yield* Ref.get(desktopState.quitting))) {
++      yield* threadWindowsPersistence.flush;
+     }
+-    loadApplication();
+   }, threadWindowMutex.withPermits(1));
+ 
+   const createMain = Effect.gen(function* () {
+     const window = yield* createWindow();
+     if (Option.isSome(window)) {
+       mainClosedDuringStartup = false;
++      threadWindowsFrozen = false;
+       yield* logWindowInfo("main window created");
++      if (!restoredThreadWindowsOnStartup) {
++        restoredThreadWindowsOnStartup = true;
++        yield* restorePersistedThreadWindows;
++      }
+     }
+     return window;
+   }).pipe(Effect.withSpan("desktop.window.createMain"));
+@@ -1426,7 +1719,7 @@ export const make = Effect.gen(function* () {
+     handleBackendNotReady: Ref.set(backendReadyRef, false).pipe(
+       Effect.withSpan("desktop.window.handleBackendNotReady"),
+     ),
+-    flushThreadWindowBounds: Effect.suspend(() => flushThreadWindowBounds).pipe(
++    flushThreadWindowBounds: Effect.suspend(() => threadWindowsPersistence.flush).pipe(
+       Effect.withSpan("desktop.window.flushThreadWindowBounds"),
+     ),
+     flushMainWindowBounds: Effect.suspend(() => flushMainWindowBounds).pipe(
+diff --git a/apps/desktop/src/window/ThreadWindows.test.ts b/apps/desktop/src/window/ThreadWindows.test.ts
+index 179056a39aab2206761d9388573b9d5fafc681cd..5374df00183204248b92b1629be268452589e531 100644
+--- a/apps/desktop/src/window/ThreadWindows.test.ts
++++ b/apps/desktop/src/window/ThreadWindows.test.ts
+@@ -1,7 +1,10 @@
+ import { assert, it } from "@effect/vitest";
+ 
+ import {
+-  buildThreadWindowUrl,
++  buildAppWindowUrl,
++  buildThreadRoutePath,
++  extractRestorableWindowRoute,
++  resolveRestoredThreadWindowBounds,
+   windowShowsThread,
+   resolveThreadWindowBounds,
+ } from "./ThreadWindows.ts";
+@@ -12,8 +15,9 @@ const baseUrl = "t3code://app/";
+ 
+ it.each([
+   [baseUrl + "#/local/thread", ref, true],
+-  [buildThreadWindowUrl(baseUrl, escapedRef), escapedRef, true],
++  [buildAppWindowUrl(baseUrl, buildThreadRoutePath(escapedRef)), escapedRef, true],
+   [baseUrl + "#/local/thread?panel=diff", ref, true],
++  [baseUrl + "#/local/thread#citation-1", ref, true],
+   [baseUrl + "#/other/thread", ref, false],
+   [baseUrl + "#/local/other", ref, false],
+   [baseUrl + "#/draft/abc", ref, false],
+@@ -66,7 +70,9 @@ it("restores visible bounds, falls back to the anchor, and cascades collisions",
+ it.each(["t3code://app/", "t3code-dev://app/?existing=1"])(
+   "adds the thread hash route to %s",
+   (base) => {
+-    const result = new URL(buildThreadWindowUrl(base, { environmentId: "a/b", threadId: "c?#d" }));
++    const result = new URL(
++      buildAppWindowUrl(base, buildThreadRoutePath({ environmentId: "a/b", threadId: "c?#d" })),
++    );
+     assert.equal(result.protocol, new URL(base).protocol);
+     assert.equal(result.host, "app");
+     assert.equal(result.searchParams.get("existing"), new URL(base).searchParams.get("existing"));
+@@ -74,3 +80,72 @@ it.each(["t3code://app/", "t3code-dev://app/?existing=1"])(
+     assert.equal(result.hash, "#/a%2Fb/c%3F%23d");
+   },
+ );
++
++it.each([
++  ["t3code://app/#/local/thread-1", "/local/thread-1"],
++  ["t3code://app/#/local/thread-1?panel=diff#cite-1", "/local/thread-1"],
++  ["t3code://app/#/a%2Fb/c%3F%23d", "/a%2Fb/c%3F%23d"],
++  ["t3code://app/#/threads/local/thread-1", "/threads/local/thread-1"],
++  ["t3code://app/#/linked/via/remote/thread-1", "/linked/via/remote/thread-1"],
++  ["t3code://app/#/projects/my-project", "/projects/my-project"],
++  ["t3code://app/#/pull-requests", "/pull-requests"],
++  ["t3code://app/#/issues", "/issues"],
++  ["t3code://app/#/workflows", "/workflows"],
++  ["t3code://app/", null],
++  ["t3code://app/#/", null],
++  ["t3code://app/#/settings/general", null],
++  ["t3code://app/#/usage", null],
++  ["t3code://app/#/draft/draft-1", null],
++  ["t3code://app/#/pair", null],
++  ["t3code://app/#/welcome", null],
++  ["t3code://app/#/guest", null],
++  ["t3code://app/#/../etc", null],
++  ["https://example.com/#/local/thread-1", null],
++] as const)("extracts restorable window route from %s", (url, expected) => {
++  assert.equal(extractRestorableWindowRoute(url, baseUrl), expected);
++});
++
++it.each([
++  ["t3code://app/#/", "/"],
++  ["t3code://app/", null],
++  ["t3code://app/#/settings/general", null],
++] as const)("distinguishes root hash from empty or modal hash for %s", (url, expected) => {
++  assert.equal(extractRestorableWindowRoute(url, baseUrl, { allowRoot: true }), expected);
++});
++
++it("builds app window URLs with and without a restored route", () => {
++  assert.equal(buildAppWindowUrl(baseUrl, null), baseUrl);
++  assert.equal(buildAppWindowUrl(baseUrl, "/"), baseUrl);
++  assert.equal(buildAppWindowUrl(baseUrl, "/local/thread-1"), `${baseUrl}#/local/thread-1`);
++});
++
++it("restores saved display bounds directly and falls back with cascade when disconnected", () => {
++  const primary = {
++    bounds: { x: 0, y: 0, width: 1200, height: 900 },
++    workArea: { x: 0, y: 30, width: 1200, height: 870 },
++  };
++  const external = {
++    bounds: { x: 1200, y: 0, width: 1440, height: 900 },
++    workArea: { x: 1200, y: 30, width: 1440, height: 870 },
++  };
++  const savedOnExternal = { x: 1200, y: 0, width: 1440, height: 900 };
++
++  assert.deepEqual(
++    resolveRestoredThreadWindowBounds({
++      saved: savedOnExternal,
++      displays: [primary, external],
++      anchorWorkArea: primary.workArea,
++      occupiedOrigins: [{ x: 1200, y: 0 }],
++    }),
++    { bounds: savedOnExternal, restored: true },
++  );
++
++  const fallback = resolveRestoredThreadWindowBounds({
++    saved: savedOnExternal,
++    displays: [primary],
++    anchorWorkArea: primary.workArea,
++    occupiedOrigins: [{ x: 50, y: 75 }],
++  });
++  assert.isFalse(fallback.restored);
++  assert.deepEqual(fallback.bounds, { x: 74, y: 99, width: 1100, height: 780 });
++});
+diff --git a/apps/desktop/src/window/ThreadWindows.ts b/apps/desktop/src/window/ThreadWindows.ts
+index 8156627cfcf138a7602b673be0260e549c47e463..8cddd1b9054dddbda43cf016f3305ea3e7af83a0 100644
+--- a/apps/desktop/src/window/ThreadWindows.ts
++++ b/apps/desktop/src/window/ThreadWindows.ts
+@@ -1,5 +1,6 @@
+ import {
+   DEFAULT_MAIN_WINDOW_SIZE,
++  normalizeRestorableWindowRoute,
+   type DesktopWindowBounds,
+ } from "../settings/DesktopAppSettings.ts";
+ 
+@@ -64,15 +65,63 @@ export function resolveThreadWindowBounds(input: {
+   return initial;
+ }
+ 
+-export function buildThreadWindowUrl(baseUrl: string, ref: ThreadWindowRef): string {
++export function resolveRestoredThreadWindowBounds(input: {
++  readonly saved: DesktopWindowBounds;
++  readonly displays: readonly {
++    readonly bounds: DesktopWindowBounds;
++    readonly workArea?: DesktopWindowBounds;
++  }[];
++  readonly anchorWorkArea: DesktopWindowBounds;
++  readonly occupiedOrigins: readonly { readonly x: number; readonly y: number }[];
++}): { readonly bounds: DesktopWindowBounds; readonly restored: boolean } {
++  if (input.displays.some(({ bounds }) => windowFitsWithinDisplay(input.saved, bounds))) {
++    return { bounds: input.saved, restored: true };
++  }
++  return {
++    bounds: resolveThreadWindowBounds({
++      saved: null,
++      displays: input.displays.map((display) => ({
++        workArea: display.workArea ?? display.bounds,
++      })),
++      anchorWorkArea: input.anchorWorkArea,
++      occupiedOrigins: input.occupiedOrigins,
++    }),
++    restored: false,
++  };
++}
++
++export function buildThreadRoutePath(ref: ThreadWindowRef): string {
++  return `/${encodeURIComponent(ref.environmentId)}/${encodeURIComponent(ref.threadId)}`;
++}
++
++export function buildAppWindowUrl(baseUrl: string, route: string | null): string {
++  if (route === null || route === "" || route === "/") return baseUrl;
+   const url = new URL(baseUrl);
+-  url.hash = `/${encodeURIComponent(ref.environmentId)}/${encodeURIComponent(ref.threadId)}`;
++  url.hash = route.startsWith("/") ? route : `/${route}`;
+   return url.href;
+ }
+ 
++export function extractRestorableWindowRoute(
++  rawUrl: string,
++  applicationBaseUrl: string,
++  options?: { readonly allowRoot?: boolean },
++): string | null {
++  try {
++    const base = new URL(applicationBaseUrl);
++    const parsed = new URL(rawUrl);
++    if (base.host === "" || parsed.protocol !== base.protocol || parsed.host !== base.host) {
++      return null;
++    }
++    if (parsed.hash === "") return null;
++    return normalizeRestorableWindowRoute(parsed.hash, options);
++  } catch {
++    return null;
++  }
++}
++
+ export function windowShowsThread(url: string, ref: ThreadWindowRef): boolean {
+   try {
+-    const path = new URL(url).hash.slice(1).split("?", 1)[0] ?? "";
++    const path = (new URL(url).hash.slice(1).split("?", 1)[0] ?? "").split("#", 1)[0] ?? "";
+     const [environmentId, threadId, ...rest] = path.split("/").filter((segment) => segment !== "");
+     return (
+       rest.length === 0 &&
