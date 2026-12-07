@@ -1,0 +1,1354 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mateusz Choma <chomamateusz@gmail.com>
+Date: Mon, 7 Dec 2026 23:21:25 +0100
+Subject: =?UTF-8?q?=F0=9F=90=9B=20Auto-release=20recovery-held=20queued=20?=
+ =?UTF-8?q?user=20messages=20and=20show=20paused=20queue=20banner?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Behaviours:
+- Tag queued user messages held because of a server restart/shutdown with a pending
+  continuation, an armed limit auto-resume, or a recoverable provider failure via
+  `heldForRecoveryOfRunId` on `OrchestrationV2Run`.
+- Resolve pending restart continuations prepared by `prepareForShutdown` via the outbox
+  on both shutdown and startup (covering interrupted shutdowns) when unheld queued runs
+  exist, and look up `limitRecovery.runId` via `getThreadRecords` when omitted from the
+  trimmed recovery projection.
+- When a recovery continuation (`restartContinuationOfRunId` or
+  `usageLimitContinuationOfRunId`) completes cleanly without an interrupt in its
+  continuation chain, release matching recovery-held queued user messages in delivery
+  order up to the first held user run that cannot be released (such as an unconfirmed
+  steer, retryable run, or prior stop).
+- Clear `heldForRecoveryOfRunId` on manual stop, worktree/instance/busy holds, release,
+  and when `queued-run.merge` absorbs a run with a stricter hold.
+- Render a "Queue paused" banner with a "Resume queue" action (with blocked-reason
+  tooltip, accessible live status, and delegation to composer resume when a resumable
+  run must continue first) in web `QueuedRunsControl` whenever the queue is held.
+
+Files:
+- packages/contracts/src/orchestrationV2.ts
+- apps/server/src/orchestration-v2/Orchestrator.ts
+- apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts
+- apps/web/src/components/ChatView.tsx
+- apps/web/src/components/chat/QueuedRunsControl.tsx
+
+Tests:
+- apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.test.ts
+- apps/server/src/orchestration-v2/runtimeLayer.test.ts
+- apps/web/src/components/chat/QueuedRunsControl.browser.test.tsx
+---
+ .../src/orchestration-v2/Orchestrator.ts      | 122 ++++-
+ .../ProviderRuntimeRecoveryService.test.ts    | 215 +++++++++
+ .../ProviderRuntimeRecoveryService.ts         |  83 +++-
+ .../src/orchestration-v2/runtimeLayer.test.ts | 429 ++++++++++++++++++
+ apps/web/src/components/ChatView.tsx          |   7 +
+ .../chat/QueuedRunsControl.browser.test.tsx   | 126 +++++
+ .../src/components/chat/QueuedRunsControl.tsx |  93 +++-
+ packages/contracts/src/orchestrationV2.ts     |   1 +
+ 8 files changed, 1052 insertions(+), 24 deletions(-)
+
+diff --git a/apps/server/src/orchestration-v2/Orchestrator.ts b/apps/server/src/orchestration-v2/Orchestrator.ts
+index da71c556afdd510f345d2e822cf0dc6488d9a26d..f8eaa99a614d9ac2bab35a269acfac98e19a2e3f 100644
+--- a/apps/server/src/orchestration-v2/Orchestrator.ts
++++ b/apps/server/src/orchestration-v2/Orchestrator.ts
+@@ -1183,10 +1183,37 @@ function nextQueuedRun(
+ }
+ 
+ function releasedQueuedRun(run: OrchestrationV2Run): OrchestrationV2Run {
+-  const { heldWhileSnoozedOrSettled: _heldWhileResting, ...released } = run;
++  const {
++    heldWhileSnoozedOrSettled: _heldWhileResting,
++    heldForRecoveryOfRunId: _heldForRecovery,
++    ...released
++  } = run;
+   return { ...released, queueHeld: false };
+ }
+ 
++function withoutRecoveryHold(run: OrchestrationV2Run): OrchestrationV2Run {
++  const { heldForRecoveryOfRunId: _heldForRecovery, ...rest } = run;
++  return rest;
++}
++
++function recoveryContinuationAncestorIds(
++  runs: ReadonlyArray<OrchestrationV2Run>,
++  completedRun: OrchestrationV2Run,
++): ReadonlyArray<RunId> {
++  let current = completedRun;
++  const seen = new Set<RunId>([current.id]);
++  const ancestorRunIds: Array<RunId> = [];
++  while (true) {
++    const sourceId = current.restartContinuationOfRunId ?? current.usageLimitContinuationOfRunId;
++    if (sourceId === undefined || seen.has(sourceId)) return ancestorRunIds;
++    seen.add(sourceId);
++    ancestorRunIds.push(sourceId);
++    const source = runs.find((run) => run.id === sourceId);
++    if (source === undefined) return ancestorRunIds;
++    current = source;
++  }
++}
++
+ // Delegated completions, monitor notifications and queued messages that name no model never choose a
+ // model, so a queued one runs on the thread's current pick rather than the one frozen at queue time.
+ function followsCurrentConversation(
+@@ -2883,6 +2910,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+                 );
+               });
+         const now = yield* DateTime.now;
++        const recoverySourceId =
++          providerFailed && !worktreeMissing && !instanceDisabled ? failedRun?.id : undefined;
+         yield* writeSystemEvents(
+           projection.runs
+             .filter((run) => run.status === "queued" && !wakes.some((wake) => wake.id === run.id))
+@@ -2892,7 +2921,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+               runId: run.id,
+               providerInstanceId: run.providerInstanceId,
+               occurredAt: now,
+-              payload: { ...run, queueHeld: true },
++              payload:
++                recoverySourceId !== undefined
++                  ? run.queueHeld === true
++                    ? run
++                    : { ...run, queueHeld: true, heldForRecoveryOfRunId: recoverySourceId }
++                  : { ...withoutRecoveryHold(run), queueHeld: true },
+             })),
+         );
+         return wakes.length > 0;
+@@ -3104,7 +3138,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+               runId: run.id,
+               providerInstanceId: run.providerInstanceId,
+               occurredAt: now,
+-              payload: { ...run, queueHeld: true },
++              payload: { ...withoutRecoveryHold(run), queueHeld: true },
+             })),
+         );
+         return;
+@@ -3738,6 +3772,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+ 
+   // A hold waits for a person to review what they queued. Nobody reviews messages from agents,
+   // the server or scheduled tasks, so a later completed run releases those unless it was stopped.
++  // A clean recovery continuation also releases runs held for a run in its continuation chain.
+   const releaseUnattendedHolds = Effect.fn("Orchestrator.releaseUnattendedHolds")(function* (
+     threadId: ThreadId,
+     completedRunId: RunId,
+@@ -3756,12 +3791,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+     );
+     // Only the newest run completing shows the thread moved past the hold; a late or
+     // bookkeeping update to an older run, overtaken by a failure or Stop, does not.
++    const latest = latestExecutedRun(projection.runs);
+     if (
+-      latestExecutedRun(projection.runs)?.id !== completedRunId ||
++      latest?.id !== completedRunId ||
+       projection.turnItems.length > 0 ||
+       worktreeSetupPending(projection)
+     )
+       return;
++    const ancestorRunIds = recoveryContinuationAncestorIds(projection.runs, latest);
++    const ancestorInterrupted =
++      ancestorRunIds.length > 0 &&
++      (yield* projectionStore.getThreadRecords(threadId, ["turnItems"], {
++        turnItemTypes: ["run_interrupt_request"],
++        turnItemStatuses: ["completed"],
++        turnItemRunIds: ancestorRunIds,
++      })).turnItems.length > 0;
++    const recoveredRunIds =
++      !ancestorInterrupted && ancestorRunIds.length > 0 ? new Set(ancestorRunIds) : undefined;
+     const { messages } = projection;
+     const unattended = new Set(
+       messages
+@@ -3769,9 +3815,45 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         .map((message) => message.id),
+     );
+     const now = yield* DateTime.now;
+-    const released = held.filter(
+-      (run) => unattended.has(run.userMessageId) && run.heldWhileSnoozedOrSettled !== true,
+-    );
++    const queuedRuns = projection.runs.filter((run) => run.status === "queued");
++    const extraQueuedMessageIds = queuedRuns
++      .map((run) => run.userMessageId)
++      .filter((id) => !messages.some((message) => message.id === id));
++    const allQueuedMessages =
++      extraQueuedMessageIds.length === 0
++        ? messages
++        : [
++            ...messages,
++            ...(yield* projectionStore.getThreadRecords(threadId, ["messages"], {
++              messageIds: extraQueuedMessageIds,
++            })).messages,
++          ];
++    let blockedByHeldUserRun = false;
++    const released: Array<OrchestrationV2Run> = [];
++    for (const run of queuedRunsInDeliveryOrder({
++      runs: queuedRuns,
++      messages: allQueuedMessages,
++    })) {
++      if (run.queueHeld !== true) continue;
++      const isUnattended = unattended.has(run.userMessageId);
++      if (run.heldWhileSnoozedOrSettled === true) {
++        if (!isUnattended) blockedByHeldUserRun = true;
++        continue;
++      }
++      if (isUnattended) {
++        released.push(run);
++        continue;
++      }
++      if (
++        !blockedByHeldUserRun &&
++        run.heldForRecoveryOfRunId !== undefined &&
++        recoveredRunIds?.has(run.heldForRecoveryOfRunId) === true
++      ) {
++        released.push(run);
++        continue;
++      }
++      blockedByHeldUserRun = true;
++    }
+     if (released.length === 0) return;
+     yield* writeSystemEvents(
+       released.map((run) => ({
+@@ -3780,7 +3862,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         runId: run.id,
+         providerInstanceId: run.providerInstanceId,
+         occurredAt: now,
+-        payload: { ...run, queueHeld: false },
++        payload: releasedQueuedRun(run),
+       })),
+     );
+   });
+@@ -13854,6 +13936,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+       },
+     });
+     const now = yield* DateTime.now;
++    const absorbedHasStricterHold = absorbed.some(
++      ({ run }) =>
++        run.queueHeld === true &&
++        (survivor.run.queueHeld !== true ||
++          (survivor.run.heldForRecoveryOfRunId !== undefined &&
++            run.heldForRecoveryOfRunId !== survivor.run.heldForRecoveryOfRunId)),
++    );
++    if (absorbedHasStricterHold) {
++      yield* emit(
++        events,
++        command,
++      )({
++        type: "run.updated",
++        threadId: command.threadId,
++        runId: survivor.run.id,
++        providerInstanceId: survivor.run.providerInstanceId,
++        occurredAt: now,
++        payload: { ...withoutRecoveryHold(survivor.run), queueHeld: true },
++      });
++    }
+     yield* Effect.forEach(
+       absorbed,
+       ({ run }) => emitQueuedRunCancellation({ command, events, projection, run, now }),
+@@ -14955,14 +15057,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         );
+         continue;
+       }
+-      if (run.queueHeld === true) continue;
++      if (run.queueHeld === true && run.heldForRecoveryOfRunId === undefined) continue;
+       yield* emitEvent({
+         type: "run.updated",
+         threadId: thread.id,
+         runId: run.id,
+         providerInstanceId: run.providerInstanceId,
+         occurredAt: input.now,
+-        payload: { ...run, queueHeld: true },
++        payload: { ...withoutRecoveryHold(run), queueHeld: true },
+       });
+     }
+     const pullRequests = thread.pullRequests ?? [];
+diff --git a/apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.test.ts b/apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.test.ts
+index d32ac067ea3f48ddbc88ba67b4092b0d936d538d..e7e304ff9a69619743d0ababf57f247de2d705c8 100644
+--- a/apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.test.ts
++++ b/apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.test.ts
+@@ -2,6 +2,7 @@ import { assert, it, vi } from "@effect/vitest";
+ import {
+   MessageId,
+   NodeId,
++  ProjectId,
+   ProviderDriverKind,
+   ProviderInstanceId,
+   ProviderSessionId,
+@@ -17,6 +18,7 @@ import {
+ import * as DateTime from "effect/DateTime";
+ import * as Effect from "effect/Effect";
+ import * as Layer from "effect/Layer";
++import * as Option from "effect/Option";
+ 
+ import * as EffectWorker from "./EffectWorker.ts";
+ import * as EffectOutbox from "./EffectOutbox.ts";
+@@ -1495,3 +1497,216 @@ it.effect("leaves delegated tasks to their own child threads after process loss"
+     assert.deepEqual(noted, [`subagent ${nativeSubagentId}`]);
+   }).pipe(Effect.provide(layer));
+ });
++
++it.effect.each(["startup", "shutdown", "interrupted-shutdown", "limit-auto-resume"] as const)(
++  "tags newly held queued runs with heldForRecoveryOfRunId on %s while preserving prior holds and retryable runs",
++  (scenario) => {
++    const trigger = scenario === "shutdown" ? "shutdown" : "startup";
++    const usesPreparedOutbox = scenario === "shutdown" || scenario === "interrupted-shutdown";
++    const threadId = ThreadId.make(`thread_recovery_hold_${scenario}`);
++    const projectId = ProjectId.make("project_recovery_hold");
++    const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
++    const providerThreadId = ProviderThreadId.make(`provider_thread_recovery_hold_${scenario}`);
++    const providerSessionId = ProviderSessionId.make(`provider_session_recovery_hold_${scenario}`);
++    const sourceRunId = RunId.make(`run_recovery_source_${scenario}`);
++    const sourceAttemptId = RunAttemptId.make(`attempt_recovery_source_${scenario}`);
++    const priorHeldRunId = RunId.make(`run_recovery_prior_held_${scenario}`);
++    const waitingRunId = RunId.make(`run_recovery_waiting_${scenario}`);
++    const retryableRunId = RunId.make(`run_recovery_retryable_${scenario}`);
++    const retryableAttemptId = RunAttemptId.make(`attempt_recovery_retryable_${scenario}`);
++    const priorHeldMsgId = MessageId.make(`msg_prior_held_${scenario}`);
++    const waitingMsgId = MessageId.make(`msg_waiting_${scenario}`);
++    const retryableMsgId = MessageId.make(`msg_retryable_${scenario}`);
++    const now = DateTime.makeUnsafe("2026-12-07T18:31:17.000Z");
++    let committedInput: Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0] | null =
++      null;
++    const sourceRun = {
++      id: sourceRunId,
++      ordinal: 2,
++      status: scenario === "limit-auto-resume" ? "failed" : "running",
++      activeAttemptId: sourceAttemptId,
++      providerThreadId,
++      providerInstanceId: claudeInstanceId,
++      startedAt: now,
++      ...(scenario === "limit-auto-resume" ? { completedAt: now } : {}),
++    };
++    const projection = {
++      thread: {
++        id: threadId,
++        projectId,
++        providerInstanceId: claudeInstanceId,
++        archivedAt: null,
++        deletedAt: null,
++        settledOverride: null,
++        snoozedUntil: null,
++        ...(scenario === "limit-auto-resume"
++          ? {
++              limitRecovery: {
++                runId: sourceRunId,
++                autoResume: true,
++                resetAt: DateTime.makeUnsafe("2026-12-07T19:00:00.000Z"),
++                requestId: "limit-req-1",
++              },
++            }
++          : {}),
++      },
++      runtimeRequests: [],
++      providerSessions: [
++        {
++          id: providerSessionId,
++          driver: ProviderDriverKind.make("claudeAgent"),
++          providerInstanceId: claudeInstanceId,
++          status: usesPreparedOutbox ? "stopped" : "ready",
++        },
++      ],
++      providerThreads: [
++        {
++          id: providerThreadId,
++          appThreadId: threadId,
++          ownerNodeId: null,
++          driver: ProviderDriverKind.make("claudeAgent"),
++          providerInstanceId: claudeInstanceId,
++          providerSessionId,
++          status: scenario === "limit-auto-resume" ? "idle" : "active",
++          nativeThreadRef: {
++            driver: ProviderDriverKind.make("claudeAgent"),
++            nativeId: "native-thread-1",
++            strength: "strong",
++          },
++        },
++      ],
++      providerTurns:
++        scenario === "limit-auto-resume"
++          ? []
++          : [
++              {
++                id: ProviderTurnId.make(`turn_recovery_running_${scenario}`),
++                providerThreadId,
++                runAttemptId: sourceAttemptId,
++                nodeId: NodeId.make(`node_recovery_running_${scenario}`),
++                status: "running",
++              },
++            ],
++      runs: [
++        {
++          id: priorHeldRunId,
++          ordinal: 1,
++          status: "queued",
++          queueHeld: true,
++          queuePosition: 1,
++          userMessageId: priorHeldMsgId,
++          providerThreadId,
++          providerInstanceId: claudeInstanceId,
++          startedAt: null,
++        },
++        ...(scenario === "limit-auto-resume" ? [] : [sourceRun]),
++        {
++          id: waitingRunId,
++          ordinal: 3,
++          status: "queued",
++          queuePosition: 2,
++          userMessageId: waitingMsgId,
++          providerThreadId,
++          providerInstanceId: claudeInstanceId,
++          startedAt: null,
++        },
++        {
++          id: retryableRunId,
++          ordinal: 4,
++          status: "starting",
++          activeAttemptId: retryableAttemptId,
++          rootNodeId: NodeId.make(`node_recovery_retryable_${scenario}`),
++          userMessageId: retryableMsgId,
++          providerThreadId,
++          providerInstanceId: claudeInstanceId,
++          startedAt: null,
++        },
++      ],
++      attempts: [
++        {
++          id: sourceAttemptId,
++          runId: sourceRunId,
++          rootNodeId: NodeId.make(`node_recovery_running_${scenario}`),
++          status: scenario === "limit-auto-resume" ? "failed" : "running",
++        },
++        {
++          id: retryableAttemptId,
++          runId: retryableRunId,
++          rootNodeId: NodeId.make(`node_recovery_retryable_${scenario}`),
++          status: "pending",
++        },
++      ],
++      nodes: [],
++      subagents: [],
++      messages: [],
++      turnItems: [],
++    } as unknown as OrchestrationV2ThreadProjection;
++    const messagesById = new Map([
++      [priorHeldMsgId, { id: priorHeldMsgId, createdBy: "user" }],
++      [waitingMsgId, { id: waitingMsgId, createdBy: "user" }],
++      [retryableMsgId, { id: retryableMsgId, createdBy: "user" }],
++    ]);
++    const layer = ProviderRuntimeRecovery.layer.pipe(
++      Layer.provide(ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true })),
++      Layer.provide(
++        Layer.mergeAll(
++          Layer.mock(ProjectionStore.ProjectionStoreV2)({
++            getRecoveryThreadIds: () => Effect.succeed([threadId]),
++            getRuntimeRecoveryProjection: () => Effect.succeed(projection),
++            getMessagesById: () => Effect.succeed(messagesById as never),
++            getThreadRecords: () => Effect.succeed({ runs: [sourceRun], turnItems: [] } as never),
++          }),
++          Layer.mock(EventSink.EventSinkV2)({
++            commitCommand: (input) => {
++              committedInput = input;
++              return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
++            },
++          }),
++          IdAllocator.layer,
++          Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({
++            runRecoveryOnce: Effect.succeed(false),
++          }),
++          Layer.mock(EffectOutbox.EffectOutboxV2)({
++            get: (effectId) =>
++              Effect.succeed(
++                usesPreparedOutbox && effectId === `effect:restart-continuation:${sourceRunId}`
++                  ? Option.some({
++                      id: effectId,
++                      status: "pending",
++                      request: {
++                        type: "provider-runtime.continue",
++                        sourceRunId,
++                        processLossCount: 0,
++                      },
++                    } as never)
++                  : Option.none(),
++              ),
++            listByCommandId: () => Effect.succeed([]),
++            reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
++          }),
++        ),
++      ),
++    );
++
++    return Effect.gen(function* () {
++      yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile(trigger);
++      const runUpdates = (committedInput?.events ?? []).flatMap((event) =>
++        event.type === "run.updated" ? [event.payload] : [],
++      );
++      const waiting = runUpdates.find((run) => run.id === waitingRunId);
++      const priorHeld = runUpdates.find((run) => run.id === priorHeldRunId);
++      const retryable = runUpdates.find((run) => run.id === retryableRunId);
++
++      assert.equal(waiting?.queueHeld, true);
++      assert.equal(waiting?.heldForRecoveryOfRunId, sourceRunId);
++      assert.equal(priorHeld?.queueHeld, true);
++      assert.isUndefined(priorHeld?.heldForRecoveryOfRunId);
++      assert.equal(retryable?.queueHeld, true);
++      assert.isUndefined(retryable?.heldForRecoveryOfRunId);
++      assert.deepEqual(
++        (committedInput?.effects ?? []).map((effect) => effect.request.type),
++        scenario === "startup" ? ["provider-runtime.continue"] : [],
++      );
++    }).pipe(Effect.provide(layer));
++  },
++);
+diff --git a/apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts b/apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts
+index f6e253b297a4be3f6c95ed69a28b44766b779264..888988e446cd8149c572660aa30581d188f7b37c 100644
+--- a/apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts
++++ b/apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts
+@@ -1,3 +1,4 @@
++import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
+ import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+ import {
+   CommandId,
+@@ -5,6 +6,7 @@ import {
+   type OrchestrationV2DomainEvent,
+   type ProviderThreadId,
+   type RunAttemptId,
++  type RunId,
+   type OrchestrationV2RestartCancelledBackgroundWork,
+   type OrchestrationV2Subagent,
+   type OrchestrationV2ThreadProjection,
+@@ -580,6 +582,75 @@ export const make = Effect.gen(function* () {
+         });
+       }
+       runs = runs.filter((run) => !keptRuns.some((kept) => kept.id === run.id));
++      const continuationRun =
++        continueAfterRestart && trigger === "startup"
++          ? restartContinuationRun(
++              { ...projection, providerSessions: sessionsLiveAtStart(projection, stoppedThisPass) },
++              now,
++            )
++          : undefined;
++      const hasUnheldQueuedRuns = queuedRuns.some(
++        (run) => run.queueHeld !== true && !bufferedMessageIds.has(run.userMessageId),
++      );
++      let recoveryHoldSourceRunId: RunId | undefined = continuationRun?.id;
++      if (recoveryHoldSourceRunId === undefined && hasUnheldQueuedRuns) {
++        const latestExecuted = projection.runs.reduce<
++          OrchestrationV2ThreadProjection["runs"][number] | undefined
++        >(
++          (latest, candidate) =>
++            candidate.status !== "queued" &&
++            !neverStarted(candidate) &&
++            candidate.toolless !== true &&
++            (!latest || runRanAfter(candidate, latest))
++              ? candidate
++              : latest,
++          undefined,
++        );
++        if (latestExecuted !== undefined) {
++          const prepared = yield* outbox
++            .get(`effect:restart-continuation:${latestExecuted.id}`)
++            .pipe(
++              Effect.mapError(
++                (cause) =>
++                  new ProviderRuntimeRecoveryError({
++                    operation: "reconcile",
++                    threadId: projection.thread.id,
++                    cause,
++                  }),
++              ),
++            );
++          if (
++            Option.isSome(prepared) &&
++            prepared.value.status === "pending" &&
++            prepared.value.request.type === "provider-runtime.continue"
++          ) {
++            recoveryHoldSourceRunId = latestExecuted.id;
++          }
++        }
++      }
++      if (
++        recoveryHoldSourceRunId === undefined &&
++        hasUnheldQueuedRuns &&
++        projection.thread.limitRecovery?.autoResume === true
++      ) {
++        const limitedRunId = projection.thread.limitRecovery.runId;
++        const limitedRun =
++          projection.runs.find((run) => run.id === limitedRunId) ??
++          (yield* projections.getThreadRecords(projection.thread.id, ["runs"]).pipe(
++            Effect.mapError(
++              (cause) =>
++                new ProviderRuntimeRecoveryError({
++                  operation: "read-projections",
++                  threadId: projection.thread.id,
++                  cause,
++                }),
++            ),
++          )).runs.find((run) => run.id === limitedRunId);
++        if (limitedRun?.status === "failed") {
++          recoveryHoldSourceRunId = limitedRunId;
++        }
++      }
++      const retryableRunIds = new Set(retryableRuns.map((run) => run.id));
+       const heldRuns = [
+         ...retryableRuns,
+         ...queuedRunsInDeliveryOrder({ runs: queuedRuns, messages: queuedMessages }),
+@@ -590,6 +661,10 @@ export const make = Effect.gen(function* () {
+           continue;
+         }
+         if (run.queueHeld === true && retryableRuns.length === 0) continue;
++        const stampRecoveryHold =
++          recoveryHoldSourceRunId !== undefined &&
++          run.queueHeld !== true &&
++          !retryableRunIds.has(run.id);
+         events.push({
+           id: yield* allocateEventId(),
+           type: "run.updated",
+@@ -601,6 +676,7 @@ export const make = Effect.gen(function* () {
+             ...run,
+             status: "queued",
+             queueHeld: true,
++            ...(stampRecoveryHold ? { heldForRecoveryOfRunId: recoveryHoldSourceRunId } : {}),
+             ...(retryableRuns.length === 0 ? {} : { queuePosition: index + 1 }),
+           },
+         });
+@@ -1005,13 +1081,6 @@ export const make = Effect.gen(function* () {
+           },
+         });
+       }
+-      const continuationRun =
+-        continueAfterRestart && trigger === "startup"
+-          ? restartContinuationRun(
+-              { ...projection, providerSessions: sessionsLiveAtStart(projection, stoppedThisPass) },
+-              now,
+-            )
+-          : undefined;
+       let processLossCount = 1;
+       // Normal upgrades must not exhaust an unfinished turn's crash allowance.
+       if (
+diff --git a/apps/server/src/orchestration-v2/runtimeLayer.test.ts b/apps/server/src/orchestration-v2/runtimeLayer.test.ts
+index 7e46cf69919b7cd113ecc9bcd84a301c5c46d2a1..b2e9b57b0585b8a87df0a6a1de0cb8a2cf6e950c 100644
+--- a/apps/server/src/orchestration-v2/runtimeLayer.test.ts
++++ b/apps/server/src/orchestration-v2/runtimeLayer.test.ts
+@@ -8611,6 +8611,435 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
+     }),
+   );
+ 
++  it.effect(
++    "releases recovery-held user messages (including reordered lower-ordinal runs) after restart or usage-limit continuations, without releasing unconfirmed steers",
++    () =>
++      Effect.gen(function* () {
++        const orchestrator = yield* Orchestrator.OrchestratorV2;
++        const eventSink = yield* EventSink.EventSinkV2;
++        const threadId = ThreadId.make("runtime-layer-recovery-continuation-user-queue");
++        const { send, runFor, end, startedRunIds, releasedAfter } =
++          yield* queueTestThread(threadId);
++        const now = yield* DateTime.now;
++
++        yield* send("earlier", "agent", true);
++        yield* send("after-cut-1", "user", false);
++        yield* send("cut", "agent", false);
++        const afterCut1Initial = yield* runFor("after-cut-1");
++        const cutInitial = yield* runFor("cut");
++        assert.isBelow(afterCut1Initial.ordinal, cutInitial.ordinal);
++        yield* orchestrator.dispatch({
++          type: "queued-run.reorder",
++          commandId: CommandId.make(`${threadId}:reorder-cut-first`),
++          threadId,
++          runId: cutInitial.id,
++          beforeRunId: afterCut1Initial.id,
++        });
++        yield* end("earlier", "completed");
++        assert.equal(yield* Queue.take(startedRunIds), cutInitial.id);
++
++        yield* send("after-cut-2", "user", false);
++        yield* send("agent-barrier", "agent", false);
++        const cut = yield* runFor("cut");
++        const afterCut1 = yield* runFor("after-cut-1");
++        const afterCut2 = yield* runFor("after-cut-2");
++        const agentBarrier = yield* runFor("agent-barrier");
++        assert.isBelow(afterCut1.ordinal, cut.ordinal);
++
++        const steerMessageId = MessageId.make(`${threadId}:message:unread-steer`);
++        yield* eventSink.write({
++          commandId: CommandId.make("command:runtime-reconcile:restart-1"),
++          events: [
++            {
++              id: EventId.make(`${threadId}:cut:steer-msg`),
++              type: "message.updated",
++              threadId,
++              runId: cut.id,
++              nodeId: cut.rootNodeId!,
++              providerInstanceId: cut.providerInstanceId,
++              occurredAt: now,
++              payload: {
++                id: steerMessageId,
++                threadId,
++                runId: cut.id,
++                nodeId: cut.rootNodeId!,
++                role: "user",
++                createdBy: "user",
++                creationSource: "web",
++                text: "Wait, change direction",
++                attachments: [],
++                streaming: false,
++                createdAt: now,
++                updatedAt: now,
++              },
++            },
++            {
++              id: EventId.make(`${threadId}:cut:steer-item`),
++              type: "turn-item.updated",
++              threadId,
++              runId: cut.id,
++              nodeId: cut.rootNodeId!,
++              providerInstanceId: cut.providerInstanceId,
++              occurredAt: now,
++              payload: {
++                id: TurnItemId.make(`${threadId}:cut:steer-item`),
++                type: "user_message",
++                threadId,
++                runId: cut.id,
++                nodeId: cut.rootNodeId!,
++                providerThreadId: cut.providerThreadId,
++                providerTurnId: null,
++                nativeItemRef: null,
++                parentItemId: null,
++                ordinal: 2,
++                title: null,
++                createdBy: "user",
++                creationSource: "web",
++                messageId: steerMessageId,
++                inputIntent: "steer",
++                text: "Wait, change direction",
++                attachments: [],
++                status: "pending",
++                startedAt: null,
++                completedAt: null,
++                updatedAt: now,
++              },
++            },
++            {
++              id: EventId.make(`${threadId}:cut:cancelled`),
++              type: "run.updated",
++              threadId,
++              runId: cut.id,
++              providerInstanceId: cut.providerInstanceId,
++              occurredAt: now,
++              payload: { ...cut, status: "cancelled", startedAt: now, completedAt: now },
++            },
++            {
++              id: EventId.make(`${threadId}:after-cut-1:held`),
++              type: "run.updated",
++              threadId,
++              runId: afterCut1.id,
++              providerInstanceId: afterCut1.providerInstanceId,
++              occurredAt: now,
++              payload: {
++                ...afterCut1,
++                queuePosition: 1,
++                queueHeld: true,
++                heldForRecoveryOfRunId: cut.id,
++              },
++            },
++            {
++              id: EventId.make(`${threadId}:after-cut-2:held`),
++              type: "run.updated",
++              threadId,
++              runId: afterCut2.id,
++              providerInstanceId: afterCut2.providerInstanceId,
++              occurredAt: now,
++              payload: {
++                ...afterCut2,
++                queuePosition: 2,
++                queueHeld: true,
++                heldForRecoveryOfRunId: cut.id,
++              },
++            },
++            {
++              id: EventId.make(`${threadId}:agent-barrier:held`),
++              type: "run.updated",
++              threadId,
++              runId: agentBarrier.id,
++              providerInstanceId: agentBarrier.providerInstanceId,
++              occurredAt: now,
++              payload: { ...agentBarrier, queuePosition: 3, queueHeld: true },
++            },
++          ],
++        });
++
++        yield* orchestrator.dispatch({
++          type: "message.dispatch",
++          commandId: CommandId.make(`${threadId}:requeue-unread-steer`),
++          threadId,
++          messageId: steerMessageId,
++          steerFollowUpOfRunId: cut.id,
++          steerFollowUpAfterRunOrdinal: cut.ordinal,
++          text: "Wait, change direction",
++          attachments: [],
++          modelSelection: cut.modelSelection,
++          dispatchMode: { type: "queue_after_active" },
++          createdBy: "user",
++          creationSource: "web",
++        });
++        const requeuedSteer = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
++          (run) => run.userMessageId === steerMessageId,
++        );
++        assert.isDefined(requeuedSteer);
++        assert.isTrue(requeuedSteer.queueHeld);
++        assert.isUndefined(requeuedSteer.heldForRecoveryOfRunId);
++
++        yield* send("cont-1", "agent", true);
++        const cont1 = yield* runFor("cont-1");
++        yield* eventSink.write({
++          commandId: CommandId.make("command:runtime-reconcile:restart-2"),
++          events: [
++            {
++              id: EventId.make(`${threadId}:cont-1:cancelled`),
++              type: "run.updated",
++              threadId,
++              runId: cont1.id,
++              providerInstanceId: cont1.providerInstanceId,
++              occurredAt: now,
++              payload: {
++                ...cont1,
++                status: "cancelled",
++                restartContinuationOfRunId: cut.id,
++                startedAt: now,
++                completedAt: now,
++              },
++            },
++          ],
++        });
++
++        yield* send("cont-2", "agent", true);
++        yield* end("cont-2", "completed", "", { restartContinuationOfRunId: cont1.id });
++        const firstStarted = yield* Queue.take(startedRunIds);
++        assert.equal(firstStarted, afterCut1.id);
++        yield* releasedAfter("after-cut-1", "cont-2");
++        assert.isUndefined((yield* runFor("after-cut-1")).heldForRecoveryOfRunId);
++
++        const steerAfterCont = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
++          (run) => run.id === requeuedSteer.id,
++        );
++        assert.equal(steerAfterCont?.status, "queued");
++        assert.isTrue(steerAfterCont?.queueHeld);
++        assert.isTrue((yield* runFor("after-cut-2")).queueHeld);
++
++        yield* end("after-cut-1", "completed");
++        assert.equal(yield* Queue.take(startedRunIds), agentBarrier.id);
++        yield* end("agent-barrier", "completed");
++
++        yield* orchestrator.dispatch({
++          type: "queued-run.reorder",
++          commandId: CommandId.make(`${threadId}:reorder-recovery-before-steer`),
++          threadId,
++          runId: afterCut2.id,
++          beforeRunId: requeuedSteer.id,
++        });
++        yield* orchestrator.dispatch({
++          type: "queued-run.merge",
++          commandId: CommandId.make(`${threadId}:merge-recovery-and-steer`),
++          threadId,
++          runIds: [afterCut2.id, requeuedSteer.id],
++        });
++        const mergedRun = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
++          (run) => run.id === afterCut2.id,
++        );
++        assert.isTrue(mergedRun?.queueHeld);
++        assert.isUndefined(mergedRun?.heldForRecoveryOfRunId);
++        yield* orchestrator.dispatch({
++          type: "queued-run.cancel",
++          commandId: CommandId.make(`${threadId}:cancel-merged`),
++          threadId,
++          runId: afterCut2.id,
++        });
++
++        yield* send("limited", "agent", true);
++        yield* send("after-limit", "user", false);
++        yield* send("limit-barrier", "agent", false);
++        const limited = yield* runFor("limited");
++        const afterLimit = yield* runFor("after-limit");
++        const limitBarrier = yield* runFor("limit-barrier");
++        yield* eventSink.write({
++          commandId: CommandId.make("command:runtime-reconcile:limit-hold"),
++          events: [
++            {
++              id: EventId.make(`${threadId}:limited:failed`),
++              type: "run.updated",
++              threadId,
++              runId: limited.id,
++              providerInstanceId: limited.providerInstanceId,
++              occurredAt: now,
++              payload: { ...limited, status: "failed", startedAt: now, completedAt: now },
++            },
++            {
++              id: EventId.make(`${threadId}:after-limit:held`),
++              type: "run.updated",
++              threadId,
++              runId: afterLimit.id,
++              providerInstanceId: afterLimit.providerInstanceId,
++              occurredAt: now,
++              payload: {
++                ...afterLimit,
++                queuePosition: 10,
++                queueHeld: true,
++                heldForRecoveryOfRunId: limited.id,
++              },
++            },
++            {
++              id: EventId.make(`${threadId}:limit-barrier:held`),
++              type: "run.updated",
++              threadId,
++              runId: limitBarrier.id,
++              providerInstanceId: limitBarrier.providerInstanceId,
++              occurredAt: now,
++              payload: { ...limitBarrier, queuePosition: 11, queueHeld: true },
++            },
++          ],
++        });
++        yield* send("limit-resume", "agent", true);
++        yield* end("limit-resume", "completed", "", { usageLimitContinuationOfRunId: limited.id });
++        assert.equal(yield* Queue.take(startedRunIds), afterLimit.id);
++        yield* releasedAfter("after-limit", "limit-resume");
++        assert.isUndefined((yield* runFor("after-limit")).heldForRecoveryOfRunId);
++      }),
++  );
++
++  it.effect(
++    "clears heldForRecoveryOfRunId on thread.stop and keeps earlier Stop holds and stopped-ancestor holds paused",
++    () =>
++      Effect.gen(function* () {
++        const orchestrator = yield* Orchestrator.OrchestratorV2;
++        const eventSink = yield* EventSink.EventSinkV2;
++        const threadId = ThreadId.make("runtime-layer-recovery-stop-guards");
++        const { send, runFor, end, startedRunIds } = yield* queueTestThread(threadId);
++        const now = yield* DateTime.now;
++
++        yield* send("cut", "agent", true);
++        yield* send("stopped-after-recovery-hold", "user", false);
++        yield* send("prior-stop-hold", "user", false);
++        const cut = yield* runFor("cut");
++        const stoppedAfterRecoveryHold = yield* runFor("stopped-after-recovery-hold");
++        const priorStopHold = yield* runFor("prior-stop-hold");
++        yield* eventSink.write({
++          commandId: CommandId.make("command:runtime-reconcile:stop-guard-restart"),
++          events: [
++            {
++              id: EventId.make(`${threadId}:cut:cancelled`),
++              type: "run.updated",
++              threadId,
++              runId: cut.id,
++              providerInstanceId: cut.providerInstanceId,
++              occurredAt: now,
++              payload: { ...cut, status: "cancelled", startedAt: now, completedAt: now },
++            },
++            {
++              id: EventId.make(`${threadId}:stopped-after-recovery-hold:held`),
++              type: "run.updated",
++              threadId,
++              runId: stoppedAfterRecoveryHold.id,
++              providerInstanceId: stoppedAfterRecoveryHold.providerInstanceId,
++              occurredAt: now,
++              payload: {
++                ...stoppedAfterRecoveryHold,
++                queueHeld: true,
++                heldForRecoveryOfRunId: cut.id,
++              },
++            },
++            {
++              id: EventId.make(`${threadId}:prior-stop-hold:held`),
++              type: "run.updated",
++              threadId,
++              runId: priorStopHold.id,
++              providerInstanceId: priorStopHold.providerInstanceId,
++              occurredAt: now,
++              payload: { ...priorStopHold, queueHeld: true },
++            },
++          ],
++        });
++
++        yield* orchestrator.dispatch({
++          type: "thread.stop",
++          commandId: CommandId.make(`${threadId}:user-stop`),
++          threadId,
++        });
++        assert.isUndefined((yield* runFor("stopped-after-recovery-hold")).heldForRecoveryOfRunId);
++
++        yield* send("cont", "agent", true);
++        yield* send("agent-after-cont", "agent", false);
++        yield* end("cont", "completed", "", { restartContinuationOfRunId: cut.id });
++        assert.equal(yield* Queue.take(startedRunIds), (yield* runFor("agent-after-cont")).id);
++
++        for (const key of ["stopped-after-recovery-hold", "prior-stop-hold"]) {
++          const run = yield* runFor(key);
++          assert.equal(run.status, "queued");
++          assert.isTrue(run.queueHeld);
++        }
++      }),
++  );
++
++  it.effect(
++    "keeps held user messages when an ancestor of a recovery continuation was stopped",
++    () =>
++      Effect.gen(function* () {
++        const eventSink = yield* EventSink.EventSinkV2;
++        const threadId = ThreadId.make("runtime-layer-recovery-stopped-ancestor");
++        const { send, runFor, end, startedRunIds } = yield* queueTestThread(threadId);
++        const now = yield* DateTime.now;
++
++        yield* send("cut", "agent", true);
++        yield* send("queued-user", "user", false);
++        const cut = yield* runFor("cut");
++        const queuedUser = yield* runFor("queued-user");
++        assert.isNotNull(cut.rootNodeId);
++        yield* eventSink.write({
++          commandId: CommandId.make("command:runtime-reconcile:stopped-cut"),
++          events: [
++            {
++              id: EventId.make(`${threadId}:cut:interrupt`),
++              type: "turn-item.updated",
++              threadId,
++              runId: cut.id,
++              nodeId: cut.rootNodeId,
++              providerInstanceId: cut.providerInstanceId,
++              occurredAt: now,
++              payload: {
++                id: TurnItemId.make(`${threadId}:cut:interrupt`),
++                type: "run_interrupt_request",
++                threadId,
++                runId: cut.id,
++                nodeId: cut.rootNodeId,
++                providerThreadId: cut.providerThreadId,
++                providerTurnId: null,
++                nativeItemRef: null,
++                parentItemId: null,
++                ordinal: 2,
++                status: "completed",
++                title: "Interrupt requested",
++                startedAt: now,
++                completedAt: now,
++                updatedAt: now,
++                message: "Stopped by user",
++              },
++            },
++            {
++              id: EventId.make(`${threadId}:cut:cancelled`),
++              type: "run.updated",
++              threadId,
++              runId: cut.id,
++              providerInstanceId: cut.providerInstanceId,
++              occurredAt: now,
++              payload: { ...cut, status: "cancelled", startedAt: now, completedAt: now },
++            },
++            {
++              id: EventId.make(`${threadId}:queued-user:held`),
++              type: "run.updated",
++              threadId,
++              runId: queuedUser.id,
++              providerInstanceId: queuedUser.providerInstanceId,
++              occurredAt: now,
++              payload: { ...queuedUser, queueHeld: true, heldForRecoveryOfRunId: cut.id },
++            },
++          ],
++        });
++
++        yield* send("cont", "agent", true);
++        yield* send("agent-after-cont", "agent", false);
++        yield* end("cont", "completed", "", { restartContinuationOfRunId: cut.id });
++        assert.equal(yield* Queue.take(startedRunIds), (yield* runFor("agent-after-cont")).id);
++        const stillHeld = yield* runFor("queued-user");
++        assert.equal(stillHeld.status, "queued");
++        assert.isTrue(stillHeld.queueHeld);
++      }),
++  );
++
+   it.effect("keeps held agent messages while the thread's worktree setup is unresolved", () =>
+     Effect.gen(function* () {
+       const orchestrator = yield* Orchestrator.OrchestratorV2;
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+index e870101a92c3d712022e30c2fdbda7c553776939..7b5f261238e0dc71f93951aee2c26a6b7bcace3c 100644
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -3570,6 +3570,13 @@ export default function ChatView(props: ChatViewProps) {
+           optimisticMessages={optimisticUserMessages}
+           editingRunId={queuedRunEdit.editingRunId}
+           workspaceMissing={missingWorkspace !== null}
++          onResumeQueue={resumableRunId !== null ? onComposerResumeStable : undefined}
++          isResumingQueue={isResuming}
++          resumeQueueBlockedReason={
++            resumableRunId !== null && !canResume
++              ? gt`Answer the pending request before resuming.`
++              : null
++          }
+           editBlockedReason={queuedRunEditBlockedReason(
+             { openQuestionCount: pendingUserInputs.length },
+             messages,
+diff --git a/apps/web/src/components/chat/QueuedRunsControl.browser.test.tsx b/apps/web/src/components/chat/QueuedRunsControl.browser.test.tsx
+index 880541dc58e6da8b5cc30a914c3a0d549778c52d..377a73bb55bf9e66c8b5bf87adc694bc6019c3d0 100644
+--- a/apps/web/src/components/chat/QueuedRunsControl.browser.test.tsx
++++ b/apps/web/src/components/chat/QueuedRunsControl.browser.test.tsx
+@@ -499,3 +499,129 @@ it("shows a queued code fragment with its first line's indentation", async () =>
+   await expect.element(bubble).toBeVisible();
+   expect(bubble.element().textContent).toBe(fragment);
+ });
++
++it("shows a paused banner with Resume queue when the queue is held and surfaces resume errors", async () => {
++  setup();
++  const reason = "Continue the limited thread before resuming its queue.";
++  const heldRunId = RunId.make("run:held");
++  state.workflow = {
++    activeRun: null,
++    isHeld: true,
++    canSendNow: true,
++    canPromoteToSteer: false,
++    queuedRuns: [
++      {
++        run: { id: heldRunId, userMessageId: "message:held" },
++        text: "Waiting message",
++        attachments: [],
++        stopBlocksPromotion: false,
++      },
++    ],
++  };
++  state.results = [{ _tag: "Success" }, commandFailure(reason)];
++  await using _screen = await renderUi(
++    <ToastProvider timeout={0}>
++      <QueuedRunsControl {...baseProps} />
++    </ToastProvider>,
++  );
++
++  await expect.element(page.getByText("Queue paused", { exact: true })).toBeVisible();
++  await expect
++    .element(page.getByText("1 queued, queue paused", { exact: true }))
++    .toBeInTheDocument();
++  const resumeButton = page.getByRole("button", { name: "Resume queue" });
++  await expect.element(resumeButton).toBeEnabled();
++  await resumeButton.click();
++  expect(state.commands).toEqual([
++    ["resume-queue", { environmentId: "environment:test", input: { threadId: "thread:test" } }],
++  ]);
++
++  await resumeButton.click();
++  await vi.waitFor(() => expect(page.getByText(reason).element()).toBeVisible());
++});
++
++it("delegates Resume queue to onResumeQueue when continuing a resumable run and honors caller block reasons", async () => {
++  setup();
++  const heldRunId = RunId.make("run:held-delegate");
++  state.workflow = {
++    activeRun: null,
++    isHeld: true,
++    canSendNow: true,
++    canPromoteToSteer: false,
++    queuedRuns: [
++      {
++        run: { id: heldRunId, userMessageId: "message:held-delegate" },
++        text: "Waiting message",
++        attachments: [],
++        stopBlocksPromotion: false,
++      },
++    ],
++  };
++  const onResumeQueue = vi.fn();
++  {
++    await using _screen = await renderQueue({ onResumeQueue });
++    const resumeButton = page.getByRole("button", { name: "Resume queue" });
++    await resumeButton.click();
++    expect(onResumeQueue).toHaveBeenCalledTimes(1);
++    expect(state.commands).toEqual([]);
++  }
++  {
++    await using _screen = await renderQueue({
++      onResumeQueue,
++      resumeQueueBlockedReason: "Answer the pending request before resuming.",
++    });
++    const resumeButton = page.getByRole("button", { name: "Resume queue" });
++    await expect.element(resumeButton).toBeDisabled();
++    await userEvent.hover(resumeButton.element().parentElement!);
++    await expect
++      .element(page.getByText("Answer the pending request before resuming."))
++      .toBeVisible();
++  }
++});
++
++it("disables Resume queue with a tooltip reason while editing a queued message", async () => {
++  setup();
++  const heldRunId = RunId.make("run:held-edit");
++  state.workflow = {
++    activeRun: null,
++    isHeld: true,
++    canSendNow: true,
++    canPromoteToSteer: false,
++    queuedRuns: [
++      {
++        run: { id: heldRunId, userMessageId: "message:held-edit" },
++        text: "Waiting message",
++        attachments: [],
++        stopBlocksPromotion: false,
++      },
++    ],
++  };
++  await using _screen = await renderQueue({ editingRunId: heldRunId });
++
++  const resumeButton = page.getByRole("button", { name: "Resume queue" });
++  await expect.element(resumeButton).toBeDisabled();
++  await userEvent.hover(resumeButton.element().parentElement!);
++  await expect.element(page.getByText("Finish editing the queued message first.")).toBeVisible();
++});
++
++it("hides the paused banner when the queue is not held", async () => {
++  setup();
++  state.workflow = {
++    activeRun: { id: "run:active" },
++    isHeld: false,
++    canSendNow: false,
++    canPromoteToSteer: true,
++    queuedRuns: [
++      {
++        run: { id: RunId.make("run:live"), userMessageId: "message:live" },
++        text: "Next message",
++        attachments: [],
++        stopBlocksPromotion: false,
++      },
++    ],
++  };
++  await using _screen = await renderQueue();
++
++  await expect.element(page.getByText("Next message", { exact: true })).toBeVisible();
++  await expect.element(page.getByText("Queue paused", { exact: true })).not.toBeInTheDocument();
++});
+diff --git a/apps/web/src/components/chat/QueuedRunsControl.tsx b/apps/web/src/components/chat/QueuedRunsControl.tsx
+index 82fd57d02bc1295674987e1e7b329b242cdc2531..02775ae5800344060220af3f97f852853ca5db7b 100644
+--- a/apps/web/src/components/chat/QueuedRunsControl.tsx
++++ b/apps/web/src/components/chat/QueuedRunsControl.tsx
+@@ -31,7 +31,9 @@ import {
+   ChevronDownIcon,
+   Clock3Icon,
+   MessagesSquareIcon,
++  PauseIcon,
+   PencilIcon,
++  PlayIcon,
+   XIcon,
+ } from "lucide-react";
+ import * as DateTime from "effect/DateTime";
+@@ -107,6 +109,9 @@ export function QueuedRunsControl({
+   readonly editingRunId: RunId | null;
+   /** Set while something else holds the composer, such as an open question. */
+   readonly workspaceMissing?: boolean;
++  readonly onResumeQueue?: (() => Promise<void> | void) | undefined;
++  readonly isResumingQueue?: boolean | undefined;
++  readonly resumeQueueBlockedReason?: string | null | undefined;
+   readonly editBlockedReason: string | null;
+   readonly onEditQueuedRun: (request: EditQueuedRunRequest) => void;
+   readonly onCancelEdit: () => void;
+@@ -286,6 +291,45 @@ export function QueuedRunsControl({
+     });
+   };
+ 
++  const resumeQueueBlockedReason = props.workspaceMissing
++    ? gt`Workspace is missing.`
++    : (props.resumeQueueBlockedReason ??
++      queueActionBlockedReason ??
++      (!workflow?.canSendNow && activeRun === null ? gt`This thread is no longer active.` : null));
++
++  const resumeQueue = async () => {
++    const [first] = queuedRunIds;
++    if (
++      first === undefined ||
++      resumeQueueBlockedReason !== null ||
++      props.isResumingQueue === true ||
++      steerInFlightRef.current
++    ) {
++      return;
++    }
++    await runQueueAction(first, async () => {
++      if (props.onResumeQueue) {
++        await props.onResumeQueue();
++        return;
++      }
++      const result = await resume({
++        environmentId: props.environmentId,
++        input: { threadId: props.threadId },
++      });
++      if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
++        const error = squashAtomCommandFailure(result);
++        toastManager.add({
++          type: "error",
++          title: m(msg("Could not resume queue")),
++          description:
++            error instanceof Error
++              ? (thrownErrorMessage(error, m) ?? error.message)
++              : m(msg("An error occurred.")),
++        });
++      }
++    });
++  };
++
+   const sendEach = async () => {
+     const [first] = queuedRunIds;
+     if (first === undefined || sendEachBlockedReason !== null || steerInFlightRef.current) return;
+@@ -374,14 +418,49 @@ export function QueuedRunsControl({
+       className="relative mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-2 pb-4"
+     >
+       <span className="sr-only" aria-live="polite">
+-        {gt`${plural(
+-          { count: items.length },
+-          {
+-            one: part`${{ count: items.length }} queued`,
+-            other: part`${{ count: items.length }} queued`,
+-          },
+-        )}`}
++        {workflow?.isHeld && queued.length > 0
++          ? gt`${plural(
++              { count: items.length },
++              {
++                one: part`${{ count: items.length }} queued, queue paused`,
++                other: part`${{ count: items.length }} queued, queue paused`,
++              },
++            )}`
++          : gt`${plural(
++              { count: items.length },
++              {
++                one: part`${{ count: items.length }} queued`,
++                other: part`${{ count: items.length }} queued`,
++              },
++            )}`}
+       </span>
++      {workflow?.isHeld && queued.length > 0 ? (
++        <div
++          data-thread-queue-paused="true"
++          className="flex items-center justify-end gap-2 pe-1 text-xs"
++        >
++          <span className="inline-flex items-center gap-1.5 text-warning-foreground">
++            <PauseIcon aria-hidden className="size-3" />
++            <T>Queue paused</T>
++          </span>
++          <Tooltip>
++            <TooltipTrigger render={<span className="flex shrink-0" />}>
++              <Button
++                size="xs"
++                variant="outline"
++                disabled={props.isResumingQueue === true || resumeQueueBlockedReason !== null}
++                onClick={() => void resumeQueue()}
++              >
++                <PlayIcon />
++                <T>Resume queue</T>
++              </Button>
++            </TooltipTrigger>
++            <TooltipPopup>
++              {resumeQueueBlockedReason ?? gt`Resume queued messages in order`}
++            </TooltipPopup>
++          </Tooltip>
++        </div>
++      ) : null}
+       <ol className="flex flex-col items-end gap-3" id={queueListId}>
+         {visibleItems.map((item, position) => {
+           const previewText = isAttachmentOnlyBootstrapPrompt(item.text)
+diff --git a/packages/contracts/src/orchestrationV2.ts b/packages/contracts/src/orchestrationV2.ts
+index 80a253ff83d5d8d9056735a0b81925db8fd3fba5..71c7971bc6da39b72c857a236b378f6603956260 100644
+--- a/packages/contracts/src/orchestrationV2.ts
++++ b/packages/contracts/src/orchestrationV2.ts
+@@ -922,6 +922,7 @@ export const OrchestrationV2Run = Schema.Struct({
+   queuePosition: Schema.optional(Schema.NullOr(PositiveInt)),
+   queueHeld: Schema.optional(Schema.Boolean),
+   heldWhileSnoozedOrSettled: Schema.optional(Schema.Literal(true)),
++  heldForRecoveryOfRunId: Schema.optional(RunId),
+   /** The sender asked for a separate turn; it is not an ordering barrier for a later auto send. */
+   explicitQueue: Schema.optional(Schema.Literal(true)),
+   steerWhenReadyRunId: Schema.optional(RunId),
