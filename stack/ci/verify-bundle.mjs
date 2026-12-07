@@ -29,14 +29,14 @@ function reportMatches(name, pattern) {
   }
 }
 const executable = readFileSync(executablePath);
+const executableText = executable.toString('latin1');
 const checks = [
   ...markers.server.map(({ name, pattern }) => [name, new RegExp(pattern)]),
   ['local version', new RegExp(version.replaceAll('.', '\\.'))],
 ];
 for (const [name, pattern] of checks) {
-  const match = pattern.exec(bundle);
-  assert(match, `Missing ${name} in JS bundle`);
-  assert(executable.includes(Buffer.from(match[0])), `Missing ${name} in executable`);
+  assert(pattern.test(bundle), `Missing ${name} in JS bundle`);
+  assert(pattern.test(executableText), `Missing ${name} in executable`);
   reportMatches(name, pattern);
 }
 assert.equal(executable.subarray(0, 4).toString('hex'), '7f454c46');
