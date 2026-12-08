@@ -153,12 +153,14 @@ Tests:
   format, lint, knip 1/2 and 2/2, graphql, typecheck of 37 packages, 194
   tests in 14 files, the cross-file test run (13 tests) and the React
   compiler check on 13 files all passed.
+
+Port to d6af543d8f: upstream 5226f5ba64 (#49477) loads ThreadTerminalDrawer lazily inside Suspense. PersistentThreadTerminals.tsx imports RemoteTerminalPresentation as a type only, so the drawer chunk stays deferred, and passes remoteTerminalsById and the machine menu to the lazy drawer inside upstream's Suspense wrapper.
 ---
  apps/server/src/terminal/Manager.test.ts      |  28 +++
  apps/server/src/terminal/Manager.ts           |   6 +
  .../PersistentThreadTerminals.logic.test.ts   |  21 +++
  .../PersistentThreadTerminals.logic.ts        |  20 ++
- .../components/PersistentThreadTerminals.tsx  |  97 ++++++++--
+ .../components/PersistentThreadTerminals.tsx  |  96 +++++++++-
  .../ThreadTerminalDrawer.browser.test.tsx     |   1 +
  .../src/components/ThreadTerminalDrawer.tsx   | 131 +++++++++----
  .../components/chat/useChatTerminalActions.ts |  51 ++++--
@@ -180,7 +182,7 @@ Tests:
  apps/web/src/terminalUiStateStore.ts          | 173 +++++++++++++++---
  docs/user/terminal.md                         |   8 +
  packages/contracts/src/terminal.ts            |   6 +-
- 26 files changed, 986 insertions(+), 90 deletions(-)
+ 26 files changed, 986 insertions(+), 89 deletions(-)
  create mode 100644 apps/web/src/components/PersistentThreadTerminals.logic.test.ts
  create mode 100644 apps/web/src/components/PersistentThreadTerminals.logic.ts
  create mode 100644 apps/web/src/components/terminal/NewTerminalMachineMenu.tsx
@@ -329,10 +331,10 @@ index 0000000000000000000000000000000000000000..1fe5972e3397baadb87421a8e8007791
 +  ];
 +}
 diff --git a/apps/web/src/components/PersistentThreadTerminals.tsx b/apps/web/src/components/PersistentThreadTerminals.tsx
-index e1cd285be846c747666c2c170867244a7bd6e936..54de1a5d314b9fe2669a84769bdeac903e9391ae 100644
+index 6caa100aa92dc7b6a68c33168b60aa97e72bde60..f8a38555c581dffff132a2970408907dc4df9925 100644
 --- a/apps/web/src/components/PersistentThreadTerminals.tsx
 +++ b/apps/web/src/components/PersistentThreadTerminals.tsx
-@@ -22,10 +22,18 @@ import {
+@@ -23,9 +23,18 @@ import {
  } from "../rightPanelStore";
  import { useProject, useQuietThreadShell } from "../state/entities";
  import { useEnvironmentScope } from "../state/session";
@@ -348,12 +350,11 @@ index e1cd285be846c747666c2c170867244a7bd6e936..54de1a5d314b9fe2669a84769bdeac90
 +import { drawerServerTerminalIds } from "./PersistentThreadTerminals.logic";
 +import { NewTerminalMachineMenu } from "./terminal/NewTerminalMachineMenu";
  import { useThreadTerminalActions } from "./terminal/useThreadTerminalActions";
--import ThreadTerminalDrawer from "./ThreadTerminalDrawer";
-+import ThreadTerminalDrawer, { type RemoteTerminalPresentation } from "./ThreadTerminalDrawer";
++import type { RemoteTerminalPresentation } from "./ThreadTerminalDrawer";
  import { resolveTerminalWorktreePath } from "./ChatView.logic";
  
- /** Where a drawer or panel opens new terminals when a script run overrides the thread's own. */
-@@ -37,7 +45,7 @@ export type PersistentTerminalLaunchContext = {
+ const loadThreadTerminalDrawer = () => import("./ThreadTerminalDrawer");
+@@ -45,7 +54,7 @@ export type PersistentTerminalLaunchContext = {
  interface TerminalLaunchLocationWithEnv {
    readonly cwd: string;
    readonly worktreePath: string | null;
@@ -362,7 +363,7 @@ index e1cd285be846c747666c2c170867244a7bd6e936..54de1a5d314b9fe2669a84769bdeac90
  }
  
  interface PersistentThreadTerminalDrawerProps {
-@@ -116,9 +124,33 @@ export const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerm
+@@ -124,9 +133,33 @@ export const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerm
        }),
      });
    }
@@ -398,7 +399,7 @@ index e1cd285be846c747666c2c170867244a7bd6e936..54de1a5d314b9fe2669a84769bdeac90
    const storeSetTerminalHeight = useTerminalUiStateStore((state) => state.setTerminalHeight);
    const storeSplitTerminal = useTerminalUiStateStore((state) => state.splitTerminal);
    const storeSplitTerminalVertical = useTerminalUiStateStore(
-@@ -165,11 +197,41 @@ export const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerm
+@@ -173,11 +206,41 @@ export const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerm
      if (visible) focusTerminal(threadRef, launched.terminalId);
      void launched.result;
    };
@@ -445,7 +446,7 @@ index e1cd285be846c747666c2c170867244a7bd6e936..54de1a5d314b9fe2669a84769bdeac90
    );
    const createNewTerminal = useStableCallback(() =>
      launchDrawerTerminal((terminalId) => storeNewTerminal(threadRef, terminalId)),
-@@ -181,7 +243,7 @@ export const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerm
+@@ -189,7 +252,7 @@ export const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerm
    };
  
    const closeTerminal = useStableCallback((terminalId: string) => {
@@ -454,26 +455,26 @@ index e1cd285be846c747666c2c170867244a7bd6e936..54de1a5d314b9fe2669a84769bdeac90
      terminalActions.closeTerminalSession(terminalId);
      storeCloseTerminal(threadRef, terminalId);
      if (visible) focusActiveDrawerTerminal(threadRef);
-@@ -237,6 +299,19 @@ export const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerm
-           onAddTerminalContext={handleAddTerminalContext}
-           terminalLabelsById={terminalLabelsById}
-           terminalLaunchLocationsById={terminalLaunchLocationsById}
-+          remoteTerminalsById={remoteTerminalsById}
-+          newTerminalMachineMenu={
-+            environments.some(
-+              (environment) => environment.environmentId !== threadRef.environmentId,
-+            ) ? (
-+              <NewTerminalMachineMenu
-+                threadEnvironmentId={threadRef.environmentId}
-+                canOpenOnThreadEnvironment={canOperateTerminal}
-+                onNewTerminal={createNewTerminal}
-+                onSelectEnvironment={createRemoteTerminal}
-+              />
-+            ) : undefined
-+          }
-         />
+@@ -248,6 +311,19 @@ export const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerm
+             onAddTerminalContext={handleAddTerminalContext}
+             terminalLabelsById={terminalLabelsById}
+             terminalLaunchLocationsById={terminalLaunchLocationsById}
++            remoteTerminalsById={remoteTerminalsById}
++            newTerminalMachineMenu={
++              environments.some(
++                (environment) => environment.environmentId !== threadRef.environmentId,
++              ) ? (
++                <NewTerminalMachineMenu
++                  threadEnvironmentId={threadRef.environmentId}
++                  canOpenOnThreadEnvironment={canOperateTerminal}
++                  onNewTerminal={createNewTerminal}
++                  onSelectEnvironment={createRemoteTerminal}
++                />
++              ) : undefined
++            }
+           />
+         </div>
        </div>
-     </div>
 diff --git a/apps/web/src/components/ThreadTerminalDrawer.browser.test.tsx b/apps/web/src/components/ThreadTerminalDrawer.browser.test.tsx
 index ece55a58dd71aa954b74cb3e39769d0c6d6f6f1c..b84a6050066eb10e1b206b11d395b7240d507a73 100644
 --- a/apps/web/src/components/ThreadTerminalDrawer.browser.test.tsx
@@ -1697,10 +1698,10 @@ index 848640698fc5b91456c9b063b508e189c01ef3c5..c1f634a044600d84a4df9712014aec50
  vi.mock("../lib/announce", () => ({ announce: vi.fn(), cancelAnnouncement: vi.fn() }));
  vi.mock("../lib/archivedThreadsState", () => ({ refreshArchivedThreadsForEnvironment: vi.fn() }));
 diff --git a/apps/web/src/routes/__root.tsx b/apps/web/src/routes/__root.tsx
-index e82312bbfaaa8fd1d6cc83ecf9ba72b73ae66c1f..26d63521046593cb91ce7fe4c8516736f2e8fd3a 100644
+index ab490c4984aa9e65a566a7a8b74c9414b79b1600..36bf97f7842fffc8e473ea91a3a88f43eb28a180 100644
 --- a/apps/web/src/routes/__root.tsx
 +++ b/apps/web/src/routes/__root.tsx
-@@ -37,6 +37,7 @@ import { RunningThreadKeepAlive } from "../components/desktop/RunningThreadKeepA
+@@ -36,6 +36,7 @@ import { RunningThreadKeepAlive } from "../components/desktop/RunningThreadKeepA
  import { ReopenClosedViewShortcut } from "../components/ReopenClosedViewShortcut";
  import { ProjectCloneToastCoordinator } from "../components/ProjectCloneToastCoordinator";
  import { ConnectDeviceApprovalCoordinator } from "../components/ConnectDeviceApprovalCoordinator";
@@ -1708,7 +1709,7 @@ index e82312bbfaaa8fd1d6cc83ecf9ba72b73ae66c1f..26d63521046593cb91ce7fe4c8516736
  import { ChatGptWelcomeCoordinator } from "../components/settings/ChatGptWelcomeCoordinator";
  import { ThemeEditorHost } from "../components/settings/ThemeEditorHost";
  import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
-@@ -214,6 +215,7 @@ function RootRouteBranch() {
+@@ -213,6 +214,7 @@ function RootRouteBranch() {
        <ThreadWorkspaceDialogHost />
        <ProjectCloneToastCoordinator />
        <ConnectDeviceApprovalCoordinator />
