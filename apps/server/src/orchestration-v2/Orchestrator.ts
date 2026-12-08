@@ -1141,6 +1141,19 @@ function nextQueuedRun(
   return queuedRunsInDeliveryOrder(projection).find((run) => run.queueHeld !== true);
 }
 
+function withoutRecoveryHold(run: OrchestrationV2Run): OrchestrationV2Run {
+  const { heldForRecoveryOfRunId: _heldForRecovery, ...rest } = run;
+  return rest;
+}
+
+function releasedQueuedRun(run: OrchestrationV2Run): OrchestrationV2Run {
+  return { ...withoutRecoveryHold(run), queueHeld: false };
+}
+
+function recoverySourceRunId(run: OrchestrationV2Run): RunId | undefined {
+  return run.restartContinuationOfRunId ?? run.usageLimitContinuationOfRunId;
+}
+
 // Delegated completions, monitor notifications and queued messages that name no model never choose a
 // model, so a queued one runs on the thread's current pick rather than the one frozen at queue time.
 function followsCurrentConversation(
@@ -2859,7 +2872,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               runId: run.id,
               providerInstanceId: run.providerInstanceId,
               occurredAt: now,
-              payload: { ...run, queueHeld: true },
+              payload: { ...withoutRecoveryHold(run), queueHeld: true },
             })),
         );
         return wakes.length > 0;
@@ -3071,7 +3084,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               runId: run.id,
               providerInstanceId: run.providerInstanceId,
               occurredAt: now,
-              payload: { ...run, queueHeld: true },
+              payload: { ...withoutRecoveryHold(run), queueHeld: true },
             })),
         );
         return;
@@ -3318,7 +3331,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? "explicit-queue"
           : "automatic-queue";
       const startingRun: OrchestrationV2Run = {
-        ...queuedRun,
+        ...withoutRecoveryHold(queuedRun),
         providerThreadId: queuedProviderThread.id,
         ordinal,
         status: "starting",
@@ -3747,6 +3760,95 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: { ...run, queueHeld: false },
       })),
     );
+  });
+
+  const settleRecoveryHolds = Effect.fn("Orchestrator.settleRecoveryHolds")(function* (
+    threadId: ThreadId,
+    endedRun: OrchestrationV2Run,
+  ) {
+    if (recoverySourceRunId(endedRun) === undefined) return;
+    const held = yield* projectionStore.getHeldQueuedRuns(threadId);
+    if (!held.some((run) => run.heldForRecoveryOfRunId !== undefined)) return;
+    const projection = yield* projectionStore.getThreadRecords(threadId, ["runs", "messages"], {
+      messageIds: held.map((run) => run.userMessageId),
+    });
+    const { runs, messages } = projection;
+    const runsById = new Map(runs.map((run) => [run.id, run]));
+    const current = runsById.get(endedRun.id);
+    if (
+      current?.status !== endedRun.status ||
+      runs.some((run) => recoverySourceRunId(run) === endedRun.id) ||
+      (yield* awaitsRestartContinuation(current))
+    )
+      return;
+
+    const chain = new Set<RunId>([current.id]);
+    let clean =
+      current.status === "completed" &&
+      latestExecutedRun(runs)?.id === current.id &&
+      !worktreeSetupPending(projection);
+    let child = current;
+    for (
+      let sourceId = recoverySourceRunId(child);
+      sourceId !== undefined;
+      sourceId = recoverySourceRunId(child)
+    ) {
+      const source = runsById.get(sourceId);
+      if (!source || chain.has(sourceId)) return;
+      chain.add(sourceId);
+      const initialUsageLimit =
+        child.usageLimitContinuationOfRunId === source.id &&
+        recoverySourceRunId(source) === undefined;
+      const retriedStart =
+        source.restartContinuationOfRunId !== undefined &&
+        child.restartContinuationOfRunId === source.id;
+      if (
+        source.status === "interrupted" ||
+        source.status === "rolled_back" ||
+        (source.status === "failed" && !initialUsageLimit && !retriedStart)
+      )
+        clean = false;
+      child = source;
+    }
+    chain.delete(current.id);
+    if (
+      !held.some(
+        (run) => run.heldForRecoveryOfRunId !== undefined && chain.has(run.heldForRecoveryOfRunId),
+      )
+    )
+      return;
+    if (clean) {
+      const { turnItems } = yield* projectionStore.getThreadRecords(threadId, ["turnItems"], {
+        turnItemTypes: ["run_interrupt_request"],
+        turnItemRunIds: [current.id, ...chain],
+      });
+      clean = !turnItems.some((item) => item.status !== "cancelled");
+    }
+
+    const unattended = new Set(
+      messages
+        .filter((message) => message.createdBy !== "user" || message.scheduledTaskId !== undefined)
+        .map((message) => message.id),
+    );
+    const now = yield* DateTime.now;
+    let userHoldAhead = false;
+    const updates = [];
+    for (const run of queuedRunsInDeliveryOrder({ runs: held, messages })) {
+      const belongsToChain =
+        run.heldForRecoveryOfRunId !== undefined && chain.has(run.heldForRecoveryOfRunId);
+      const release = belongsToChain && clean && !userHoldAhead;
+      if (belongsToChain)
+        updates.push({
+          type: "run.updated" as const,
+          threadId,
+          runId: run.id,
+          providerInstanceId: run.providerInstanceId,
+          occurredAt: now,
+          payload: release ? releasedQueuedRun(run) : withoutRecoveryHold(run),
+        });
+      if (!release && !unattended.has(run.userMessageId)) userHoldAhead = true;
+    }
+    yield* writeSystemEvents(updates);
   });
 
   // A steer still pending after its run ended was never read: the provider marks one it read
@@ -8676,7 +8778,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         runId: held.id,
         providerInstanceId: held.providerInstanceId,
         occurredAt: releasedAt,
-        payload: { ...held, queueHeld: false },
+        payload: releasedQueuedRun(held),
       });
     }
     if (shouldQueue) {
@@ -8953,8 +9055,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             providerInstanceId: queued.providerInstanceId,
             occurredAt: now,
             payload: {
-              ...queued,
-              ...(heldRunsToRelease.includes(queued) ? { queueHeld: false } : {}),
+              ...(heldRunsToRelease.includes(queued) ? releasedQueuedRun(queued) : queued),
               queuePosition: (queued.queuePosition ?? queued.ordinal) + 1,
             },
           });
@@ -14113,7 +14214,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         runId: run.id,
         providerInstanceId: run.providerInstanceId,
         occurredAt: now,
-        payload: { ...run, queueHeld: false },
+        payload: releasedQueuedRun(run),
       });
     }
   });
@@ -14756,14 +14857,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         );
         continue;
       }
-      if (run.queueHeld === true) continue;
+      if (run.queueHeld === true && run.heldForRecoveryOfRunId === undefined) continue;
       yield* emitEvent({
         type: "run.updated",
         threadId: thread.id,
         runId: run.id,
         providerInstanceId: run.providerInstanceId,
         occurredAt: input.now,
-        payload: { ...run, queueHeld: true },
+        payload: { ...withoutRecoveryHold(run), queueHeld: true },
       });
     }
     const pullRequests = thread.pullRequests ?? [];
@@ -17678,7 +17779,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             runId: run.id,
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: { ...run, queueHeld: false },
+            payload: releasedQueuedRun(run),
           });
         }
         if (queued.length === 0) {
@@ -18393,6 +18494,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ? releaseUnattendedHolds(threadId, run.id)
               : Effect.void
             ).pipe(
+              Effect.andThen(settleRecoveryHolds(threadId, run)),
               Effect.andThen(
                 requeueUnreadSteers(threadId, [run.id]).pipe(
                   Effect.catchCause((cause) =>

@@ -32,6 +32,7 @@ import {
   type ModelSelection,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2Run,
+  type OrchestrationV2ProviderFailure,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2RuntimeRequest,
   ProjectId,
@@ -1726,7 +1727,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
     }).pipe(Effect.provide(Layer.fresh(layerTest))),
   );
 
-  it.effect("resolves delivery intent against the active run and starts after it completes", () =>
+  it.effect("keeps queued messages released when a steer follows a completed turn", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const eventSink = yield* EventSink.EventSinkV2;
@@ -1898,6 +1899,60 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
         (yield* outbox.listByCommandId(nextCommandId)).map((effect) => effect.request.type),
         ["provider-turn.start"],
       );
+
+      const queuedMessageId = MessageId.make("runtime-delivery-intent-queued");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make("runtime-delivery-intent-queue"),
+        threadId,
+        messageId: queuedMessageId,
+        text: "Run after the steer.",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+      });
+      const queued = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+        (candidate) => candidate.userMessageId === queuedMessageId,
+      );
+      assert.isDefined(queued);
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("runtime-delivery-intent-hold"),
+            type: "run.updated",
+            threadId,
+            runId: queued.id,
+            occurredAt: now,
+            payload: { ...queued, queueHeld: true, heldForRecoveryOfRunId: run.id },
+          },
+        ],
+      });
+      const followUpCommandId = CommandId.make("runtime-delivery-intent-steer-follow-up");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: followUpCommandId,
+        threadId,
+        messageId: steerMessageId,
+        text: "Include this in the active work.",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        steerFollowUpAfterRunOrdinal: run.ordinal,
+      });
+      const updates = yield* eventSink
+        .readByCommandId({ commandId: followUpCommandId })
+        .pipe(Stream.runCollect);
+      const reordered = updates
+        .flatMap(({ event }) =>
+          event.type === "run.updated" && event.runId === queued.id ? [event.payload] : [],
+        )
+        .at(-1);
+      assert.isDefined(reordered);
+      assert.equal(reordered.queuePosition, (queued.queuePosition ?? queued.ordinal) + 1);
+      assert.isFalse(reordered.queueHeld);
+      assert.isUndefined(reordered.heldForRecoveryOfRunId);
     }),
   );
 
@@ -8110,7 +8165,12 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         branch: null,
         worktreePath: process.cwd(),
       });
-      const send = (key: string, createdBy: "user" | "agent", start: boolean) =>
+      const send = (
+        key: string,
+        createdBy: "user" | "agent",
+        start: boolean,
+        restartContinuationOfRunId?: RunId,
+      ) =>
         orchestrator.dispatch({
           type: "message.dispatch",
           createdBy,
@@ -8122,6 +8182,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           attachments: [],
           modelSelection,
           dispatchMode: { type: start ? "start_immediately" : "queue_after_active" },
+          ...(restartContinuationOfRunId === undefined ? {} : { restartContinuationOfRunId }),
         });
       const runFor = (key: string) =>
         Effect.map(orchestrator.getThreadProjection(threadId), ({ runs }) => {
@@ -8160,9 +8221,15 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         });
       const end = (
         key: string,
-        status: "completed" | "failed",
+        status: "completed" | "failed" | "interrupted",
         revision = "",
         patch: Partial<OrchestrationV2Run> = {},
+        failure: OrchestrationV2ProviderFailure = {
+          class: "provider_error",
+          message: "Provider failed.",
+          code: "provider_failed",
+          retryable: null,
+        },
       ) =>
         Effect.gen(function* () {
           const run = yield* runFor(key);
@@ -8196,12 +8263,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
                         startedAt: now,
                         completedAt: now,
                         updatedAt: now,
-                        failure: {
-                          class: "provider_error" as const,
-                          message: "Provider failed.",
-                          code: "provider_failed",
-                          retryable: null,
-                        },
+                        failure,
                       },
                     },
                   ]
@@ -8308,6 +8370,234 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       assert.equal(yield* Queue.take(startedRunIds), (yield* runFor("after-stop")).id);
       yield* releasedAfter("after-stop", "probe");
     }),
+  );
+
+  const persistQueueRuns = (
+    eventSink: EventSink.EventSinkV2["Service"],
+    now: DateTime.Utc,
+    runs: ReadonlyArray<OrchestrationV2Run>,
+    commandId?: CommandId,
+  ) =>
+    eventSink.write({
+      ...(commandId === undefined ? {} : { commandId }),
+      events: runs.map((run) => ({
+        id: EventId.make(`${run.id}:fixture:${run.status}`),
+        type: "run.updated",
+        threadId: run.threadId,
+        runId: run.id,
+        providerInstanceId: run.providerInstanceId,
+        occurredAt: now,
+        payload: run,
+      })),
+    });
+
+  const firstQueuedStart = (
+    eventSink: EventSink.EventSinkV2["Service"],
+    threadId: ThreadId,
+    afterSequence: number,
+    candidates: ReadonlyArray<RunId>,
+  ) =>
+    eventSink.stream({ threadId, afterSequence, eventType: "run.updated" }).pipe(
+      Stream.map(({ event }) => (event.type === "run.updated" ? event.payload : undefined)),
+      Stream.filter(
+        (run): run is OrchestrationV2Run =>
+          run?.status === "starting" && candidates.includes(run.id),
+      ),
+      Stream.runHead,
+      Effect.map(Option.getOrThrow),
+    );
+
+  it.effect.each(["completed", "failed", "interrupted", "retry-completed", "overtaken"] as const)(
+    "settles restart-held user messages only at the end of a continuation chain: %s",
+    (scenario) =>
+      Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const threadId = ThreadId.make(`runtime-layer-recovery-chain-${scenario}`);
+        const { send, runFor, end } = yield* queueTestThread(threadId);
+        yield* send("cut", "agent", true);
+        yield* send("first-sent", "user", false);
+        yield* send("second-sent", "user", false);
+        yield* send("prior-hold", "user", false);
+        const cut = yield* runFor("cut");
+        const first = yield* runFor("first-sent");
+        const second = yield* runFor("second-sent");
+        const prior = yield* runFor("prior-hold");
+        const now = yield* DateTime.now;
+        yield* persistQueueRuns(
+          eventSink,
+          now,
+          [
+            { ...cut, status: "cancelled", startedAt: now, completedAt: now },
+            { ...first, queuePosition: 2, queueHeld: true, heldForRecoveryOfRunId: cut.id },
+            { ...second, queuePosition: 1, queueHeld: true, heldForRecoveryOfRunId: cut.id },
+            { ...prior, queuePosition: 3, queueHeld: true },
+          ],
+          CommandId.make(`command:runtime-reconcile:${threadId}:hold`),
+        );
+
+        yield* send("continuation", "agent", true, cut.id);
+        const continuation = yield* runFor("continuation");
+        if (scenario === "retry-completed") {
+          yield* persistQueueRuns(eventSink, now, [
+            { ...continuation, status: "failed", completedAt: now },
+          ]);
+          yield* send("probe", "agent", true, continuation.id);
+        } else {
+          yield* eventSink.writeWithEffects({
+            events: [],
+            effects: [
+              {
+                id: `effect:restart-continuation:${continuation.id}`,
+                commandId: CommandId.make(`${threadId}:successor-intent`),
+                threadId,
+                request: { type: "provider-runtime.continue", sourceRunId: continuation.id },
+              },
+            ],
+          });
+          yield* send("probe", "agent", false);
+          const probe = yield* runFor("probe");
+          const beforeFirstEnd = yield* eventSink.latestSequence({ threadId });
+          yield* end("continuation", "completed");
+          assert.equal(
+            (yield* firstQueuedStart(eventSink, threadId, beforeFirstEnd, [
+              first.id,
+              second.id,
+              probe.id,
+            ])).id,
+            probe.id,
+          );
+        }
+        assert.deepInclude(yield* runFor("second-sent"), {
+          queueHeld: true,
+          heldForRecoveryOfRunId: cut.id,
+        });
+
+        yield* send("witness", "agent", false);
+        const witness = yield* runFor("witness");
+        const beforeLastEnd = yield* eventSink.latestSequence({ threadId });
+        yield* persistQueueRuns(eventSink, now, [{ ...witness, queueHeld: false }]);
+        const releases = scenario === "completed" || scenario === "retry-completed";
+        if (scenario === "overtaken") {
+          yield* send("newer", "agent", false);
+          yield* persistQueueRuns(eventSink, now, [
+            {
+              ...(yield* runFor("probe")),
+              status: "completed",
+              startedAt: now,
+              completedAt: now,
+              restartContinuationOfRunId: continuation.id,
+            },
+            {
+              ...(yield* runFor("newer")),
+              status: "failed",
+              queuePosition: null,
+              completedAt: now,
+            },
+          ]);
+        } else if (scenario === "retry-completed") {
+          yield* end("probe", "completed");
+        } else {
+          yield* end(
+            "probe",
+            scenario,
+            "",
+            { restartContinuationOfRunId: continuation.id },
+            {
+              class: "validation_error",
+              message: "Continuation could not run.",
+              code: "validation_error",
+              retryable: false,
+            },
+          );
+        }
+        const started = yield* firstQueuedStart(eventSink, threadId, beforeLastEnd, [
+          first.id,
+          second.id,
+          witness.id,
+        ]);
+        assert.equal(started.id, releases ? second.id : witness.id);
+        assert.isTrue((yield* runFor("prior-hold")).queueHeld);
+        for (const key of ["first-sent", "second-sent"]) {
+          const run = yield* runFor(key);
+          assert.equal(run.queueHeld, !releases);
+          assert.isUndefined(run.heldForRecoveryOfRunId);
+        }
+      }),
+  );
+
+  it.effect.each(["live", "restart during the wait"] as const)(
+    "sends queued user messages after usage-limit auto-resume: %s",
+    (scenario) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const threadId = ThreadId.make(
+          `runtime-layer-usage-limit-continuation-${scenario === "live" ? "live" : "restart"}`,
+        );
+        const { send, runFor, end } = yield* queueTestThread(threadId);
+        yield* send("limited", "agent", true);
+        yield* send("waiting", "user", false);
+        const limited = yield* runFor("limited");
+        const resetAt = DateTime.formatIso(DateTime.add(yield* DateTime.now, { minutes: 1 }));
+        yield* end(
+          "limited",
+          "failed",
+          "",
+          {},
+          {
+            class: "usage_limit",
+            message: "Usage limit reached",
+            code: "usage_limit",
+            retryable: null,
+            resetAt,
+          },
+        );
+        yield* orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make(`${threadId}:arm`),
+          threadId,
+          limitRecovery: { runId: limited.id, resetAt, autoResume: true },
+        });
+        assert.notEqual((yield* runFor("waiting")).queueHeld, true);
+        if (scenario === "restart during the wait") {
+          const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+          yield* recovery.reconcile("startup");
+          const held = yield* runFor("waiting");
+          assert.isTrue(held.queueHeld);
+          assert.equal(held.heldForRecoveryOfRunId, limited.id);
+        }
+        yield* TestClock.adjust("1 minute");
+        const shell = (yield* orchestrator.getShellSnapshot()).threads.find(
+          (row) => row.id === threadId,
+        )!;
+        const resume = limitRecoveryCommand(
+          shell,
+          true,
+          DateTime.toEpochMillis(yield* DateTime.now),
+        );
+        assert.isNotNull(resume);
+        yield* orchestrator.dispatch(resume);
+        const waiting = yield* runFor("waiting");
+        assert.equal(waiting.queueHeld === true, scenario !== "live");
+        assert.equal(waiting.heldForRecoveryOfRunId, scenario === "live" ? undefined : limited.id);
+        const continuation = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          (run) => run.usageLimitContinuationOfRunId === limited.id,
+        );
+        assert.isDefined(continuation);
+        yield* send("witness", "agent", false);
+        const witness = yield* runFor("witness");
+        const afterSequence = yield* eventSink.latestSequence({ threadId });
+        const now = yield* DateTime.now;
+        yield* persistQueueRuns(eventSink, now, [
+          { ...continuation, status: "completed", completedAt: now },
+        ]);
+        const started = yield* firstQueuedStart(eventSink, threadId, afterSequence, [
+          waiting.id,
+          witness.id,
+        ]);
+        assert.equal(started.id, waiting.id);
+        assert.isUndefined(started.heldForRecoveryOfRunId);
+      }),
   );
 
   it.effect("keeps held agent messages while the thread's worktree setup is unresolved", () =>

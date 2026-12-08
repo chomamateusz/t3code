@@ -1,3 +1,4 @@
+import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
@@ -25,6 +26,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
+  latestRestartRecoveryRun,
   restartContinuationBlocked,
   restartContinuationRun,
   restartStopRequested,
@@ -580,6 +582,79 @@ export const make = Effect.gen(function* () {
         });
       }
       runs = runs.filter((run) => !keptRuns.some((kept) => kept.id === run.id));
+      const continuationRun =
+        continueAfterRestart && trigger === "startup"
+          ? restartContinuationRun(
+              { ...projection, providerSessions: sessionsLiveAtStart(projection, stoppedThisPass) },
+              now,
+            )
+          : undefined;
+      const userMessageIds = new Set(
+        queuedMessages.flatMap((message) =>
+          message.createdBy === "user" &&
+          message.scheduledTaskId === undefined &&
+          !bufferedMessageIds.has(message.id)
+            ? [message.id]
+            : [],
+        ),
+      );
+      const hasUnheldQueuedRuns = queuedRuns.some(
+        (run) => run.queueHeld !== true && userMessageIds.has(run.userMessageId),
+      );
+      let recoveryHoldSourceRunId = continuationRun?.id;
+      if (continueAfterRestart && recoveryHoldSourceRunId === undefined && hasUnheldQueuedRuns) {
+        const latestExecuted = latestRestartRecoveryRun(projection.runs);
+        if (latestExecuted !== undefined && latestExecuted.status !== "failed") {
+          const prepared = yield* outbox
+            .get(`effect:restart-continuation:${latestExecuted.id}`)
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProviderRuntimeRecoveryError({
+                    operation: "reconcile",
+                    threadId: projection.thread.id,
+                    cause,
+                  }),
+              ),
+            );
+          if (
+            Option.isSome(prepared) &&
+            (prepared.value.status === "pending" || prepared.value.status === "running") &&
+            prepared.value.request.type === "provider-runtime.continue"
+          ) {
+            recoveryHoldSourceRunId = latestExecuted.id;
+          }
+        }
+      }
+      if (
+        recoveryHoldSourceRunId === undefined &&
+        hasUnheldQueuedRuns &&
+        projection.thread.limitRecovery?.autoResume === true
+      ) {
+        const limitedRunId = projection.thread.limitRecovery.runId;
+        const limited = yield* projections
+          .getThreadRecords(projection.thread.id, ["runs", "turnItems"], {
+            runIds: [limitedRunId],
+            turnItemTypes: ["error"],
+            turnItemRunIds: [limitedRunId],
+          })
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProviderRuntimeRecoveryError({
+                  operation: "read-projections",
+                  threadId: projection.thread.id,
+                  cause,
+                }),
+            ),
+          );
+        if (
+          latestRootProviderFailure(limited.runs[0] ?? null, limited.turnItems)?.class ===
+          "usage_limit"
+        ) {
+          recoveryHoldSourceRunId = limitedRunId;
+        }
+      }
       const heldRuns = [
         ...retryableRuns,
         ...queuedRunsInDeliveryOrder({ runs: queuedRuns, messages: queuedMessages }),
@@ -590,6 +665,11 @@ export const make = Effect.gen(function* () {
           continue;
         }
         if (run.queueHeld === true && retryableRuns.length === 0) continue;
+        const stampRecoveryHold =
+          recoveryHoldSourceRunId !== undefined &&
+          run.queueHeld !== true &&
+          index >= retryableRuns.length &&
+          userMessageIds.has(run.userMessageId);
         events.push({
           id: yield* allocateEventId(),
           type: "run.updated",
@@ -601,6 +681,7 @@ export const make = Effect.gen(function* () {
             ...run,
             status: "queued",
             queueHeld: true,
+            ...(stampRecoveryHold ? { heldForRecoveryOfRunId: recoveryHoldSourceRunId } : {}),
             ...(retryableRuns.length === 0 ? {} : { queuePosition: index + 1 }),
           },
         });
@@ -1005,13 +1086,6 @@ export const make = Effect.gen(function* () {
           },
         });
       }
-      const continuationRun =
-        continueAfterRestart && trigger === "startup"
-          ? restartContinuationRun(
-              { ...projection, providerSessions: sessionsLiveAtStart(projection, stoppedThisPass) },
-              now,
-            )
-          : undefined;
       let processLossCount = 1;
       // Normal upgrades must not exhaust an unfinished turn's crash allowance.
       if (

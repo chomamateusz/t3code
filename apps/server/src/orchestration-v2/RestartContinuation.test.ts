@@ -199,6 +199,32 @@ it.effect.each([
   "atomically records restart intent with cancellation when opt-in is %s and project override is %s",
   ([enabled, projectOverride]) =>
     Effect.gen(function* () {
+      const base = makeProjection();
+      const source = base.runs[0]!;
+      const waiting = {
+        ...source,
+        ...unacceptedFollowUp,
+        status: "queued" as const,
+        startedAt: null,
+        queuePosition: 1,
+      };
+      const prior = {
+        ...waiting,
+        id: RunId.make("run:prior-hold"),
+        ordinal: 3,
+        queuePosition: 2,
+        queueHeld: true,
+      };
+      const retryable = {
+        ...source,
+        id: RunId.make("run:retryable"),
+        activeAttemptId: unacceptedFollowUp.activeAttemptId,
+        ordinal: 4,
+        status: "starting" as const,
+        startedAt: null,
+        userMessageId: MessageId.make("message:retryable"),
+      };
+      const projection = { ...base, runs: [source, waiting, prior, retryable] };
       let committed: Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0] | undefined;
       const recovery = yield* ProviderRuntimeRecovery.make.pipe(
         Effect.provide(
@@ -216,7 +242,17 @@ it.effect.each([
             }),
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
               getRecoveryThreadIds: () => Effect.succeed([threadId]),
-              getRuntimeRecoveryProjection: () => Effect.succeed(makeProjection()),
+              getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+              getThreadRecords: () => Effect.succeed(projection),
+              getMessagesById: () =>
+                Effect.succeed(
+                  new Map(
+                    [waiting, retryable].map((run) => [
+                      run.userMessageId,
+                      { id: run.userMessageId, createdBy: "user" } as never,
+                    ]),
+                  ),
+                ),
             }),
             Layer.mock(EventSink.EventSinkV2)({
               commitCommand: (input) => {
@@ -240,6 +276,17 @@ it.effect.each([
         committed!.events.some(
           (event) => event.type === "run.updated" && event.payload.status === "cancelled",
         ),
+      );
+      const held = committed!.events.flatMap((event) =>
+        event.type === "run.updated" && event.payload.queueHeld ? [event.payload] : [],
+      );
+      assert.deepEqual(
+        held.map((run) => [run.id, run.heldForRecoveryOfRunId]),
+        [
+          [retryable.id, undefined],
+          [waiting.id, (projectOverride ?? enabled) ? runId : undefined],
+          [prior.id, undefined],
+        ],
       );
       assert.lengthOf(committed!.effects, (projectOverride ?? enabled) ? 1 : 0);
       if (projectOverride ?? enabled)
