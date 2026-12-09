@@ -31,6 +31,10 @@ Integration details:
 Port to 965ddc1d6c:
 - Applied without conflicts. DesktopApp.ts gained the fresh-install t3 command setup (#33153); packaged builds still pass baseDir and appVersion to registerDesktopProtocol.
 
+Port to e8a36e838a:
+- Upstream #51214 added a user-picked custom frontend (a folder or a Vite server) that the protocol handler serves through a `custom` callback, and moved proxyRequest to FrontendServer.ts. The handler keeps upstream's precedence: a chosen custom frontend wins; otherwise the packaged build resolves <baseDir>/web-override/current per request exactly as before, and falls back to the bundled client.
+- serveDesktopAsset drops upstream's `local` flag: the real-path containment check now applies to every served root (bundled, override and custom folder), with the same no-store 404 on an escape. The registration input keeps upstream's `custom` field beside baseDir and appVersion; upstream's custom-frontend tests pass baseDir and appVersion too.
+
 Files:
 apps/desktop:
 - apps/desktop/src/app/DesktopApp.ts
@@ -48,15 +52,15 @@ Tests:
 Model/harness: GPT-6 / Codex; port to 965ddc1d6c: Claude Opus 5.5 / Claude Code.
 ---
  apps/desktop/src/app/DesktopApp.ts            |  6 +-
- .../src/electron/ElectronProtocol.test.ts     | 92 +++++++++++++++++++
- apps/desktop/src/electron/ElectronProtocol.ts | 75 ++++++++++++++-
- 3 files changed, 169 insertions(+), 4 deletions(-)
+ .../src/electron/ElectronProtocol.test.ts     | 97 +++++++++++++++++++
+ apps/desktop/src/electron/ElectronProtocol.ts | 81 +++++++++++++---
+ 3 files changed, 172 insertions(+), 12 deletions(-)
 
 diff --git a/apps/desktop/src/app/DesktopApp.ts b/apps/desktop/src/app/DesktopApp.ts
-index 0657e58732b1a5caad7644901f2d00d9436b3cce..6f9dfc81e8ecc3806c191c30060e824727cc0d32 100644
+index 39e9e55f91c31e77e6821c0bb150ad14a633307e..6259647187d05115afa8971419f8d866ecbba1e6 100644
 --- a/apps/desktop/src/app/DesktopApp.ts
 +++ b/apps/desktop/src/app/DesktopApp.ts
-@@ -229,7 +229,11 @@ const startLocalBackend = Effect.gen(function* () {
+@@ -232,7 +232,11 @@ const startLocalBackend = Effect.gen(function* () {
      scheme: ElectronProtocol.getDesktopScheme(environment.isDevelopment),
      ...(environment.isDevelopment
        ? { targetOrigin: Option.getOrThrow(environment.devServerUrl) }
@@ -70,10 +74,10 @@ index 0657e58732b1a5caad7644901f2d00d9436b3cce..6f9dfc81e8ecc3806c191c30060e8247
    });
    yield* installDesktopIpcHandlers();
 diff --git a/apps/desktop/src/electron/ElectronProtocol.test.ts b/apps/desktop/src/electron/ElectronProtocol.test.ts
-index 6d505d75390cd7dc1cac012328fceb5da590bd14..38da60af69ccbfffd85a7d411d1a4efd61180a9c 100644
+index 8e85d0bf35d69feb8194c3a630bc00f9a57b8944..5c9e530c96265bb8d816ffed60991f73c0aca4b3 100644
 --- a/apps/desktop/src/electron/ElectronProtocol.test.ts
 +++ b/apps/desktop/src/electron/ElectronProtocol.test.ts
-@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
+@@ -13,6 +13,7 @@ import {
  import * as NodeServices from "@effect/platform-node/NodeServices";
  import * as FileSystem from "effect/FileSystem";
  import * as Layer from "effect/Layer";
@@ -81,26 +85,44 @@ index 6d505d75390cd7dc1cac012328fceb5da590bd14..38da60af69ccbfffd85a7d411d1a4efd
  import { beforeEach, vi } from "vite-plus/test";
  
  const { handleMock, netFetchMock, unhandleMock } = vi.hoisted(() => ({
-@@ -59,6 +60,8 @@ describe("ElectronProtocol", () => {
-       yield* protocol.registerDesktopProtocol({
+@@ -89,6 +90,8 @@ describe("ElectronProtocol", () => {
          scheme: "t3code",
+         custom: () => undefined,
          assetDirectory: directory,
 +        baseDir: directory,
 +        appVersion: "1.2.3",
          clerkFrontendApiHostname: undefined,
        });
  
-@@ -95,6 +98,8 @@ describe("ElectronProtocol", () => {
-       yield* protocol.registerDesktopProtocol({
+@@ -126,6 +129,8 @@ describe("ElectronProtocol", () => {
          scheme: "t3code",
+         custom: () => undefined,
          assetDirectory: directory,
 +        baseDir: directory,
 +        appVersion: "1.2.3",
          clerkFrontendApiHostname: undefined,
        });
        const request = (pathname: string, init?: RequestInit) =>
-@@ -145,6 +150,93 @@ describe("ElectronProtocol", () => {
-     }).pipe(Effect.provide(Layer.merge(layerProtocol, NodeServices.layer))),
+@@ -207,6 +212,8 @@ describe("ElectronProtocol", () => {
+         yield* (yield* ElectronProtocol.ElectronProtocol).registerDesktopProtocol({
+           scheme: "t3code",
+           assetDirectory: directory,
++          baseDir: directory,
++          appVersion: "1.2.3",
+           custom: frontend.current,
+           clerkFrontendApiHostname: undefined,
+         });
+@@ -251,6 +258,8 @@ describe("ElectronProtocol", () => {
+           scheme: "t3code",
+           custom: frontend.current,
+           assetDirectory: directory,
++          baseDir: directory,
++          appVersion: "1.2.3",
+           clerkFrontendApiHostname: undefined,
+         });
+         const request = (path: string) =>
+@@ -338,6 +347,94 @@ describe("ElectronProtocol", () => {
+       }).pipe(Effect.provide(frontendLayer())),
    );
  
 +  it.effect("selects versioned overrides per request and confines their assets", () =>
@@ -124,6 +146,7 @@ index 6d505d75390cd7dc1cac012328fceb5da590bd14..38da60af69ccbfffd85a7d411d1a4efd
 +      );
 +      yield* protocol.registerDesktopProtocol({
 +        scheme: "t3code",
++        custom: () => undefined,
 +        assetDirectory: bundled,
 +        baseDir: directory,
 +        appVersion: "1.2.3-local",
@@ -194,14 +217,14 @@ index 6d505d75390cd7dc1cac012328fceb5da590bd14..38da60af69ccbfffd85a7d411d1a4efd
      Effect.gen(function* () {
        let handler: ((request: Request) => Promise<Response>) | undefined;
 diff --git a/apps/desktop/src/electron/ElectronProtocol.ts b/apps/desktop/src/electron/ElectronProtocol.ts
-index 720c586c894a70e404c2c070447c7dbd84d45ad5..c571a2239e0891edae8b2bf6da0b9eb86386eef2 100644
+index 0de83899084c51e1e5c986785d667cbc9db4522c..2f5e53241b7bd57052ce700cd0975b223e0f1d93 100644
 --- a/apps/desktop/src/electron/ElectronProtocol.ts
 +++ b/apps/desktop/src/electron/ElectronProtocol.ts
-@@ -70,7 +70,10 @@ export class ElectronProtocolUnregistrationError extends Schema.TaggedError<Elec
- export type DesktopProtocolRegistrationInput = {
+@@ -74,7 +74,10 @@ export type DesktopProtocolRegistrationInput = {
    readonly scheme: string;
    readonly clerkFrontendApiHostname: string | undefined;
--} & ({ readonly targetOrigin: URL } | { readonly assetDirectory: string });
+   readonly custom: () => CustomFrontendSource | undefined;
+-} & ({ readonly assetDirectory: string } | { readonly targetOrigin: URL });
 +} & (
 +  | { readonly targetOrigin: URL }
 +  | { readonly assetDirectory: string; readonly baseDir: string; readonly appVersion: string }
@@ -209,9 +232,9 @@ index 720c586c894a70e404c2c070447c7dbd84d45ad5..c571a2239e0891edae8b2bf6da0b9eb8
  
  export class ElectronProtocol extends Context.Service<
    ElectronProtocol,
-@@ -221,6 +224,60 @@ const proxyRequest = Effect.fn("desktop.protocol.proxyRequest")(function* (
-   return withContentSecurityPolicy(response, contentSecurityPolicy);
- });
+@@ -161,10 +164,63 @@ const registerDesktopSchemePrivileges = Effect.sync(registerDesktopSchemePrivile
+ 
+ export const layerSchemePrivileges = Layer.effectDiscard(registerDesktopSchemePrivileges);
  
 +const decodeWebOverride = Schema.decodeUnknownOption(
 +  Schema.fromJsonString(Schema.Struct({ appVersion: Schema.String })),
@@ -270,20 +293,31 @@ index 720c586c894a70e404c2c070447c7dbd84d45ad5..c571a2239e0891edae8b2bf6da0b9eb8
  const serveDesktopAsset = Effect.fn("desktop.protocol.serveAsset")(function* (
    request: Request,
    assetDirectory: string,
-@@ -249,7 +306,11 @@ const serveDesktopAsset = Effect.fn("desktop.protocol.serveAsset")(function* (
+-  local: boolean,
+ ) {
+   const fileSystem = yield* FileSystem.FileSystem;
+   const path = yield* Path.Path;
+@@ -189,15 +245,11 @@ const serveDesktopAsset = Effect.fn("desktop.protocol.serveAsset")(function* (
      const stat = yield* fileSystem.stat(assetPath).pipe(Effect.orElseSucceed(() => null));
      if (stat?.type !== "File") filePath = path.join(root, "index.html");
    }
--  const contents = yield* fileSystem.readFile(filePath).pipe(Effect.orElseSucceed(() => null));
+-  let readPath = filePath;
+-  if (local) {
+-    const resolved = yield* fileSystem.realPath(filePath).pipe(Effect.orElseSucceed(() => null));
+-    if (resolved === null || !resolved.startsWith(root + path.sep)) {
+-      return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
+-    }
+-    readPath = resolved;
 +  const realFilePath = yield* fileSystem.realPath(filePath).pipe(Effect.orElseSucceed(() => null));
 +  if (realFilePath === null || !realFilePath.startsWith(root + path.sep)) {
 +    return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
-+  }
+   }
+-  const contents = yield* fileSystem.readFile(readPath).pipe(Effect.orElseSucceed(() => null));
 +  const contents = yield* fileSystem.readFile(realFilePath).pipe(Effect.orElseSucceed(() => null));
    if (contents === null) {
      return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
    }
-@@ -284,13 +345,21 @@ export const make = Effect.gen(function* () {
+@@ -239,6 +291,10 @@ export const make = Effect.gen(function* () {
        if (yield* Ref.get(registered)) return;
  
        const contentSecurityPolicy = makeDesktopContentSecurityPolicy(input);
@@ -294,15 +328,15 @@ index 720c586c894a70e404c2c070447c7dbd84d45ad5..c571a2239e0891edae8b2bf6da0b9eb8
  
        yield* Effect.acquireRelease(
          Effect.try({
-           try: () => {
-             Electron.protocol.handle(input.scheme, async (request) => {
-               if ("assetDirectory" in input) {
--                const response = await runPromise(serveDesktopAsset(request, input.assetDirectory));
-+                const response = await runPromise(
-+                  resolveAssetDirectory!().pipe(
-+                    Effect.flatMap((directory) => serveDesktopAsset(request, directory)),
-+                  ),
-+                );
-                 response.headers.set("Content-Security-Policy", contentSecurityPolicy);
-                 return response;
-               }
+@@ -248,7 +304,10 @@ export const make = Effect.gen(function* () {
+               const source = custom ?? input;
+               const response = await runPromise(
+                 "assetDirectory" in source
+-                  ? serveDesktopAsset(request, source.assetDirectory, !!custom)
++                  ? (custom
++                      ? Effect.succeed(source.assetDirectory)
++                      : resolveAssetDirectory!()
++                    ).pipe(Effect.flatMap((directory) => serveDesktopAsset(request, directory)))
+                   : proxyRequest(request, source, DESKTOP_HOST).pipe(
+                       Effect.catchTags({
+                         ElectronProtocolFetchError: (error) =>

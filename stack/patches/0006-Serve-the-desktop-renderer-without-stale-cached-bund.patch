@@ -23,6 +23,8 @@ Port to 965ddc1d6c:
 Port to e07585e5fb:
 - DesktopAppSettings.ts: upstream #36168 decodes each settings key with optionalReadableKey, so an unreadable value drops only that key. rendererCacheVersion uses the same wrapper; an unreadable value reads as null and the next launch purges and writes it again.
 
+Port to e8a36e838a: upstream 7198bdf27e (#51214, custom frontend from a build folder or Vite) adds a customFrontend desktop setting and routes the protocol handler to a user-picked build folder or Vite server. DesktopAppSettings.ts and its test keep rendererCacheVersion beside customFrontend and setRendererCacheVersion beside setCustomFrontend. ElectronProtocol.ts: the cache policy applies to a custom build folder the same as to the bundled one, and upstream's new 404 for a custom-folder file that resolves outside the folder also carries no-store; the custom-frontend 503 page and proxied responses keep upstream's headers. DesktopApp.ts clears the renderer cache after reading the custom frontend service and still before registerDesktopProtocol. The cache-policy test passes upstream's new required custom option.
+
 Files:
 apps/desktop:
 - apps/desktop/src/app/DesktopApp.ts
@@ -57,22 +59,22 @@ Tests:
 Model/harness: GPT-6 / Codex; port to 965ddc1d6c: Claude Opus 5.5 / Claude Code.
 ---
  apps/desktop/src/app/DesktopApp.ts            | 16 ++++
- .../src/electron/ElectronProtocol.test.ts     | 87 ++++++++++++++++++-
- apps/desktop/src/electron/ElectronProtocol.ts | 49 +++++++++--
+ .../src/electron/ElectronProtocol.test.ts     | 88 ++++++++++++++++++-
+ apps/desktop/src/electron/ElectronProtocol.ts | 51 +++++++++--
  .../src/settings/DesktopAppSettings.test.ts   | 14 +++
  .../src/settings/DesktopAppSettings.ts        | 28 ++++++
  .../desktop/src/updates/updatesTestHarness.ts |  1 +
  apps/desktop/src/window/DesktopWindow.test.ts |  1 +
- 7 files changed, 186 insertions(+), 10 deletions(-)
+ 7 files changed, 188 insertions(+), 11 deletions(-)
 
 diff --git a/apps/desktop/src/app/DesktopApp.ts b/apps/desktop/src/app/DesktopApp.ts
-index 14b4ea389969ec03f1133522f97f14868478c8be..0657e58732b1a5caad7644901f2d00d9436b3cce 100644
+index 75826b05e927f23d474b66bd221de12019c28bdc..39e9e55f91c31e77e6821c0bb150ad14a633307e 100644
 --- a/apps/desktop/src/app/DesktopApp.ts
 +++ b/apps/desktop/src/app/DesktopApp.ts
-@@ -209,6 +209,22 @@ const startLocalBackend = Effect.gen(function* () {
- 
+@@ -211,6 +211,22 @@ const startLocalBackend = Effect.gen(function* () {
    const settings = yield* desktopSettings.get;
    const electronProtocol = yield* ElectronProtocol.ElectronProtocol;
+   const frontend = yield* DesktopCustomFrontend.DesktopCustomFrontend;
 +  if (
 +    !environment.isDevelopment &&
 +    ElectronProtocol.shouldClearRendererCache(settings.rendererCacheVersion, environment.appVersion)
@@ -90,13 +92,13 @@ index 14b4ea389969ec03f1133522f97f14868478c8be..0657e58732b1a5caad7644901f2d00d9
 +    );
 +  }
    yield* electronProtocol.registerDesktopProtocol({
+     custom: frontend.current,
      scheme: ElectronProtocol.getDesktopScheme(environment.isDevelopment),
-     ...(environment.isDevelopment
 diff --git a/apps/desktop/src/electron/ElectronProtocol.test.ts b/apps/desktop/src/electron/ElectronProtocol.test.ts
-index 4368034268d7e9a2c1617f5c3706aa174a6a4b6a..6d505d75390cd7dc1cac012328fceb5da590bd14 100644
+index 1b966fe944e728a9e76c92d36edc390927a064b7..8e85d0bf35d69feb8194c3a630bc00f9a57b8944 100644
 --- a/apps/desktop/src/electron/ElectronProtocol.test.ts
 +++ b/apps/desktop/src/electron/ElectronProtocol.test.ts
-@@ -27,6 +27,60 @@ describe("ElectronProtocol", () => {
+@@ -56,6 +56,61 @@ describe("ElectronProtocol", () => {
      unhandleMock.mockReset();
    });
  
@@ -131,6 +133,7 @@ index 4368034268d7e9a2c1617f5c3706aa174a6a4b6a..6d505d75390cd7dc1cac012328fceb5d
 +      const protocol = yield* ElectronProtocol.ElectronProtocol;
 +      yield* protocol.registerDesktopProtocol({
 +        scheme: "t3code",
++        custom: () => undefined,
 +        assetDirectory: directory,
 +        clerkFrontendApiHostname: undefined,
 +      });
@@ -157,7 +160,7 @@ index 4368034268d7e9a2c1617f5c3706aa174a6a4b6a..6d505d75390cd7dc1cac012328fceb5d
    it.effect("serves the bundled client from disk without a backend", () =>
      Effect.gen(function* () {
        const fileSystem = yield* FileSystem.FileSystem;
-@@ -58,10 +112,35 @@ describe("ElectronProtocol", () => {
+@@ -88,10 +143,35 @@ describe("ElectronProtocol", () => {
        assert.equal(yield* Effect.promise(() => script.text()), "export default 1;");
        assert.include(script.headers.get("content-type") ?? "", "javascript");
  
@@ -198,10 +201,10 @@ index 4368034268d7e9a2c1617f5c3706aa174a6a4b6a..6d505d75390cd7dc1cac012328fceb5d
      }).pipe(Effect.provide(Layer.merge(layerProtocol, NodeServices.layer))),
    );
 diff --git a/apps/desktop/src/electron/ElectronProtocol.ts b/apps/desktop/src/electron/ElectronProtocol.ts
-index 33acd33e2bd802a22286ce77f8cdda362a2366ca..720c586c894a70e404c2c070447c7dbd84d45ad5 100644
+index b7e77c1aa88da57be56ada7fc5d1b049141e24ef..0de83899084c51e1e5c986785d667cbc9db4522c 100644
 --- a/apps/desktop/src/electron/ElectronProtocol.ts
 +++ b/apps/desktop/src/electron/ElectronProtocol.ts
-@@ -28,6 +28,10 @@ export function getDesktopUrl(isDevelopment: boolean): string {
+@@ -31,6 +31,10 @@ export function getDesktopUrl(isDevelopment: boolean): string {
    return `${getDesktopOrigin(isDevelopment)}/`;
  }
  
@@ -212,7 +215,7 @@ index 33acd33e2bd802a22286ce77f8cdda362a2366ca..720c586c894a70e404c2c070447c7dbd
  export class ElectronProtocolRegistrationError extends Schema.TaggedError<ElectronProtocolRegistrationError>()(
    "ElectronProtocolRegistrationError",
    {
-@@ -40,6 +44,17 @@ export class ElectronProtocolRegistrationError extends Schema.TaggedError<Electr
+@@ -43,6 +47,17 @@ export class ElectronProtocolRegistrationError extends Schema.TaggedError<Electr
    }
  }
  
@@ -230,7 +233,7 @@ index 33acd33e2bd802a22286ce77f8cdda362a2366ca..720c586c894a70e404c2c070447c7dbd
  export class ElectronProtocolUnregistrationError extends Schema.TaggedError<ElectronProtocolUnregistrationError>()(
    "ElectronProtocolUnregistrationError",
    {
-@@ -60,6 +75,7 @@ export type DesktopProtocolRegistrationInput = {
+@@ -64,6 +79,7 @@ export type DesktopProtocolRegistrationInput = {
  export class ElectronProtocol extends Context.Service<
    ElectronProtocol,
    {
@@ -238,7 +241,7 @@ index 33acd33e2bd802a22286ce77f8cdda362a2366ca..720c586c894a70e404c2c070447c7dbd
      readonly registerDesktopProtocol: (
        input: DesktopProtocolRegistrationInput,
      ) => Effect.Effect<void, ElectronProtocolRegistrationError, Scope.Scope>;
-@@ -212,16 +228,18 @@ const serveDesktopAsset = Effect.fn("desktop.protocol.serveAsset")(function* (
+@@ -153,16 +169,18 @@ const serveDesktopAsset = Effect.fn("desktop.protocol.serveAsset")(function* (
    const fileSystem = yield* FileSystem.FileSystem;
    const path = yield* Path.Path;
    const url = new URL(request.url);
@@ -260,11 +263,17 @@ index 33acd33e2bd802a22286ce77f8cdda362a2366ca..720c586c894a70e404c2c070447c7dbd
 +    return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
    }
    // Only app routes fall back to index.html; bundled chunks can skip stat and rely on readFile.
-   const mayFallbackToIndex =
-@@ -232,7 +250,16 @@ const serveDesktopAsset = Effect.fn("desktop.protocol.serveAsset")(function* (
-     if (stat?.type !== "File") filePath = path.join(root, "index.html");
+   const mayFallbackToIndex = path.extname(assetPath) === "" || isDocumentRequest(request);
+@@ -175,12 +193,21 @@ const serveDesktopAsset = Effect.fn("desktop.protocol.serveAsset")(function* (
+   if (local) {
+     const resolved = yield* fileSystem.realPath(filePath).pipe(Effect.orElseSucceed(() => null));
+     if (resolved === null || !resolved.startsWith(root + path.sep)) {
+-      return new Response(null, { status: 404 });
++      return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
+     }
+     readPath = resolved;
    }
-   const contents = yield* fileSystem.readFile(filePath).pipe(Effect.orElseSucceed(() => null));
+   const contents = yield* fileSystem.readFile(readPath).pipe(Effect.orElseSucceed(() => null));
 -  if (contents === null) return new Response(null, { status: 404 });
 +  if (contents === null) {
 +    return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
@@ -279,7 +288,7 @@ index 33acd33e2bd802a22286ce77f8cdda362a2366ca..720c586c894a70e404c2c070447c7dbd
    // Slice the exact view instead of copying, without exposing the rest of a pooled Buffer slab.
    const body =
      contents.buffer instanceof ArrayBuffer
-@@ -241,6 +268,7 @@ const serveDesktopAsset = Effect.fn("desktop.protocol.serveAsset")(function* (
+@@ -189,6 +216,7 @@ const serveDesktopAsset = Effect.fn("desktop.protocol.serveAsset")(function* (
    return new Response(request.method === "HEAD" ? null : body, {
      headers: {
        "content-type": Option.getOrElse(Mime.getType(filePath), () => "application/octet-stream"),
@@ -287,7 +296,7 @@ index 33acd33e2bd802a22286ce77f8cdda362a2366ca..720c586c894a70e404c2c070447c7dbd
      },
    });
  });
-@@ -290,7 +318,16 @@ export const make = Effect.gen(function* () {
+@@ -268,7 +296,16 @@ export const make = Effect.gen(function* () {
      },
    );
  
@@ -306,26 +315,26 @@ index 33acd33e2bd802a22286ce77f8cdda362a2366ca..720c586c894a70e404c2c070447c7dbd
  
  export const layer = Layer.effect(ElectronProtocol, make);
 diff --git a/apps/desktop/src/settings/DesktopAppSettings.test.ts b/apps/desktop/src/settings/DesktopAppSettings.test.ts
-index 7292f99407ec4a191f2c9e47635ca7bf2f54d7f8..7a6591d1bd1878ed74d86c719b0e982a0d8f9205 100644
+index 21dfad1ceda7894c46d3f7065bf24c584b5b7848..2a82427c0cb483ce8b9d5b843a41ee3d9db56f06 100644
 --- a/apps/desktop/src/settings/DesktopAppSettings.test.ts
 +++ b/apps/desktop/src/settings/DesktopAppSettings.test.ts
-@@ -233,6 +233,7 @@ describe("DesktopSettings", () => {
+@@ -250,6 +250,7 @@ describe("DesktopSettings", () => {
          });
  
          assert.deepEqual(yield* settings.load, {
 +          rendererCacheVersion: null,
+           customFrontend: null,
            linuxPasswordStore: "auto",
            localEnvironmentEnabled: true,
-           mainWindowBounds: null,
-@@ -262,6 +263,7 @@ describe("DesktopSettings", () => {
+@@ -280,6 +281,7 @@ describe("DesktopSettings", () => {
          });
  
          assert.deepEqual(yield* settings.load, {
 +          rendererCacheVersion: null,
+           customFrontend: null,
            linuxPasswordStore: "auto",
            localEnvironmentEnabled: true,
-           mainWindowBounds: null,
-@@ -354,4 +356,16 @@ describe("DesktopSettings", () => {
+@@ -373,4 +375,16 @@ describe("DesktopSettings", () => {
        }),
      ),
    );
@@ -343,52 +352,52 @@ index 7292f99407ec4a191f2c9e47635ca7bf2f54d7f8..7a6591d1bd1878ed74d86c719b0e982a
 +  );
  });
 diff --git a/apps/desktop/src/settings/DesktopAppSettings.ts b/apps/desktop/src/settings/DesktopAppSettings.ts
-index e81da706606481dc9e86b924a81d247ac9cb9763..01fc5dff50fcf6f8d5bca2b5a59dc1a21f650cec 100644
+index 086cdf146a6d3ffc9979da4f0567e456d12166db..ed6cbd375c612185def016d960f284bdd545e4c9 100644
 --- a/apps/desktop/src/settings/DesktopAppSettings.ts
 +++ b/apps/desktop/src/settings/DesktopAppSettings.ts
-@@ -28,6 +28,7 @@ import { desktopUpdateChannelOf } from "@t3tools/shared/cliRelease";
- import { isValidDistroName } from "../wsl/wslPathParsing.ts";
+@@ -34,6 +34,7 @@ const CustomFrontend = Schema.Union([
+ export type CustomFrontend = typeof CustomFrontend.Type;
  
  export interface DesktopSettings {
 +  readonly rendererCacheVersion: string | null;
+   readonly customFrontend: CustomFrontend | null;
    readonly localEnvironmentEnabled: boolean;
    readonly linuxPasswordStore: LinuxPasswordStorePreference;
-   readonly mainWindowBounds: DesktopWindowBounds | null;
-@@ -69,6 +70,7 @@ export const DEFAULT_MAIN_WINDOW_SIZE = {
+@@ -76,6 +77,7 @@ export const DEFAULT_MAIN_WINDOW_SIZE = {
  } as const;
  
  export const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
 +  rendererCacheVersion: null,
+   customFrontend: null,
    localEnvironmentEnabled: true,
    linuxPasswordStore: DEFAULT_LINUX_PASSWORD_STORE,
-   mainWindowBounds: null,
-@@ -96,6 +98,7 @@ const optionalReadableKey = <S extends Schema.Top>(schema: S) =>
+@@ -104,6 +106,7 @@ const optionalReadableKey = <S extends Schema.Top>(schema: S) =>
    Schema.optionalKey(schema.pipe(Schema.catchDecoding(() => Effect.succeedNone)));
  
  const DesktopSettingsDocument = Schema.Struct({
 +  rendererCacheVersion: optionalReadableKey(Schema.NullOr(Schema.String)),
+   customFrontend: optionalReadableKey(CustomFrontend),
    localEnvironmentEnabled: optionalReadableKey(Schema.Boolean),
    linuxPasswordStore: optionalReadableKey(Schema.Unknown),
-   mainWindowBounds: optionalReadableKey(Schema.NullOr(DesktopWindowBoundsDocument)),
-@@ -153,6 +156,9 @@ export class DesktopAppSettings extends Context.Service<
+@@ -162,6 +165,9 @@ export class DesktopAppSettings extends Context.Service<
    {
      readonly load: Effect.Effect<DesktopSettings>;
      readonly get: Effect.Effect<DesktopSettings>;
 +    readonly setRendererCacheVersion: (
 +      version: string,
 +    ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
-     readonly setLocalEnvironmentEnabled: (
-       enabled: boolean,
+     readonly setCustomFrontend: (
+       frontend: CustomFrontend | null,
      ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
-@@ -225,6 +231,7 @@ function normalizeDesktopSettingsDocument(
+@@ -237,6 +243,7 @@ function normalizeDesktopSettingsDocument(
      (parsed.wslBackendEnabled === undefined && parsed.wslMode === "wsl");
  
    return {
 +    rendererCacheVersion: parsed.rendererCacheVersion ?? null,
+     customFrontend: parsed.customFrontend ?? null,
      localEnvironmentEnabled: parsed.localEnvironmentEnabled !== false,
      linuxPasswordStore: normalizeLinuxPasswordStorePreference(parsed.linuxPasswordStore),
-     mainWindowBounds,
-@@ -249,6 +256,10 @@ function toDesktopSettingsDocument(
+@@ -262,6 +269,10 @@ function toDesktopSettingsDocument(
  ): DesktopSettingsDocument {
    const document: Mutable<DesktopSettingsDocument> = {};
  
@@ -396,10 +405,10 @@ index e81da706606481dc9e86b924a81d247ac9cb9763..01fc5dff50fcf6f8d5bca2b5a59dc1a2
 +    document.rendererCacheVersion = settings.rendererCacheVersion;
 +  }
 +
+   if (settings.customFrontend) document.customFrontend = settings.customFrontend;
    if (settings.localEnvironmentEnabled !== defaults.localEnvironmentEnabled) {
      document.localEnvironmentEnabled = settings.localEnvironmentEnabled;
-   }
-@@ -290,6 +301,12 @@ function toDesktopSettingsDocument(
+@@ -304,6 +315,12 @@ function toDesktopSettingsDocument(
    return document;
  }
  
@@ -412,7 +421,7 @@ index e81da706606481dc9e86b924a81d247ac9cb9763..01fc5dff50fcf6f8d5bca2b5a59dc1a2
  function setServerExposureMode(
    settings: DesktopSettings,
    requestedMode: DesktopServerExposureMode,
-@@ -530,6 +547,12 @@ export const make = Effect.gen(function* () {
+@@ -544,6 +561,12 @@ export const make = Effect.gen(function* () {
  
    return DesktopAppSettings.of({
      get: SynchronizedRef.get(settingsRef),
@@ -425,7 +434,7 @@ index e81da706606481dc9e86b924a81d247ac9cb9763..01fc5dff50fcf6f8d5bca2b5a59dc1a2
      load: Effect.gen(function* () {
        const settings = yield* readSettings(
          fileSystem,
-@@ -630,6 +653,11 @@ export const layerTest = (initialSettings: DesktopSettings = DEFAULT_DESKTOP_SET
+@@ -647,6 +670,11 @@ export const layerTest = (initialSettings: DesktopSettings = DEFAULT_DESKTOP_SET
        return DesktopAppSettings.of({
          get: SynchronizedRef.get(settingsRef),
          load: SynchronizedRef.get(settingsRef),
@@ -438,7 +447,7 @@ index e81da706606481dc9e86b924a81d247ac9cb9763..01fc5dff50fcf6f8d5bca2b5a59dc1a2
            function (bounds, isMaximized) {
              return update((settings) => setMainWindowBounds(settings, bounds, isMaximized));
 diff --git a/apps/desktop/src/updates/updatesTestHarness.ts b/apps/desktop/src/updates/updatesTestHarness.ts
-index 2326534370f42cd0303cab2e17f92c9cd74524e1..ec0f19be95f1061ef7eee7e7baf6603c6987174d 100644
+index 987337a4a46d133beb6d23b51af657a761007561..128dc2fa94c668d1a345973d4c644b9464a5cd51 100644
 --- a/apps/desktop/src/updates/updatesTestHarness.ts
 +++ b/apps/desktop/src/updates/updatesTestHarness.ts
 @@ -236,6 +236,7 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
@@ -450,10 +459,10 @@ index 2326534370f42cd0303cab2e17f92c9cd74524e1..ec0f19be95f1061ef7eee7e7baf6603c
            setServerExposureMode: () => Effect.die("unexpected server exposure update"),
            setTailscaleServe: () => Effect.die("unexpected Tailscale Serve update"),
 diff --git a/apps/desktop/src/window/DesktopWindow.test.ts b/apps/desktop/src/window/DesktopWindow.test.ts
-index 836560ccc24d4d76bfa6605be3b6a4980946a354..b6ddf12e2cc704e57c9334037482c60c90727de7 100644
+index ee8b452282af05df59a31f8fdce0d54f44d49b28..511434bf403fbd469f0b74b833ae5664fe12dc71 100644
 --- a/apps/desktop/src/window/DesktopWindow.test.ts
 +++ b/apps/desktop/src/window/DesktopWindow.test.ts
-@@ -261,6 +261,7 @@ function layerTest(input: {
+@@ -262,6 +262,7 @@ function layerTest(input: {
    const layerDesktopAppSettings = Layer.succeed(DesktopAppSettings.DesktopAppSettings, {
      get: Effect.sync(() => desktopSettings),
      load: Effect.sync(() => desktopSettings),

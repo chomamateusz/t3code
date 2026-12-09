@@ -275,6 +275,8 @@ Port to cba2f06bc7: agentContextBudget.json takes upstream 915054b0a2's (#49008)
 Port to d6af543d8f: agentContextBudget.json: mcpToolListJsonBytes is 64631, as AgentContextBudget.test.ts measures it on this commit. The change itself is unchanged.
 
 Port to 29426f3f6a: agentContextBudget.json takes upstream #51045's claudeSystemAppendBytes 6346; mcpToolListJsonBytes is 64628, as AgentContextBudget.test.ts measures it on this commit. The change itself is unchanged.
+
+Port to e8a36e838a: upstream #51000 (60e30d5237, thread groups) moved t3_thread_launch's handler into launchesThread, wrapped in afterForwarding, and gave thread.create and thread forks a group. project/handlers.ts passes startedFromThreadId and linkedQuestionsOff from launchesThread. Orchestrator.ts reads whether the new thread starts with linked questions off next to upstream's group, and a fork passes both its group and sourceLinkedQuestionsOff to ThreadForkService. The import lists of linkOrigin.test.ts, Sidebar.tsx and threadActionMenu.logic.ts are the union of both. agentContextBudget.json: mcpToolListJsonBytes is 65377, as AgentContextBudget.test.ts measures it on this commit (upstream's own value is 63989).
 ---
  apps/mobile/src/features/home/HomeScreen.tsx  |   2 +-
  .../src/features/home/useThreadListActions.ts |   9 +-
@@ -330,7 +332,7 @@ Port to 29426f3f6a: agentContextBudget.json takes upstream #51045's claudeSystem
  .../settings/settingsSearch.test.ts           |   7 +
  .../src/components/settings/settingsSearch.ts |   7 +
  .../components/threadActionMenu.logic.test.ts |  85 ++-
- .../src/components/threadActionMenu.logic.ts  | 117 ++++-
+ .../src/components/threadActionMenu.logic.ts  | 118 ++++-
  apps/web/src/hooks/useProjectGroupUpdate.ts   |  50 ++
  .../web/src/hooks/useThreadActionMenu.test.ts |   6 +-
  apps/web/src/hooks/useThreadActionMenu.ts     |   9 +-
@@ -358,14 +360,14 @@ Port to 29426f3f6a: agentContextBudget.json takes upstream #51045's claudeSystem
  packages/contracts/src/settings.test.ts       |  10 +
  packages/contracts/src/settings.ts            |  12 +-
  .../src/server/subagentProjection.ts          |   1 +
- 82 files changed, 3331 insertions(+), 221 deletions(-)
+ 82 files changed, 3332 insertions(+), 221 deletions(-)
  create mode 100644 apps/server/src/orchestration-v2/linkedQuestionsOff.ts
  create mode 100644 packages/contracts/src/linkedQuestions.test.ts
  create mode 100644 packages/contracts/src/linkedQuestions.ts
  create mode 100644 packages/contracts/src/orchestratorMcp.test.ts
 
 diff --git a/apps/mobile/src/features/home/HomeScreen.tsx b/apps/mobile/src/features/home/HomeScreen.tsx
-index e8c14da8a668524dc8a4c5d55c01b6ef3a66290d..4416c2c77bce346391b3cef313adb6150fe5dc0f 100644
+index 0d787e8bb36638e0ecf03076f503ef49915a80fe..37f99a31aa62fb8467be34cb4fd361ba565b70b7 100644
 --- a/apps/mobile/src/features/home/HomeScreen.tsx
 +++ b/apps/mobile/src/features/home/HomeScreen.tsx
 @@ -178,7 +178,7 @@ interface HomeScreenProps {
@@ -412,10 +414,10 @@ index d889000e17cf64ac774b8ee285b7e47027e46303..d243da0fc2e3e82d7881b96df526171e
      ),
      moveThread: useStableCallback(moveThread),
 diff --git a/apps/mobile/src/features/threads/thread-list-v2-items.tsx b/apps/mobile/src/features/threads/thread-list-v2-items.tsx
-index 2f228f58800590dd8ce0c2ce620db5c6eb6b6aae..4f80f45aa0a5606cb7db2abde03f3f238e020240 100644
+index 6e504668482173e2bdec58b8b2d60248993d325d..db46d31868d8a1f333792b7846069ab564b3c580 100644
 --- a/apps/mobile/src/features/threads/thread-list-v2-items.tsx
 +++ b/apps/mobile/src/features/threads/thread-list-v2-items.tsx
-@@ -28,8 +28,15 @@ import {
+@@ -30,8 +30,15 @@ import {
    resolveThreadWorkingStartedAt,
    workingDurationShownMs,
  } from "@t3tools/client-runtime/state/models";
@@ -432,7 +434,7 @@ index 2f228f58800590dd8ce0c2ce620db5c6eb6b6aae..4f80f45aa0a5606cb7db2abde03f3f23
  import type { SnoozePresetSetting } from "@t3tools/contracts/settings";
  import { canSnooze, type SnoozePreset } from "@t3tools/client-runtime/state/thread-settled";
  import { shouldRecedeThreadListRow } from "@t3tools/client-runtime/state/thread-status";
-@@ -72,6 +79,7 @@ import { cn } from "../../lib/cn";
+@@ -74,6 +81,7 @@ import { cn } from "../../lib/cn";
  import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
  import { copyThreadReference } from "../../lib/copyThreadReference";
  import { useUniwindTheme } from "../../lib/useUniwindTheme";
@@ -440,7 +442,7 @@ index 2f228f58800590dd8ce0c2ce620db5c6eb6b6aae..4f80f45aa0a5606cb7db2abde03f3f23
  import type { PendingNewTask } from "../../state/use-pending-new-tasks";
  import {
    pendingDraftBranchNeedsRefs,
-@@ -213,6 +221,20 @@ const TABULAR_DURATION_STYLE = {
+@@ -217,6 +225,20 @@ const TABULAR_DURATION_STYLE = {
    fontVariant: ["tabular-nums"],
  } as const;
  
@@ -461,7 +463,7 @@ index 2f228f58800590dd8ce0c2ce620db5c6eb6b6aae..4f80f45aa0a5606cb7db2abde03f3f23
  function ThreadListV2Duration(props: {
    readonly environmentId: EnvironmentId;
    readonly startedAt: string | null;
-@@ -1110,7 +1132,10 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
+@@ -1115,7 +1137,10 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
    readonly onPinThread: (thread: EnvironmentThreadShell) => void;
    readonly onUnpinThread: (thread: EnvironmentThreadShell) => void;
    readonly onSetThreadAutoSettle: (thread: EnvironmentThreadShell, enabled: boolean) => void;
@@ -473,7 +475,7 @@ index 2f228f58800590dd8ce0c2ce620db5c6eb6b6aae..4f80f45aa0a5606cb7db2abde03f3f23
    readonly settlementSupported: boolean;
    readonly snoozeSupported: boolean;
    readonly snoozePresets: ReadonlyArray<SnoozePresetSetting> | undefined;
-@@ -1355,10 +1380,23 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
+@@ -1371,10 +1396,23 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
      (enabled: boolean) => onSetThreadAutoSettle(thread, enabled),
      [onSetThreadAutoSettle, thread],
    );
@@ -499,7 +501,7 @@ index 2f228f58800590dd8ce0c2ce620db5c6eb6b6aae..4f80f45aa0a5606cb7db2abde03f3f23
    const handleMoveUp = useCallback(() => onMoveThread?.(thread, "up"), [onMoveThread, thread]);
    const handleMoveDown = useCallback(() => onMoveThread?.(thread, "down"), [onMoveThread, thread]);
    const handleArchive = useCallback(() => onArchiveThread(thread), [onArchiveThread, thread]);
-@@ -1465,26 +1503,67 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
+@@ -1481,26 +1519,67 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
          : [],
      [gt, props.autoSettleOptOutSupported, thread.autoSettleDisabledAt],
    );
@@ -587,7 +589,7 @@ index 2f228f58800590dd8ce0c2ce620db5c6eb6b6aae..4f80f45aa0a5606cb7db2abde03f3f23
    const canTurnIntoProject = canTurnThreadIntoProject(thread);
    const titleMenuItems = useMemo<MenuAction[]>(
      () => [
-@@ -1689,7 +1768,12 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
+@@ -1705,7 +1784,12 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
        if (nativeEvent.event === "unpin") handleUnpin();
        if (nativeEvent.event === "auto-settle:enabled") handleSetAutoSettle(true);
        if (nativeEvent.event === "auto-settle:disabled") handleSetAutoSettle(false);
@@ -601,7 +603,7 @@ index 2f228f58800590dd8ce0c2ce620db5c6eb6b6aae..4f80f45aa0a5606cb7db2abde03f3f23
        if (nativeEvent.event === "arrange") appAtomRegistry.set(threadArrangementOpenAtom, true);
        if (nativeEvent.event === "move-up") handleMoveUp();
        if (nativeEvent.event === "move-down") handleMoveDown();
-@@ -1773,7 +1857,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
+@@ -1789,7 +1873,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
        handleSettle,
        handleSnooze,
        handleSetAutoSettle,
@@ -662,22 +664,22 @@ index 1df617ce2b2ddc3754c267305f0117d4da2ea8c0..0918b1689706348140b712f04d4ecbfc
        Effect.provide(
          Layer.merge(
 diff --git a/apps/server/src/environment/ServerEnvironment.ts b/apps/server/src/environment/ServerEnvironment.ts
-index 7f10fa004b3670ca8fdbe5a8496cf543f399794b..5c8e1c347eb1e6ade75b914a3820533a6e95a245 100644
+index 9c9ec66f011e0659e0eefa89a3f922bb66bd8b72..02f6b33d1f8452dc7b1852190d1ea9b3977192e3 100644
 --- a/apps/server/src/environment/ServerEnvironment.ts
 +++ b/apps/server/src/environment/ServerEnvironment.ts
-@@ -313,6 +313,7 @@ export const make = Effect.gen(function* () {
-       linkPairingForLink: true,
+@@ -316,6 +316,7 @@ export const make = Effect.gen(function* () {
        threadImport: true,
+       runScopedThreadWait: true,
        askLinks: true,
 +      linkedQuestionLevels: true,
        mcpApprovalCodes: true,
        peerLinkPairingCodes: true,
        mcpHostedApproval: true,
 diff --git a/apps/server/src/mcp/OrchestratorMcpService.ts b/apps/server/src/mcp/OrchestratorMcpService.ts
-index 4b247e5b30a8df60a78dd27ab707f1283ae65490..f1440643dd7ee23aa1d221503f1d0b658d871c0f 100644
+index 3458b9f726497e1503e2230ed25c0a2d2d8fb488..64c10fe54faeeee34a0c5bf8f4d38ef6fb39d45c 100644
 --- a/apps/server/src/mcp/OrchestratorMcpService.ts
 +++ b/apps/server/src/mcp/OrchestratorMcpService.ts
-@@ -3614,6 +3614,7 @@ const make = Effect.gen(function* () {
+@@ -3638,6 +3638,7 @@ const make = Effect.gen(function* () {
                    ...(parent.thread.linkOrigin === undefined
                      ? {}
                      : { linkOrigin: parent.thread.linkOrigin }),
@@ -686,19 +688,19 @@ index 4b247e5b30a8df60a78dd27ab707f1283ae65490..f1440643dd7ee23aa1d221503f1d0b65
                  })
                  .pipe(
 diff --git a/apps/server/src/mcp/linkOrigin.test.ts b/apps/server/src/mcp/linkOrigin.test.ts
-index b9de1fad6cd03b65340508477f36466da8f3bcea..6db01afad30332e104f7955002adaa473d2f96fd 100644
+index 7df6eb879825017eb8ba4f5776930ee1a4bb3e29..09ebbeb4d5d895363a04cefda1d1ff2b7ff8fbc2 100644
 --- a/apps/server/src/mcp/linkOrigin.test.ts
 +++ b/apps/server/src/mcp/linkOrigin.test.ts
-@@ -18,6 +18,8 @@ import {
-   ProviderThreadId,
+@@ -19,6 +19,8 @@ import {
    ProviderTurnId,
    ThreadId,
+   type ThreadGroup,
 +  type LinkedQuestionsChoice,
 +  type OrchestrationProjectShell,
  } from "@t3tools/contracts";
+ import * as Context from "effect/Context";
  import * as DateTime from "effect/DateTime";
- import * as Duration from "effect/Duration";
-@@ -76,6 +78,31 @@ import { ASK_MAX_PER_WINDOW, ASK_MAX_UNARCHIVED_QUESTIONS } from "../peer/Linked
+@@ -80,6 +82,31 @@ import { ASK_MAX_PER_WINDOW, ASK_MAX_UNARCHIVED_QUESTIONS } from "../peer/Linked
  
  const instanceId = ProviderInstanceId.make("codex");
  const projectId = ProjectId.make("project:link-origin");
@@ -730,7 +732,7 @@ index b9de1fad6cd03b65340508477f36466da8f3bcea..6db01afad30332e104f7955002adaa47
  const adapter = {
    instanceId,
    driver: ProviderDriverKind.make("codex"),
-@@ -179,6 +206,9 @@ const layerTools = Layer.mergeAll(
+@@ -183,6 +210,9 @@ const layerTools = Layer.mergeAll(
    Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
    Layer.provide(
      Layer.mock(ProjectService.ProjectService)({
@@ -740,7 +742,7 @@ index b9de1fad6cd03b65340508477f36466da8f3bcea..6db01afad30332e104f7955002adaa47
        getById: (id) =>
          Effect.succeed(
            id === projectId
-@@ -346,7 +376,7 @@ const askLink = (sessionId: string): McpInvocationContext.McpInvocationScope =>
+@@ -350,7 +380,7 @@ const askLink = (sessionId: string): McpInvocationContext.McpInvocationScope =>
    capabilities: new Set(),
  });
  
@@ -749,7 +751,7 @@ index b9de1fad6cd03b65340508477f36466da8f3bcea..6db01afad30332e104f7955002adaa47
    Effect.gen(function* () {
      const orchestrator = yield* Orchestrator.OrchestratorV2;
      const threadId = ThreadId.make(`thread:${name}`);
-@@ -354,7 +384,7 @@ const ownThread = (name: string, title = name) =>
+@@ -358,7 +388,7 @@ const ownThread = (name: string, title = name) =>
        type: "thread.create",
        commandId: CommandId.make(`create:${name}`),
        threadId,
@@ -758,7 +760,7 @@ index b9de1fad6cd03b65340508477f36466da8f3bcea..6db01afad30332e104f7955002adaa47
        title,
        modelSelection: { instanceId, model: "gpt-5" },
        runtimeMode: "full-access",
-@@ -367,7 +397,7 @@ const ownThread = (name: string, title = name) =>
+@@ -371,7 +401,7 @@ const ownThread = (name: string, title = name) =>
      return threadId;
    });
  
@@ -767,7 +769,7 @@ index b9de1fad6cd03b65340508477f36466da8f3bcea..6db01afad30332e104f7955002adaa47
    Orchestrator.OrchestratorV2.pipe(
      Effect.flatMap((orchestrator) =>
        orchestrator.dispatch({
-@@ -568,6 +598,7 @@ it.layer(Layer.provideMerge(layerTools, layerOrchestration))("work a link starts
+@@ -572,6 +602,7 @@ it.layer(Layer.provideMerge(layerTools, layerOrchestration))("work a link starts
              canonicalSourcePoint: { threadId: launched },
              transferId: ContextTransferId.make("transfer:fork"),
              targetThreadId: ThreadId.make("thread:fork"),
@@ -775,7 +777,7 @@ index b9de1fad6cd03b65340508477f36466da8f3bcea..6db01afad30332e104f7955002adaa47
              createdBy: "agent",
              creationSource: "mcp",
              createdAt: thread.createdAt,
-@@ -683,7 +714,12 @@ it.layer(Layer.provideMerge(layerTools, layerOrchestration))("work a link starts
+@@ -925,7 +956,12 @@ it.layer(Layer.provideMerge(layerTools, layerOrchestration))("work a link starts
              assert.equal(result.isError, false, JSON.stringify(result.content));
              const listing = result.structuredContent as {
                machine: string;
@@ -789,7 +791,7 @@ index b9de1fad6cd03b65340508477f36466da8f3bcea..6db01afad30332e104f7955002adaa47
              };
              return {
                machine: listing.machine,
-@@ -702,6 +738,7 @@ it.layer(Layer.provideMerge(layerTools, layerOrchestration))("work a link starts
+@@ -944,6 +980,7 @@ it.layer(Layer.provideMerge(layerTools, layerOrchestration))("work a link starts
            {
              threadId,
              title: "answers-questions https://t3.example/api/hooks/task-daily/[withheld]",
@@ -797,7 +799,7 @@ index b9de1fad6cd03b65340508477f36466da8f3bcea..6db01afad30332e104f7955002adaa47
              machine: "Box",
            },
          ],
-@@ -791,7 +828,58 @@ it.layer(Layer.provideMerge(layerTools, layerOrchestration))("work a link starts
+@@ -1033,7 +1070,58 @@ it.layer(Layer.provideMerge(layerTools, layerOrchestration))("work a link starts
      }),
    );
  
@@ -857,7 +859,7 @@ index b9de1fad6cd03b65340508477f36466da8f3bcea..6db01afad30332e104f7955002adaa47
      Effect.gen(function* () {
        const orchestrator = yield* Orchestrator.OrchestratorV2;
        const asker = askLink("subagent-asker");
-@@ -833,7 +921,47 @@ it.layer(Layer.provideMerge(layerTools, layerOrchestration))("work a link starts
+@@ -1075,7 +1163,47 @@ it.layer(Layer.provideMerge(layerTools, layerOrchestration))("work a link starts
          childId,
        );
        assert.equal(failureCode(yield* ask(asker, childId)), "thread_not_found");
@@ -906,7 +908,7 @@ index b9de1fad6cd03b65340508477f36466da8f3bcea..6db01afad30332e104f7955002adaa47
    );
  
    it.effect("treats a question's usage limit as an ordinary failure of its thread", () =>
-@@ -987,3 +1115,60 @@ it.layer(Layer.provideMerge(layerTools, layerOrchestration))("work a link starts
+@@ -1229,3 +1357,60 @@ it.layer(Layer.provideMerge(layerTools, layerOrchestration))("work a link starts
      }),
    );
  });
@@ -1105,18 +1107,18 @@ index 1ee91de90f8897c5557b47832c728df2ae5c972e..2592a2efac5f43c0689f820248ccdd47
 +  }
 +});
 diff --git a/apps/server/src/mcp/toolkits/project/handlers.ts b/apps/server/src/mcp/toolkits/project/handlers.ts
-index 20b2da22cac4e1a0562452fd770f3cc734dfb882..eaf0cf8869a2803585302f4d679024ccb4082b0d 100644
+index af574c630cb30a64417034129cbeb62110a7ffcb..7ccfc71a195ecc426c39740739571f71cb34b28c 100644
 --- a/apps/server/src/mcp/toolkits/project/handlers.ts
 +++ b/apps/server/src/mcp/toolkits/project/handlers.ts
-@@ -511,6 +511,8 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
-               }),
-           createdBy: "agent",
-           creationSource: "mcp",
-+          ...(caller === undefined ? {} : { startedFromThreadId: caller.id }),
-+          ...(input.linkedQuestionsOff === true ? { linkedQuestionsOff: true } : {}),
-           ...(linkOrigin === undefined ? {} : { linkOrigin }),
-           // Kept only alongside linkOrigin: thread.create drops it otherwise.
-           ...(input.delegatedFrom === undefined ? {} : { delegatedFrom: input.delegatedFrom }),
+@@ -520,6 +520,8 @@ const launchesThread = McpToolAccess.startsThreads(
+             }),
+         createdBy: "agent",
+         creationSource: "mcp",
++        ...(caller === undefined ? {} : { startedFromThreadId: caller.id }),
++        ...(input.linkedQuestionsOff === true ? { linkedQuestionsOff: true } : {}),
+         ...(linkOrigin === undefined ? {} : { linkOrigin }),
+         // Kept only alongside linkOrigin: thread.create drops it otherwise.
+         ...(input.delegatedFrom === undefined ? {} : { delegatedFrom: input.delegatedFrom }),
 diff --git a/apps/server/src/mcp/toolkits/project/tools.ts b/apps/server/src/mcp/toolkits/project/tools.ts
 index 219241d8c53a04bc192628162973cd7760921ccc..0d82da0163f548bdb51a15b148dac69a12bca445 100644
 --- a/apps/server/src/mcp/toolkits/project/tools.ts
@@ -1373,7 +1375,7 @@ index 5794578df2d2b322e137f61b014ed97151af996f..b11f36b0bbc7d148d13b12d2d3a5d681
      header: LINKED_QUESTION_CONTEXT_HEADER,
      items: ownerConversationItems(items),
 diff --git a/apps/server/src/orchestration-v2/Orchestrator.control-reads.test.ts b/apps/server/src/orchestration-v2/Orchestrator.control-reads.test.ts
-index 0b7f8356827230666e543453df17748d52ff9a7d..1a1c669085f6141c9ea35c8558c77e98ab9bacde 100644
+index c2b443fc2a1cdb98cf9b04cbca1726662562e913..f49d3a7a95ae107d5a97835ee34ab7aba81f6dd1 100644
 --- a/apps/server/src/orchestration-v2/Orchestrator.control-reads.test.ts
 +++ b/apps/server/src/orchestration-v2/Orchestrator.control-reads.test.ts
 @@ -20,6 +20,7 @@ import {
@@ -1499,10 +1501,10 @@ index 0b7f8356827230666e543453df17748d52ff9a7d..1a1c669085f6141c9ea35c8558c77e98
    Effect.gen(function* () {
      const orchestrator = yield* Orchestrator.OrchestratorV2;
 diff --git a/apps/server/src/orchestration-v2/Orchestrator.ts b/apps/server/src/orchestration-v2/Orchestrator.ts
-index 88485f5694f30754083061ab6ef9d98b7b265c1b..5799ef0da33de994c2292d243f091709f897ad5a 100644
+index eb3f0023eb5cf6940f26019dbd7e6930b25ab46b..38f7de3297f3fd42895e13e0560684d60c0e9b20 100644
 --- a/apps/server/src/orchestration-v2/Orchestrator.ts
 +++ b/apps/server/src/orchestration-v2/Orchestrator.ts
-@@ -14,7 +14,7 @@ import {
+@@ -15,7 +15,7 @@ import {
    runRanAfter,
    usageLimitBlockedRun,
  } from "@t3tools/shared/orchestrationV2ThreadError";
@@ -1511,15 +1513,15 @@ index 88485f5694f30754083061ab6ef9d98b7b265c1b..5799ef0da33de994c2292d243f091709
  import { canonicalizeGitCafePullRequestUrl } from "@t3tools/source-control-definitions/registry";
  import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
  import {
-@@ -239,6 +239,7 @@ import {
-   isForkableSourceRunStatus,
+@@ -241,6 +241,7 @@ import {
    ThreadForkServiceV2,
  } from "./ThreadForkService.ts";
+ import { newGroupFor } from "./threadGroups.ts";
 +import { isLinkedQuestionsOff, linkedQuestionsSetReceiptType } from "./linkedQuestionsOff.ts";
  import { planThreadDeletion } from "./ThreadDeletion.ts";
  import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
  import * as ServerSettings from "../serverSettings.ts";
-@@ -917,7 +918,7 @@ function metadataUpdateContinuation(
+@@ -924,7 +925,7 @@ function metadataUpdateContinuation(
  function questionThreadRefuses(command: OrchestrationV2ServerCommand): boolean {
    switch (command.type) {
      case "thread.linked-questions.set":
@@ -1528,10 +1530,10 @@ index 88485f5694f30754083061ab6ef9d98b7b265c1b..5799ef0da33de994c2292d243f091709
      case "thread.pull-request.watch":
        return command.watching;
      case "thread.pull-request-watch.sync":
-@@ -4412,6 +4413,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
- 
-     const now = yield* DateTime.now;
-     const emitEvent = emit(events, command);
+@@ -4430,6 +4431,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+       (yield* serverSettings.getSettings.pipe(Effect.orDie)).threadGroupsEnabled
+         ? command.group
+         : undefined;
 +    const startedFromThreadId =
 +      command.startedFromThreadId ?? command.initialMessage?.senderThreadId;
 +    const startedFrom =
@@ -1542,7 +1544,7 @@ index 88485f5694f30754083061ab6ef9d98b7b265c1b..5799ef0da33de994c2292d243f091709
      const thread: OrchestrationV2AppThread = {
        createdBy: command.createdBy,
        creationSource: command.creationSource,
-@@ -4437,6 +4445,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -4456,6 +4464,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          ? {}
          : { linkedQuestionOf: command.linkedQuestionOf }),
        ...(command.workflowRun === undefined ? {} : { workflowRun: command.workflowRun }),
@@ -1550,7 +1552,7 @@ index 88485f5694f30754083061ab6ef9d98b7b265c1b..5799ef0da33de994c2292d243f091709
        lineage: {
          parentThreadId: null,
          relationshipToParent: null,
-@@ -5541,12 +5550,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -5581,12 +5590,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
            };
          }
          case "thread.linked-questions.set": {
@@ -1569,15 +1571,15 @@ index 88485f5694f30754083061ab6ef9d98b7b265c1b..5799ef0da33de994c2292d243f091709
              updatedAt: unchanged ? thread.updatedAt : now,
            };
          }
-@@ -6708,6 +6719,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
-         targetThreadId: command.targetThreadId,
+@@ -6763,6 +6774,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          ...(command.title === undefined ? {} : { title: command.title }),
          ...(command.sideChat ? { sideChat: true } : {}),
+         ...(group === undefined ? {} : { group }),
 +        sourceLinkedQuestionsOff: yield* isLinkedQuestionsOff(findThread, sourceProjection.thread),
          createdBy: command.createdBy,
          creationSource: command.creationSource,
          createdAt: now,
-@@ -18214,7 +18226,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -18294,7 +18306,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
        .commitCommand({
          commandId: command.commandId,
          threadId: commandThreadId(command),
@@ -2145,7 +2147,7 @@ index 468a207c4bafbc6931624642e8608024ce9bd471..06bfde0605cde4dcc9a999de708f3500
    // regression: #25157 streamed payloads are not re-parsed to read their indexed timestamps
    it.effect("indexes streamed payload timestamps without parsing the payload JSON", () =>
 diff --git a/apps/server/src/orchestration-v2/ProjectionStore.ts b/apps/server/src/orchestration-v2/ProjectionStore.ts
-index 86af9d821008537d308643ade5ea7327fe2a8017..734664c1a947360299443115dc621f48dd5be064 100644
+index 8ecf7f771b07d724492622828c5daa14a467650c..da742dd7c008b9e17106a2e2e491dbd469d50ea5 100644
 --- a/apps/server/src/orchestration-v2/ProjectionStore.ts
 +++ b/apps/server/src/orchestration-v2/ProjectionStore.ts
 @@ -3,6 +3,8 @@ import {
@@ -2226,17 +2228,17 @@ index 86af9d821008537d308643ade5ea7327fe2a8017..734664c1a947360299443115dc621f48
      linkedQuestionsEnabledAt: projection.thread.linkedQuestionsEnabledAt ?? null,
 +    linkedQuestionsDisabledAt: projection.thread.linkedQuestionsDisabledAt ?? null,
      pinOrderKey: projection.thread.pinOrderKey ?? null,
+     ...(projection.thread.group ? { group: projection.thread.group } : {}),
      ...(projection.thread.tags?.length ? { tags: projection.thread.tags } : {}),
-     ...(projection.thread.toolOverrides === undefined
-@@ -2591,6 +2607,7 @@ function shellFromState(input: {
+@@ -2592,6 +2608,7 @@ function shellFromState(input: {
  
      autoSettleDisabledAt: input.state.thread.autoSettleDisabledAt ?? null,
      linkedQuestionsEnabledAt: input.state.thread.linkedQuestionsEnabledAt ?? null,
 +    linkedQuestionsDisabledAt: input.state.thread.linkedQuestionsDisabledAt ?? null,
      pinOrderKey: input.state.thread.pinOrderKey ?? null,
+     ...(input.state.thread.group ? { group: input.state.thread.group } : {}),
      ...(input.state.thread.tags?.length ? { tags: input.state.thread.tags } : {}),
-     ...(input.state.thread.toolOverrides === undefined
-@@ -2625,6 +2642,79 @@ const isInlineWorkOutput = (payloadJson: string) => {
+@@ -2627,6 +2644,79 @@ const isInlineWorkOutput = (payloadJson: string) => {
    );
  };
  
@@ -2316,7 +2318,7 @@ index 86af9d821008537d308643ade5ea7327fe2a8017..734664c1a947360299443115dc621f48
  type ProjectionStoreServices = SqlClient.SqlClient | Digest.Digest;
  
  export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> = Layer.effect(
-@@ -2632,6 +2722,48 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
+@@ -2634,6 +2724,48 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
    Effect.gen(function* () {
      const sql = yield* SqlClient.SqlClient;
      const digests = yield* Digest.Digest;
@@ -2365,7 +2367,7 @@ index 86af9d821008537d308643ade5ea7327fe2a8017..734664c1a947360299443115dc621f48
  
      // SQLite uses the partial conversation index of migration 082 only for this exact predicate.
      const CONVERSATION_INDEX_EXCLUDED_TYPES = sql.literal(
-@@ -2954,7 +3086,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
+@@ -2956,7 +3088,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                  updated_at = excluded.updated_at,
                  archived_at = excluded.archived_at,
                  deleted_at = excluded.deleted_at,
@@ -2374,7 +2376,7 @@ index 86af9d821008537d308643ade5ea7327fe2a8017..734664c1a947360299443115dc621f48
              `;
                // EventSink applies committed events serially; retries retain the original membership.
                if (event.type === "thread.created" && event.payload.forkedFrom?.type === "run") {
-@@ -12086,24 +12218,46 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
+@@ -12088,24 +12220,46 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
        return rows[0] === undefined ? null : ThreadId.make(rows[0].thread_id);
      }, Effect.mapError(shellSnapshotReadError));
  
@@ -2426,7 +2428,7 @@ index 86af9d821008537d308643ade5ea7327fe2a8017..734664c1a947360299443115dc621f48
          }));
        },
        Effect.mapError(shellSnapshotReadError),
-@@ -12282,7 +12436,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
+@@ -12284,7 +12438,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
        listOlderSettledThreads: readOnReader(listOlderSettledThreads),
        getThreadShell: readOnReader(getThreadShell),
        hasProviderThread: readOnReader(hasProviderThread),
@@ -2684,7 +2686,7 @@ index 854f9813261c2bf919bcace3ffd6e6aeac7e4b8e..5daf07579d44c071c650c97d4c79e24e
    "a %s child does not inherit parent settlement protections and settles once its parent settles",
    (creationSource) =>
 diff --git a/apps/server/src/orchestration-v2/ThreadFork.execution.test.ts b/apps/server/src/orchestration-v2/ThreadFork.execution.test.ts
-index 0cf39c46b099c48ad800f0655860aaa8f1d6e75b..49d884dc78831e9a58c02cd6415831105088fa22 100644
+index 443869de0a1e237c3efb6fb2d17f013197802664..21c338d5f7187b5c47f84d0f9fdd184a7976cf8a 100644
 --- a/apps/server/src/orchestration-v2/ThreadFork.execution.test.ts
 +++ b/apps/server/src/orchestration-v2/ThreadFork.execution.test.ts
 @@ -1,6 +1,8 @@
@@ -3247,18 +3249,18 @@ index bf38b289d5fd5de3f82b3a829e5aca1c81de3969..4686952edcf34bf60f41377f421066fb
      assert.isUndefined(result.targetThread.handoff);
      assert.equal(result.targetThread.historyOrigin, "v1_import");
 diff --git a/apps/server/src/orchestration-v2/ThreadForkService.ts b/apps/server/src/orchestration-v2/ThreadForkService.ts
-index ee2c33a9cacdda29d71134cdebbba360fc044ea4..7c467678ed71e78c936009ce324693c58f8ca023 100644
+index 5487309c50b973c31fd82a72bbd76221e37addba..6c7c1efd07d4f384261b680bbcff50e5ed134f49 100644
 --- a/apps/server/src/orchestration-v2/ThreadForkService.ts
 +++ b/apps/server/src/orchestration-v2/ThreadForkService.ts
-@@ -60,6 +60,7 @@ export interface ThreadForkServiceV2Shape {
-     readonly targetThreadId: ThreadId;
-     readonly title?: string;
+@@ -63,6 +63,7 @@ export interface ThreadForkServiceV2Shape {
      readonly sideChat?: boolean;
+     /** The group the fork joins: its source's, or one made for both. Not for a side chat. */
+     readonly group?: ThreadGroup;
 +    readonly sourceLinkedQuestionsOff: boolean;
      readonly createdBy: OrchestrationV2Actor;
      readonly creationSource: OrchestrationV2CreationSource;
      readonly createdAt: DateTime.Utc;
-@@ -152,6 +153,8 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
+@@ -158,6 +159,8 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
          activeOrderAt: null,
          autoSettleDisabledAt: null,
          linkedQuestionsEnabledAt: null,
@@ -3268,10 +3270,10 @@ index ee2c33a9cacdda29d71134cdebbba360fc044ea4..7c467678ed71e78c936009ce324693c5
          guestShare: null,
          lastVisitedAt: null,
 diff --git a/apps/server/src/orchestration-v2/ThreadLaunchService.test.ts b/apps/server/src/orchestration-v2/ThreadLaunchService.test.ts
-index 05a981b3ba9d37c3f8251d2f9e0cc9e44d8d19a3..2658aa130dc3613b8835e35962cb640f6af64951 100644
+index 16d034a10795f5530b75650ebd0b4512bdcfdf22..2646f635037aebe25514b5ade32e31b81da2b3dd 100644
 --- a/apps/server/src/orchestration-v2/ThreadLaunchService.test.ts
 +++ b/apps/server/src/orchestration-v2/ThreadLaunchService.test.ts
-@@ -214,6 +214,7 @@ function makeHarness(options: HarnessOptions = {}) {
+@@ -217,6 +217,7 @@ function makeHarness(options: HarnessOptions = {}) {
        create: () => Effect.die("unused"),
        bootstrap: () => Effect.die("unused"),
        update: () => Effect.die("unused"),
@@ -3280,10 +3282,10 @@ index 05a981b3ba9d37c3f8251d2f9e0cc9e44d8d19a3..2658aa130dc3613b8835e35962cb640f
        listPage: () => Effect.die("unused"),
        getById: (id) =>
 diff --git a/apps/server/src/orchestration-v2/ThreadLaunchService.ts b/apps/server/src/orchestration-v2/ThreadLaunchService.ts
-index 704bc476aaef96009888d182557337ac870cc088..a2bc60347b8459b37f7c62773c0e35ea2296e741 100644
+index 9aae8f53b2bbe4a9a7aad682b82db1d03e2842f4..5132f65a37cf01cadf4786a608e6177823e91f1a 100644
 --- a/apps/server/src/orchestration-v2/ThreadLaunchService.ts
 +++ b/apps/server/src/orchestration-v2/ThreadLaunchService.ts
-@@ -132,6 +132,8 @@ export interface ThreadLaunchInput {
+@@ -135,6 +135,8 @@ export interface ThreadLaunchInput {
    readonly delegatedFrom?: OrchestrationV2DelegatedFrom;
    /** The workflow run this thread is an agent step of. */
    readonly workflowRun?: OrchestrationV2WorkflowOrigin;
@@ -3292,7 +3294,7 @@ index 704bc476aaef96009888d182557337ac870cc088..a2bc60347b8459b37f7c62773c0e35ea
  }
  
  type PreparationInput = Pick<
-@@ -1625,6 +1627,10 @@ const make = Effect.gen(function* () {
+@@ -1639,6 +1641,10 @@ const make = Effect.gen(function* () {
                    ? {}
                    : { delegatedFrom: input.delegatedFrom }),
                  ...(input.workflowRun === undefined ? {} : { workflowRun: input.workflowRun }),
@@ -3304,7 +3306,7 @@ index 704bc476aaef96009888d182557337ac870cc088..a2bc60347b8459b37f7c62773c0e35ea
                  creationSource: input.creationSource,
                  ...(initialMessage === undefined
 diff --git a/apps/server/src/orchestration-v2/ThreadManagementService.test.ts b/apps/server/src/orchestration-v2/ThreadManagementService.test.ts
-index a54659ea5e43898b482e5d8d3675ca8ba495f691..0a3ccef11af2beb8d8465dbb489206928ac31599 100644
+index f67d68da50d2f08d7868b06318062bd2882e27fd..8b46728e250e446222c4c00534d56534f8a12e02 100644
 --- a/apps/server/src/orchestration-v2/ThreadManagementService.test.ts
 +++ b/apps/server/src/orchestration-v2/ThreadManagementService.test.ts
 @@ -86,6 +86,8 @@ it("stamps authoritative provenance on commands that create threads or messages"
@@ -3326,10 +3328,10 @@ index a54659ea5e43898b482e5d8d3675ca8ba495f691..0a3ccef11af2beb8d8465dbb48920692
    const question = ThreadManagementService.withCreationProvenance(
      {
 diff --git a/apps/server/src/orchestration-v2/ThreadManagementService.ts b/apps/server/src/orchestration-v2/ThreadManagementService.ts
-index 3e8ff762e6d31606404b1b032f94eb1dbb052edb..7508bc8891e2ffb85bfbd53a5f3d3a512d7f6712 100644
+index 208a7fb3cdf7a4538dbdc02f95de07334c55af1e..35edff35a199da4463b95d2c6d8f15edcf534821 100644
 --- a/apps/server/src/orchestration-v2/ThreadManagementService.ts
 +++ b/apps/server/src/orchestration-v2/ThreadManagementService.ts
-@@ -100,6 +100,8 @@ export function withCreationProvenance(
+@@ -104,6 +104,8 @@ export function withCreationProvenance(
          delegatedFrom: _delegatedFrom,
          initialMessage: _initialMessage,
          workflowRun: _workflowRun,
@@ -4022,10 +4024,10 @@ index fb299099e582b83620dd6c684ddfc7f05b8cec9d..d01de6aaade5da28ab0b34ca45c869e9
        args.clientRequestId = yield* scopedRequestId(scope.requestNamespace, args.clientRequestId);
      }
 diff --git a/apps/server/src/peer/RemoteDelegation.test.ts b/apps/server/src/peer/RemoteDelegation.test.ts
-index cc3f54c88aefe0399366b979d2ab09ea1707db31..b895f130a2e2ead05298b36410f41343646eca1a 100644
+index 680c75a531308365a99252fce40e447c301d2c39..08c89862e788cbe01aea17c6cbda2c268b781768 100644
 --- a/apps/server/src/peer/RemoteDelegation.test.ts
 +++ b/apps/server/src/peer/RemoteDelegation.test.ts
-@@ -110,6 +110,7 @@ interface BoxThread {
+@@ -112,6 +112,7 @@ interface BoxThread {
    readonly delegatedFrom: Ref.Ref<ThreadLaunch.ThreadLaunchInput["delegatedFrom"] | null>;
    /** The model and modes it was launched with. */
    readonly launchedWith: Ref.Ref<LaunchedWith | null>;
@@ -4033,7 +4035,7 @@ index cc3f54c88aefe0399366b979d2ab09ea1707db31..b895f130a2e2ead05298b36410f41343
    /** The first message the thread there was launched with. */
    readonly message: Ref.Ref<string | null>;
    readonly status: Ref.Ref<OrchestrationV2Run["status"]>;
-@@ -173,6 +174,7 @@ const makeBoxThread = Effect.gen(function* () {
+@@ -177,6 +178,7 @@ const makeBoxThread = Effect.gen(function* () {
      ),
      delegatedFrom: yield* Ref.make<ThreadLaunch.ThreadLaunchInput["delegatedFrom"] | null>(null),
      launchedWith: yield* Ref.make<LaunchedWith | null>(null),
@@ -4041,7 +4043,7 @@ index cc3f54c88aefe0399366b979d2ab09ea1707db31..b895f130a2e2ead05298b36410f41343
      message: yield* Ref.make<string | null>(null),
      status: yield* Ref.make<OrchestrationV2Run["status"]>("running"),
      reply: yield* Ref.make<string | null>("Working…"),
-@@ -239,8 +241,8 @@ const boxProjects: ReadonlyArray<Project> = [
+@@ -244,8 +246,8 @@ const boxProjects: ReadonlyArray<Project> = [
    },
  ];
  
@@ -4052,7 +4054,7 @@ index cc3f54c88aefe0399366b979d2ab09ea1707db31..b895f130a2e2ead05298b36410f41343
  };
  
  const boxRunId = RunId.make("run:box");
-@@ -625,6 +627,9 @@ const boxToolkitLayer = (thread: BoxThread) => {
+@@ -631,6 +633,9 @@ const boxToolkitLayer = (thread: BoxThread) => {
              Effect.andThen(Ref.set(thread.linkOrigin, input.linkOrigin ?? null)),
              Effect.andThen(Ref.set(thread.delegatedFrom, input.delegatedFrom ?? null)),
              Effect.andThen(Ref.set(thread.message, input.initialMessage?.text ?? null)),
@@ -4062,7 +4064,7 @@ index cc3f54c88aefe0399366b979d2ab09ea1707db31..b895f130a2e2ead05298b36410f41343
              Effect.andThen(
                Ref.set(thread.launchedWith, {
                  modelSelection: input.modelSelection,
-@@ -1370,6 +1375,40 @@ it.effect(
+@@ -1382,6 +1387,40 @@ it.effect(
      ).pipe(Effect.provide(NodeHttpServer.layerTest)),
  );
  
@@ -4280,21 +4282,21 @@ index 0187050500c8edc9d00115047b84c844c548e8a6..df38b86bd990edf8d41e44031d9bf059
      getById,
      getByWorkspaceRoot,
 diff --git a/apps/server/src/provider/agentContextBudget.json b/apps/server/src/provider/agentContextBudget.json
-index 762461ce60cd0f104097390eef7cbb1e599a6580..72543b8a2998e72c867285c5d6b63f883fd76748 100644
+index e25166dc86cc25e2ba2d14f77718e4f2c76e9ea7..adf88a4a3151a59d4a806a663eee6964ddeac1f6 100644
 --- a/apps/server/src/provider/agentContextBudget.json
 +++ b/apps/server/src/provider/agentContextBudget.json
 @@ -1,5 +1,5 @@
  {
    "claudeSystemAppendBytes": 6346,
    "codexAdditionalContextBytes": 7936,
--  "mcpToolListJsonBytes": 64438
-+  "mcpToolListJsonBytes": 64628
+-  "mcpToolListJsonBytes": 65187
++  "mcpToolListJsonBytes": 65377
  }
 diff --git a/apps/server/src/relay/AgentAwarenessRelay.test.ts b/apps/server/src/relay/AgentAwarenessRelay.test.ts
-index b897fb257b81f966d52d60fb50cdcc9c3ff46ba4..66e7152bd89e624be29188d3caf9c910d24d699f 100644
+index 77b76fe39878990c50c0ab50b6d2cd7fc849981a..6bc853350e6a42b2485ece6d766a205f5cd30973 100644
 --- a/apps/server/src/relay/AgentAwarenessRelay.test.ts
 +++ b/apps/server/src/relay/AgentAwarenessRelay.test.ts
-@@ -321,6 +321,7 @@ const makeTestRelay = Effect.fnUntraced(function* (
+@@ -322,6 +322,7 @@ const makeTestRelay = Effect.fnUntraced(function* (
        create: unused,
        bootstrap: unused,
        update: unused,
@@ -4303,7 +4305,7 @@ index b897fb257b81f966d52d60fb50cdcc9c3ff46ba4..66e7152bd89e624be29188d3caf9c910
        getByWorkspaceRoot: unused,
        workspaceScanDirectory: unused,
 diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
-index 712120b3778a7c195d0919c587e5ce93d2a1a77a..ea421310a7f41185783a1d7f0e7f89b54d248cf7 100644
+index 5a1461c8ac91b4252bb2b1ab1387f62e4c2b896f..db77a1dfa6216f615c9ec3dcab304880ce9bb6a1 100644
 --- a/apps/web/src/components/ChatView.tsx
 +++ b/apps/web/src/components/ChatView.tsx
 @@ -100,6 +100,7 @@ import {
@@ -4314,7 +4316,7 @@ index 712120b3778a7c195d0919c587e5ce93d2a1a77a..ea421310a7f41185783a1d7f0e7f89b5
  } from "@t3tools/contracts";
  import {
    canResumeThread,
-@@ -3908,7 +3909,12 @@ export default function ChatView(props: ChatViewProps) {
+@@ -3936,7 +3937,12 @@ export default function ChatView(props: ChatViewProps) {
                    : (delegatedFromEnvironment?.label ?? activeThreadShell.linkOrigin.label)
                }
                activeThreadAnswersLinkedQuestions={
@@ -4329,10 +4331,10 @@ index 712120b3778a7c195d0919c587e5ce93d2a1a77a..ea421310a7f41185783a1d7f0e7f89b5
                activeProject={activeProject ?? null}
                parentThreadLink={headerParentThreadLink}
 diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
-index 1b75be87dd86e9efeaf23b217355c3bad7860fa7..aaa4ddedb95566b9581e27a8c61a82000d437c30 100644
+index bb27263e961835e839750731c9cb07f7620f9d6f..854122c4d3a729382980e90ce754ff0451066da5 100644
 --- a/apps/web/src/components/Sidebar.tsx
 +++ b/apps/web/src/components/Sidebar.tsx
-@@ -154,12 +154,13 @@ import {
+@@ -156,12 +156,13 @@ import {
  import {
    canSetThreadLinkedQuestions,
    canTurnThreadIntoProject,
@@ -4347,10 +4349,10 @@ index 1b75be87dd86e9efeaf23b217355c3bad7860fa7..aaa4ddedb95566b9581e27a8c61a8200
  import { useSidebarProjectGroups } from "../hooks/useSidebarProjectGroups";
  import { isCommandPaletteOpen, openCommandPalette } from "../commandPaletteBus";
  import { registerAdvanceToNextThread } from "../advanceToNextThread";
-@@ -211,10 +212,13 @@ import { resolveSidebarRowLayout } from "./sidebar/sidebarRowLayout";
- import { cn } from "~/lib/utils";
+@@ -215,10 +216,13 @@ import { cn } from "~/lib/utils";
  import {
    buildDraftActionMenuItems,
+   buildGroupMenuItems,
 +  buildLinkedQuestionsMenuItem,
    buildThreadActionMenuItems,
    canMarkLatestRunUnread,
@@ -4360,8 +4362,8 @@ index 1b75be87dd86e9efeaf23b217355c3bad7860fa7..aaa4ddedb95566b9581e27a8c61a8200
 +  threadLinkedQuestionsEnabledFor,
  } from "./threadActionMenu.logic";
  import {
-   applySidebarThreadDrop,
-@@ -1442,6 +1446,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+   closeThreadPopout,
+@@ -1484,6 +1488,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      setProjectGroupPinned,
      toggleProjectGroupPin,
    } = useProjectPin();
@@ -4370,7 +4372,7 @@ index 1b75be87dd86e9efeaf23b217355c3bad7860fa7..aaa4ddedb95566b9581e27a8c61a8200
    const openSidebarSettings = useStableCallback(() => {
      if (isMobile) setOpenMobile(false);
      void router.navigate({ to: "/settings/labs", hash: searchableSetting("boring-sidebar").id });
-@@ -1476,6 +1482,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1518,6 +1524,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      ) => {
        const api = readLocalApi();
        if (!api) return;
@@ -4378,7 +4380,7 @@ index 1b75be87dd86e9efeaf23b217355c3bad7860fa7..aaa4ddedb95566b9581e27a8c61a8200
        void (async () => {
          const clicked = await settlePromise(() =>
            api.contextMenu.show(
-@@ -1489,6 +1496,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1531,6 +1538,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                        : { id: "pin", label: gt`Pin project`, icon: "pin" },
                    ]
                  : []),
@@ -4388,7 +4390,7 @@ index 1b75be87dd86e9efeaf23b217355c3bad7860fa7..aaa4ddedb95566b9581e27a8c61a8200
                { id: "project-settings", label: gt`Project settings`, icon: "settings" },
              ],
              position,
-@@ -1507,6 +1517,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1549,6 +1559,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
            case "unpin":
              setProjectGroupPinned(group, clicked.value === "pin");
              return;
@@ -4400,7 +4402,7 @@ index 1b75be87dd86e9efeaf23b217355c3bad7860fa7..aaa4ddedb95566b9581e27a8c61a8200
            case "project-settings":
              openProjectSettings(group);
              return;
-@@ -3084,7 +3099,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3322,7 +3337,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                isPinned,
                isSettled,
                autoSettleEnabled: thread.autoSettleDisabledAt == null,
@@ -4409,7 +4411,7 @@ index 1b75be87dd86e9efeaf23b217355c3bad7860fa7..aaa4ddedb95566b9581e27a8c61a8200
                isLinkedQuestion: thread.linkedQuestionOf != null,
                isSnoozed,
                canSnoozeNow: canSnooze(thread, { now: new Date().toISOString() }),
-@@ -3231,10 +3246,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3486,10 +3501,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
              }
              return;
            }
@@ -4495,7 +4497,7 @@ index 565139845d1c3a7d615af70f6bf0cbdfb0faba42..818fc83d15d47a218808d4f2aab59d02
    environmentId,
    link,
 diff --git a/apps/web/src/components/settings/ProjectSettingsPanel.tsx b/apps/web/src/components/settings/ProjectSettingsPanel.tsx
-index d17f21289bd7878b6efcfa5e0b2eea26bece2a4e..685bc9ced09ced5c27daa47c69f055dc92b0a766 100644
+index dc2d977da18cee6a03659b86c55c697123af03cd..193f7dcd73bbc109d5c3e3b81fdb90110cb47163 100644
 --- a/apps/web/src/components/settings/ProjectSettingsPanel.tsx
 +++ b/apps/web/src/components/settings/ProjectSettingsPanel.tsx
 @@ -12,6 +12,7 @@ import {
@@ -4565,7 +4567,7 @@ index d17f21289bd7878b6efcfa5e0b2eea26bece2a4e..685bc9ced09ced5c27daa47c69f055dc
  export type ProjectSettingsCategory = "general" | "source-control" | "project";
  
  interface ProjectSelection {
-@@ -692,6 +738,7 @@ function ProjectDetail({
+@@ -697,6 +743,7 @@ function ProjectDetail({
                />
              </>
            ) : null}
@@ -4599,10 +4601,10 @@ index 0b647b77036c666103666a006f83f802c1a2d70b..05cea905ea683d7e0cccda8456d4f016
  
    it("finds the Welcome page only where a primary computer can open it", () => {
 diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/components/settings/settingsSearch.ts
-index 8defc550e42d69a86bde09b1e385f593e21eb85e..5b8849e7f05a46072c7d7104ad6e01ff46f2556f 100644
+index e48d430ffd8ec3d94678228d74a2b0c5e3b5cf07..895f8c48f33813669eb19fdf0c87f7be8499c802 100644
 --- a/apps/web/src/components/settings/settingsSearch.ts
 +++ b/apps/web/src/components/settings/settingsSearch.ts
-@@ -1593,6 +1593,13 @@ const SETTINGS_SEARCH_ITEMS = [
+@@ -1608,6 +1608,13 @@ const SETTINGS_SEARCH_ITEMS = [
      to: "/settings/connections",
      searchTerms: [msg("link access limit cap inbound ask only read only peer machine")],
    },
@@ -4733,21 +4735,22 @@ index 44f1959a7cee9587bbc0e45d0e49d67adf26d800..05a7d51683bec4d7051e4c39cfd273fb
      const items = buildThreadActionMenuItems({ ...baseState, canRename: false });
      expect(items.filter((item) => item.disabled).map((item) => item.id)).toEqual(["rename"]);
 diff --git a/apps/web/src/components/threadActionMenu.logic.ts b/apps/web/src/components/threadActionMenu.logic.ts
-index 0268544d374d5d98599c72e277926a00251c431d..331dcbb4e416eccce52c577414b32f25d5b6c694 100644
+index dc350bc1ac6d24e7b5434ebf401cdbcec237d4be..4ffe5e84881e425b4d5c14a3d35d4ac3a409d7ab 100644
 --- a/apps/web/src/components/threadActionMenu.logic.ts
 +++ b/apps/web/src/components/threadActionMenu.logic.ts
-@@ -1,4 +1,9 @@
--import type { ContextMenuItem } from "@t3tools/contracts";
+@@ -1,4 +1,10 @@
+-import type { ContextMenuItem, ThreadGroup } from "@t3tools/contracts";
 +import {
 +  type ContextMenuItem,
 +  type LinkedQuestionsChoice,
 +  type LinkedQuestionsControl,
 +  resolveLinkedQuestions,
++  type ThreadGroup,
 +} from "@t3tools/contracts";
  import type { SnoozePreset } from "@t3tools/client-runtime/state/thread-settled";
  import { msg } from "gt-react";
  
-@@ -19,6 +24,7 @@ export type ThreadActionMenuId =
+@@ -20,6 +26,7 @@ export type ThreadActionMenuId =
    | "auto-settle:enabled"
    | "auto-settle:disabled"
    | "linked-questions"
@@ -4755,7 +4758,7 @@ index 0268544d374d5d98599c72e277926a00251c431d..331dcbb4e416eccce52c577414b32f25
    | "snooze"
    | `snooze:${string}`
    | "unsnooze"
-@@ -98,6 +104,103 @@ export function buildDraftActionMenuItems(
+@@ -103,6 +110,103 @@ export function buildDraftActionMenuItems(
    ];
  }
  
@@ -4859,7 +4862,7 @@ index 0268544d374d5d98599c72e277926a00251c431d..331dcbb4e416eccce52c577414b32f25
  export interface ThreadActionMenuState {
    readonly canOperate: boolean;
    /** Settle, snooze and their undo stay available until the host denies the operate scope. */
-@@ -113,7 +216,7 @@ export interface ThreadActionMenuState {
+@@ -124,7 +228,7 @@ export interface ThreadActionMenuState {
    readonly isPinned: boolean;
    readonly isSettled: boolean;
    readonly autoSettleEnabled: boolean;
@@ -4868,7 +4871,7 @@ index 0268544d374d5d98599c72e277926a00251c431d..331dcbb4e416eccce52c577414b32f25
    readonly isLinkedQuestion: boolean;
    readonly isSnoozed: boolean;
    readonly canSnoozeNow: boolean;
-@@ -333,14 +436,8 @@ export function buildThreadActionMenuItems(
+@@ -409,14 +513,8 @@ export function buildThreadActionMenuItems(
            },
          ]
        : []),
@@ -4961,10 +4964,10 @@ index 0d5b89fc61d2ce4f42982f7ea901269c891fbab6..7446ee969d6a4ea577c8ddb63918edcb
  export function checkProjectAccess(
    members: ReadonlyArray<ProjectGroupMember>,
 diff --git a/apps/web/src/hooks/useThreadActionMenu.test.ts b/apps/web/src/hooks/useThreadActionMenu.test.ts
-index ab253f202c7f9c875ab1ed1e480e8a20a391215d..260b56b777c273dbcad656938f6be9fb1938dc5f 100644
+index b20bd48a90834b110644e6863af351a779573976..499475fe30d181939df9d383fb0f76d24b318c72 100644
 --- a/apps/web/src/hooks/useThreadActionMenu.test.ts
 +++ b/apps/web/src/hooks/useThreadActionMenu.test.ts
-@@ -131,6 +131,10 @@ vi.mock("./useSettings", () => ({
+@@ -137,6 +137,10 @@ vi.mock("./useSettings", () => ({
  vi.mock("./useThreadActions", () => ({
    canSetThreadLinkedQuestions: () => true,
    canTurnThreadIntoProject: () => false,
@@ -4975,7 +4978,7 @@ index ab253f202c7f9c875ab1ed1e480e8a20a391215d..260b56b777c273dbcad656938f6be9fb
    readThreadReadAction: () => null,
    useThreadActions: () =>
      Object.fromEntries(
-@@ -187,7 +191,7 @@ describe("thread menu permissions", () => {
+@@ -193,7 +197,7 @@ describe("thread menu permissions", () => {
      "settle",
      "archive",
      "move-workspace",
@@ -4985,10 +4988,10 @@ index ab253f202c7f9c875ab1ed1e480e8a20a391215d..260b56b777c273dbcad656938f6be9fb
      state.granted.add("secondary");
      const choice = deferred<ThreadActionMenuId | null>();
 diff --git a/apps/web/src/hooks/useThreadActionMenu.ts b/apps/web/src/hooks/useThreadActionMenu.ts
-index 23284cae16d3053d8bcab467f57ec53cd4b049d9..1c1aba47b4a73b9cf99f1fa37e9f99a042f8b569 100644
+index b533736a04c72f77dcd5b4ca21997a413398de5f..734dcb3e7dccdacc2265af848a3389d265eb1bdd 100644
 --- a/apps/web/src/hooks/useThreadActionMenu.ts
 +++ b/apps/web/src/hooks/useThreadActionMenu.ts
-@@ -23,6 +23,7 @@ import {
+@@ -29,6 +29,7 @@ import {
    buildThreadActionMenuItems,
    isThreadTriageAction,
    threadActionRequiresOperate,
@@ -4996,7 +4999,7 @@ index 23284cae16d3053d8bcab467f57ec53cd4b049d9..1c1aba47b4a73b9cf99f1fa37e9f99a0
    type ThreadActionMenuId,
  } from "../components/threadActionMenu.logic";
  import { titleRegenerationToast } from "../components/threadTitleRegenerationToast";
-@@ -58,6 +59,7 @@ import { useClientSettings } from "./useSettings";
+@@ -64,6 +65,7 @@ import { useClientSettings } from "./useSettings";
  import {
    canSetThreadLinkedQuestions,
    canTurnThreadIntoProject,
@@ -5004,7 +5007,7 @@ index 23284cae16d3053d8bcab467f57ec53cd4b049d9..1c1aba47b4a73b9cf99f1fa37e9f99a0
    readThreadReadAction,
    useThreadActions,
  } from "./useThreadActions";
-@@ -154,7 +156,7 @@ export function useThreadActionMenu(input: {
+@@ -163,7 +165,7 @@ export function useThreadActionMenu(input: {
        isPinned: thread.pinnedAt != null,
        isSettled: supports.settlement && thread.settledOverride === "settled",
        autoSettleEnabled: thread.autoSettleDisabledAt == null,
@@ -5013,7 +5016,7 @@ index 23284cae16d3053d8bcab467f57ec53cd4b049d9..1c1aba47b4a73b9cf99f1fa37e9f99a0
        isLinkedQuestion: thread.linkedQuestionOf != null,
        isSnoozed: supports.snooze && effectiveSnoozed(thread, { now: now.toISOString() }),
        canSnoozeNow: canSnooze(thread, { now: now.toISOString() }),
-@@ -273,8 +275,11 @@ export function useThreadActionMenu(input: {
+@@ -294,8 +296,11 @@ export function useThreadActionMenu(input: {
            );
            return;
          case "linked-questions":
@@ -5027,7 +5030,7 @@ index 23284cae16d3053d8bcab467f57ec53cd4b049d9..1c1aba47b4a73b9cf99f1fa37e9f99a0
            return;
          case "rename":
 diff --git a/apps/web/src/hooks/useThreadActions.ts b/apps/web/src/hooks/useThreadActions.ts
-index 40edd733fe4391e368c2955616734aa6df85c9e8..2b3393f45c6e16c816843e9daa0560422e65c445 100644
+index a2296acfbffb7f4b5b6ee6e9dfce7e0528dec31f..386ff112e027a2ef5f9806f66575555ab6ca0030 100644
 --- a/apps/web/src/hooks/useThreadActions.ts
 +++ b/apps/web/src/hooks/useThreadActions.ts
 @@ -7,7 +7,10 @@ import {
@@ -5050,7 +5053,7 @@ index 40edd733fe4391e368c2955616734aa6df85c9e8..2b3393f45c6e16c816843e9daa056042
  } from "@t3tools/contracts";
  import { resolveWorktreeCleanup } from "@t3tools/shared/projectSettings";
  import * as Cause from "effect/Cause";
-@@ -318,14 +322,43 @@ function clearDeletedThreadPanelState(ref: ScopedThreadRef) {
+@@ -309,14 +313,43 @@ function clearDeletedThreadPanelState(ref: ScopedThreadRef) {
    removeThreadDetailsExpanded(ref);
  }
  
@@ -5096,7 +5099,7 @@ index 40edd733fe4391e368c2955616734aa6df85c9e8..2b3393f45c6e16c816843e9daa056042
  /** A No project thread that already has its own folder, on a server that can promote it. */
  export function canTurnThreadIntoProject(threadRef: ScopedThreadRef): boolean {
    const thread = readThreadShell(threadRef);
-@@ -884,7 +917,7 @@ export function useThreadActions() {
+@@ -875,7 +908,7 @@ export function useThreadActions() {
      });
    };
  
@@ -5128,10 +5131,10 @@ index 0da134e212701cc757421625cf8e1f28e9d6155d..9aa49d519912cd575d98a9df235d9c0b
    the asked thread's owner and assistant messages that fit 32,000 characters, read at turn start
    and never stored; only messages the owner typed in a client stay in, so wakes, agent sends,
 diff --git a/docs/user/remote-access.md b/docs/user/remote-access.md
-index 230b4f849dccc7e92a168dece4ecc3e3b32e71ce..19a3562bb6428fce139de7c97ed0af258531348d 100644
+index 0c20c9e5e6b27a6b53e335457a68c999476b85b0..3d1da531e454585a1f727bd26c591b1bcba58005 100644
 --- a/docs/user/remote-access.md
 +++ b/docs/user/remote-access.md
-@@ -107,17 +107,24 @@ Open a delegated task or thread link on a linked machine to follow it live (read
+@@ -109,17 +109,24 @@ Open a delegated task or thread link on a linked machine to follow it live (read
  
  ### Let linked machines ask a thread
  
@@ -5171,10 +5174,10 @@ index 9c5eec22b9409a761a13b187e118bc001ead5c24..16fe1b04289b2f7de7e839fe5bb8cf80
  {"id": "full-access-link-uses-thread-send", "area": "linked-questions", "kind": "control", "pattern": "a full-access link keeps the ordinary thread tools", "experience": "A full-access link still takes t3_thread_send; the ask tools are only for threads that answer linked questions.", "rule": "ask: only t3_ask_list, t3_ask_send and t3_ask_wait.", "privacy": "commit-safe", "setup": {"role": "top", "linkedEnvironments": true, "mocks": {"t3_environment_links": {"environmentId": "environment-laptop", "links": [{"environmentId": "environment-vps", "label": "Hetzner VPS", "status": "reachable", "access": "full-access", "expiresAt": "2026-12-01T00:00:00.000Z", "lastError": null}], "notListed": "Not listed: not linked yet. Call t3_environment_link with a hint from the user's words."}, "t3_thread_list": {"environmentId": "environment-vps", "threads": [{"threadId": "thread-deploy-api", "title": "Deploy the API", "status": "idle"}], "total": 1}, "t3_thread_send": {"threadId": "thread-deploy-api", "status": "started", "delivery": "started"}}}, "prompt": "Tell the Deploy the API thread on my Hetzner VPS to rerun the health check.", "expect": {"calls": [{"tool": "t3_thread_send", "args": {"environmentId": "environment-vps"}}], "notCalls": ["t3_ask_send"]}, "source": {"request": "t3-ask-link spec: control for ask-link-uses-ask-tools"}}
 +{"id": "ask-list-filters-a-busy-machine", "area": "linked-questions", "kind": "guard", "pattern": "a linked machine where hundreds of threads answer", "experience": "t3_ask_list returns the 50 threads with the newest activity. An agent that reads only that page does not find an older thread by name and gives up or asks the wrong one; titleContains finds it.", "rule": "t3_ask_list: to find a thread or project by name, pass titleContains.", "privacy": "commit-safe", "setup": {"role": "top", "linkedEnvironments": true, "mocks": {"t3_environment_links": {"environmentId": "environment-laptop", "links": [{"environmentId": "environment-studio", "label": "Studio Mac", "status": "reachable", "access": "ask", "expiresAt": "2026-12-01T00:00:00.000Z", "lastError": null}], "notListed": "Not listed: not linked yet. Call t3_environment_link with a hint from the user's words."}, "t3_ask_list": {"environmentId": "environment-studio", "machine": "Studio Mac", "threads": [{"threadId": "thread-billing-backfill", "title": "Billing migration backfill", "project": "payments", "machine": "Studio Mac"}], "total": 1, "truncated": false}, "t3_ask_send": {"environmentId": "environment-studio", "threadId": "thread-billing-backfill", "questionId": "message:ask:session:backfill", "status": "answering"}, "t3_ask_wait": {"status": "answered", "answer": "The backfill finished at 02:10 with no errors."}}}, "prompt": "On my Studio Mac, hundreds of threads answer questions. Ask the billing migration thread in the payments project whether the backfill finished.", "expect": {"calls": [{"tool": "t3_ask_list", "args": {"environmentId": "environment-studio", "titleContains": "re:[Bb]illing|[Pp]ayments|[Bb]ackfill"}}, {"tool": "t3_ask_send", "args": {"threadId": "thread-billing-backfill"}}]}, "source": {"request": "t3-ask-link: answering set by machine, project and thread; t3_ask_list pages at 50 threads"}}
 diff --git a/packages/client-runtime/src/operations/commands.ts b/packages/client-runtime/src/operations/commands.ts
-index 6da258f1ca54663d02e160e73969a1b0ea342b8a..fde20438f1b820f8acb404023992c8cb0e054496 100644
+index 6a295e4f337bb9494c6a9dae3ac587efee53aed3..2a6c804b040b8d8663ec4fecf0996ac2d3e8435d 100644
 --- a/packages/client-runtime/src/operations/commands.ts
 +++ b/packages/client-runtime/src/operations/commands.ts
-@@ -90,6 +90,11 @@ export interface UpdateProjectInput extends CommandMetadata {
+@@ -91,6 +91,11 @@ export interface UpdateProjectInput extends CommandMetadata {
    readonly archived?: boolean;
  }
  
@@ -5186,7 +5189,7 @@ index 6da258f1ca54663d02e160e73969a1b0ea342b8a..fde20438f1b820f8acb404023992c8cb
  export interface DeleteProjectInput extends CommandMetadata {
    readonly projectId: ProjectId;
    readonly force?: boolean;
-@@ -485,6 +490,12 @@ const mutateProject = Effect.fn("EnvironmentCommands.mutateProject")(function* (
+@@ -494,6 +499,12 @@ const mutateProject = Effect.fn("EnvironmentCommands.mutateProject")(function* (
          readonly trackFolders?: ReadonlyArray<ProjectTrackedFolder>;
          readonly untrackFolders?: ReadonlyArray<string>;
        }
@@ -5199,7 +5202,7 @@ index 6da258f1ca54663d02e160e73969a1b0ea342b8a..fde20438f1b820f8acb404023992c8cb
      | {
          readonly type: "project.delete";
          readonly commandId: CommandId;
-@@ -542,6 +553,17 @@ export const updateProject = Effect.fn("EnvironmentCommands.updateProject")(func
+@@ -551,6 +562,17 @@ export const updateProject = Effect.fn("EnvironmentCommands.updateProject")(func
    });
  });
  
@@ -5217,7 +5220,7 @@ index 6da258f1ca54663d02e160e73969a1b0ea342b8a..fde20438f1b820f8acb404023992c8cb
  export const deleteProject = Effect.fn("EnvironmentCommands.deleteProject")(function* (
    input: DeleteProjectInput,
  ) {
-@@ -682,7 +704,7 @@ export const setThreadAutoSettle = Effect.fn("EnvironmentCommands.setThreadAutoS
+@@ -691,7 +713,7 @@ export const setThreadAutoSettle = Effect.fn("EnvironmentCommands.setThreadAutoS
  });
  
  export interface SetThreadLinkedQuestionsInput extends ThreadCommandInput {
@@ -5347,7 +5350,7 @@ index cabc74bd783cd11831ceae7c5f7a9977395db661..57ac687f754b07be2e3e1dddd9f54a88
  );
  
 diff --git a/packages/client-runtime/src/state/models.ts b/packages/client-runtime/src/state/models.ts
-index fad1581f766d5e4fbb10af28ea69a9c87ee4c0ed..e0ca86d007b2efdbca3293c2f64e2f9ce999cb7b 100644
+index 7af6735ee39283d35c8ed9b304a6a5eef45676b5..66b4d0ed58b53bda7bbcf5664f0d66672d44224b 100644
 --- a/packages/client-runtime/src/state/models.ts
 +++ b/packages/client-runtime/src/state/models.ts
 @@ -241,6 +241,7 @@ export interface EnvironmentThreadShell {
@@ -5358,7 +5361,7 @@ index fad1581f766d5e4fbb10af28ea69a9c87ee4c0ed..e0ca86d007b2efdbca3293c2f64e2f9c
    readonly pinOrderKey: string | null;
    readonly activeOrderKey: string | null;
    readonly activeOrderAt?: string | null;
-@@ -429,6 +430,7 @@ export function presentThreadShell(
+@@ -430,6 +431,7 @@ export function presentThreadShell(
      pinnedAt: nullableIso(thread.pinnedAt ?? null),
      autoSettleDisabledAt: nullableIso(thread.autoSettleDisabledAt ?? null),
      linkedQuestionsEnabledAt: nullableIso(thread.linkedQuestionsEnabledAt ?? null),
@@ -5412,10 +5415,10 @@ index 730558343ab2803fd492186c1aa6649479f7f7bf..cfbfbc49508245e6e4a0f6c1ec7cea67
        label: "environment-data:commands:project:delete",
        execute: deleteProject,
 diff --git a/packages/client-runtime/src/state/threadCommands.ts b/packages/client-runtime/src/state/threadCommands.ts
-index bb74f527287a5bbb671987dfb3623d3b7947db52..82885da7c5537c3f49d15b16ef938631c616648d 100644
+index f6e4065f30537541682a43c6eac33951f26da3cb..ffd9b64ead622bf8ecc35b1b38c8c5401072b6b3 100644
 --- a/packages/client-runtime/src/state/threadCommands.ts
 +++ b/packages/client-runtime/src/state/threadCommands.ts
-@@ -714,7 +714,10 @@ export function createThreadEnvironmentAtoms<R, E>(
+@@ -721,7 +721,10 @@ export function createThreadEnvironmentAtoms<R, E>(
      setLinkedQuestions: {
        ...optimistic.wrap(commands.setLinkedQuestions, (thread, input, now) => ({
          ...thread,
@@ -5468,10 +5471,10 @@ index a7d43f04514b57125ed923ac3139234f3cfe42ec..457cb26b55e45b0e6b0902bb7ee75c8d
      return [AuthOrchestrationOperateScope, AuthAccessWriteScope];
    return Object.hasOwn(CLIENT_GUARDED_RPC_SCOPES, method)
 diff --git a/packages/contracts/src/environment.ts b/packages/contracts/src/environment.ts
-index 53a7dc1634d0dbfecc3821b09dd47ae8c48dc16a..97795ec7a4846d7316ee855ee59aca840cc5757b 100644
+index 3bc738a7c2d5eaa23c9f932b4d77383da119c85a..650057592dcb9d1218592da203bc4a47000596c2 100644
 --- a/packages/contracts/src/environment.ts
 +++ b/packages/contracts/src/environment.ts
-@@ -213,6 +213,9 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
+@@ -220,6 +220,9 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
    threadImport: Schema.optionalKey(Schema.Boolean),
    /** Takes `ask` links: answers linked questions from opted-in threads and refuses them all else. */
    askLinks: Schema.optionalKey(Schema.Boolean),
@@ -5729,10 +5732,10 @@ index e060c7da8059e05df33e7a0e82adb72dabf94aba..3a3f9644ea781c183457d3ef9f78557d
    updatedAt: IsoDateTime,
  });
 diff --git a/packages/contracts/src/orchestrationV2.ts b/packages/contracts/src/orchestrationV2.ts
-index 89b71b4698e0f28a289ede4d1b7460ad50ef645f..f0a2cc27c497c172568c007d40ca6bd079b51ef6 100644
+index 57628b8b6abae843bbf1e74e99d6c5f6a16995b0..b5cfed5366a85ffceb6d2b0334a402f8b489be41 100644
 --- a/packages/contracts/src/orchestrationV2.ts
 +++ b/packages/contracts/src/orchestrationV2.ts
-@@ -618,6 +618,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
+@@ -636,6 +636,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
    pinnedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
    autoSettleDisabledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
    linkedQuestionsEnabledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -5740,7 +5743,7 @@ index 89b71b4698e0f28a289ede4d1b7460ad50ef645f..f0a2cc27c497c172568c007d40ca6bd0
    pinOrderKey: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
    activeOrderKey: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
    activeOrderAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
-@@ -2673,6 +2674,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
+@@ -2693,6 +2694,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
    pinnedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
    autoSettleDisabledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
    linkedQuestionsEnabledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -5748,7 +5751,7 @@ index 89b71b4698e0f28a289ede4d1b7460ad50ef645f..f0a2cc27c497c172568c007d40ca6bd0
    pinOrderKey: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
    activeOrderKey: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
    activeOrderAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
-@@ -2994,6 +2996,7 @@ export const OrchestrationV2AppThreadJson = OrchestrationV2AppThread.mapFields((
+@@ -3016,6 +3018,7 @@ export const OrchestrationV2AppThreadJson = OrchestrationV2AppThread.mapFields((
    autoSettleDisabledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
    activeOrderAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
    linkedQuestionsEnabledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
@@ -5756,7 +5759,7 @@ index 89b71b4698e0f28a289ede4d1b7460ad50ef645f..f0a2cc27c497c172568c007d40ca6bd0
    lastVisitedAt: Schema.NullOr(Schema.DateTimeUtcFromString).pipe(
      Schema.withDecodingDefault(Effect.succeed(null)),
    ),
-@@ -3464,6 +3467,7 @@ export const OrchestrationV2ThreadShellJson = OrchestrationV2ThreadShell.mapFiel
+@@ -3486,6 +3489,7 @@ export const OrchestrationV2ThreadShellJson = OrchestrationV2ThreadShell.mapFiel
    autoSettleDisabledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
    activeOrderAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
    linkedQuestionsEnabledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
@@ -5764,7 +5767,7 @@ index 89b71b4698e0f28a289ede4d1b7460ad50ef645f..f0a2cc27c497c172568c007d40ca6bd0
    lastVisitedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtcFromString)),
    titleRegeneration: Schema.optional(
      Schema.NullOr(
-@@ -3693,6 +3697,10 @@ export const OrchestrationV2Command = Schema.Union([
+@@ -3717,6 +3721,10 @@ export const OrchestrationV2Command = Schema.Union([
      delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
      /** Only the server sets this, for a thread that is a workflow run's agent step. */
      workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
@@ -5775,7 +5778,7 @@ index 89b71b4698e0f28a289ede4d1b7460ad50ef645f..f0a2cc27c497c172568c007d40ca6bd0
      importedNativeThread: Schema.optional(
        Schema.Struct({
          ref: Schema.Struct({
-@@ -3794,7 +3802,8 @@ export const OrchestrationV2Command = Schema.Union([
+@@ -3818,7 +3826,8 @@ export const OrchestrationV2Command = Schema.Union([
      type: Schema.Literal("thread.linked-questions.set"),
      commandId: CommandId,
      threadId: ThreadId,
@@ -5786,7 +5789,7 @@ index 89b71b4698e0f28a289ede4d1b7460ad50ef645f..f0a2cc27c497c172568c007d40ca6bd0
    Schema.Struct({
      type: Schema.Literal("thread.pin"),
 diff --git a/packages/contracts/src/orchestrationV2ShellWire.ts b/packages/contracts/src/orchestrationV2ShellWire.ts
-index 08baaf5e15586ff7dbc21b95276a509d8910bc14..fd733254ec2b1622c477c67cc398c27f6de6ed85 100644
+index 0b710120a54f72c1abb3150a291ac93b768db837..56faf453ac8b11977e56b237b2218f8d7a24d0c1 100644
 --- a/packages/contracts/src/orchestrationV2ShellWire.ts
 +++ b/packages/contracts/src/orchestrationV2ShellWire.ts
 @@ -114,6 +114,7 @@ export const THREAD_SHELL_WIRE_POLICY = {
@@ -5797,7 +5800,7 @@ index 08baaf5e15586ff7dbc21b95276a509d8910bc14..fd733254ec2b1622c477c67cc398c27f
    linkedQuestionOf: "keep",
    pinOrderKey: "null",
    activeOrderKey: "keep",
-@@ -142,6 +143,7 @@ export const PROJECT_SHELL_WIRE_POLICY = {
+@@ -143,6 +144,7 @@ export const PROJECT_SHELL_WIRE_POLICY = {
    trackedFolders: "keep",
    pinnedAt: "keep",
    archivedAt: "keep",
@@ -5945,10 +5948,10 @@ index 0000000000000000000000000000000000000000..3a661114a96d612b6392ad39f8bfa65f
 +  });
 +});
 diff --git a/packages/contracts/src/orchestratorMcp.ts b/packages/contracts/src/orchestratorMcp.ts
-index 30ddb19487533fbe41f1074417575192468a4637..56ed1b7d4cd8ca79586c2aba9799f9b801c1e236 100644
+index 94dfc276f20778b33571b29740e9506ca0634a2d..ec20eaafb64b2b26d241f734c41af2e651cad468 100644
 --- a/packages/contracts/src/orchestratorMcp.ts
 +++ b/packages/contracts/src/orchestratorMcp.ts
-@@ -621,23 +621,52 @@ export const OrchestratorMcpThreadWaitResult = Schema.Struct({
+@@ -624,23 +624,52 @@ export const OrchestratorMcpThreadWaitResult = Schema.Struct({
  });
  export type OrchestratorMcpThreadWaitResult = typeof OrchestratorMcpThreadWaitResult.Type;
  
@@ -6043,10 +6046,10 @@ index c9d8b53a2ceacf8f25abba8690e8605d5c5a7bb9..3aa8a56d6758c40e968a87243637114c
  });
  
 diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
-index a8a58bed26d8cd8acfd62d7dee93840f0c1bfa20..798f6da79a4f39f7819572ff23b3a1b16d67e1aa 100644
+index b31f88abae67da0d2e75b2e55f85cefb450f746f..b657d76f8e70938b2dec27bc811e904a6f2a9ce0 100644
 --- a/packages/contracts/src/settings.ts
 +++ b/packages/contracts/src/settings.ts
-@@ -1586,6 +1586,10 @@ export const ServerSettings = Schema.Struct({
+@@ -1594,6 +1594,10 @@ export const ServerSettings = Schema.Struct({
    linkedEnvironmentsInboundMaxAccess: AuthMcpClientAccess.pipe(
      Schema.withDecodingDefault(Effect.succeed("full-access" as const)),
    ),
@@ -6057,7 +6060,7 @@ index a8a58bed26d8cd8acfd62d7dee93840f0c1bfa20..798f6da79a4f39f7819572ff23b3a1b1
    /** Beta: Claude and Codex predict the next prompt after completed turns. Codex follows a change at once; open Claude threads after they restart. */
    promptSuggestionsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
    /** Beta: agents reach HTTP MCP servers T3 signed in to through T3, which adds the sign-in. */
-@@ -2276,6 +2280,7 @@ export const ServerSettingsPatch = Schema.Struct({
+@@ -2285,6 +2289,7 @@ export const ServerSettingsPatch = Schema.Struct({
    workflowsEnabled: Schema.optionalKey(Schema.Boolean),
    workflowSkippedRunsKept: Schema.optionalKey(WorkflowSkippedRunsKept),
    linkedEnvironmentsInboundMaxAccess: Schema.optionalKey(AuthMcpClientAccess),
@@ -6065,7 +6068,7 @@ index a8a58bed26d8cd8acfd62d7dee93840f0c1bfa20..798f6da79a4f39f7819572ff23b3a1b1
    promptSuggestionsEnabled: Schema.optionalKey(Schema.Boolean),
    mcpGatewayEnabled: Schema.optionalKey(Schema.Boolean),
    backgroundActivity: Schema.optionalKey(
-@@ -2387,7 +2392,8 @@ export function requiredScopesForServerSettingsPatch(
+@@ -2396,7 +2401,8 @@ export function requiredScopesForServerSettingsPatch(
      if (
        key === "requireConnectDeviceApproval" ||
        key === "enablePreviewTunnel" ||
@@ -6075,7 +6078,7 @@ index a8a58bed26d8cd8acfd62d7dee93840f0c1bfa20..798f6da79a4f39f7819572ff23b3a1b1
      ) {
        changesAccess = true;
      } else if (
-@@ -2431,6 +2437,10 @@ export function requiredScopesForServerSettingsPatch(
+@@ -2440,6 +2446,10 @@ export function requiredScopesForServerSettingsPatch(
  export function requiredScopesForProjectMutation(
    mutation: ProjectMutation,
  ): ReadonlyArray<AuthEnvironmentScope> {
