@@ -1,12 +1,14 @@
 # Mobile Workspace Presets, Configurable iOS Widget & Quick Actions
 
-Brings multi-machine and multi-project workspace presets to `apps/mobile`—complete with a configurable iOS Home Screen launcher widget, app-icon long-press Quick Actions, and deep links for Apple Shortcuts—scoped entirely inside `apps/mobile` with zero server or contract changes.
+Brings synced multi-machine and Show/Hide multi-project workspace presets to `apps/mobile`—complete with searchable multi-select filter sheets, a configurable iOS Home Screen launcher widget, app-icon long-press Quick Actions, and deep links for Apple Shortcuts.
 
 *(All screenshots below come from an iOS Simulator running neutral demo data across two machines and four projects.)*
 
-## 1. Multi-machine & multi-project filters on Home
+## 1. Searchable multi-machine & Show/Hide multi-project filters on Home
 
-Home filters expand from a single machine/project to **0..N machines and 0..N projects**, with a quick **Presets** switcher chip right in the filter bar.
+- **Searchable native filter sheets:** Replaces plain native dropdowns for Environments and Projects with native sheets featuring instant search/autocomplete, multi-select rows that stay open across taps, and a **Show only / Hide selected** toggle matching Desktop 1:1.
+- **Presets chip with clean drift behavior:** Changing filters manually immediately unselects the active preset chip (`Custom` / `Presets`) while keeping **Update "<preset>"** right at the top of the Presets menu.
+- **Bidirectional Desktop ↔ Mobile sync:** Presets sync automatically across all connected writable T3 servers via `ServerSettings.workspacePresets` (with local SQLite caching for offline launch and widget publishing).
 
 <p align="center">
   <img src="./assets/mobile-presets/03-home-preset-active.png" width="260" alt="Home filtered by the Full Stack preset (2 machines, 2 projects)" />
@@ -48,6 +50,7 @@ Built on `expo-widgets` with dynamic WidgetKit configuration parameters (`Tile 1
   <img src="./assets/mobile-presets/04-quick-actions.png" width="260" alt="iOS Home Screen app-icon long-press Quick Actions showing pinned workspace presets" />
 </p>
 
-## Source patch
+## Patches on `local/stack`
 
-- [`coderoad-ios/widgets-patch`](https://github.com/chomamateusz/t3code/tree/coderoad-ios/widgets-patch) (clean single commit on `apps/mobile`, 285 test files / 2330 tests passing).
+- [`0034-Sync-workspace-presets-across-servers-and-configure-.patch`](https://github.com/chomamateusz/t3code/blob/local/stack/stack/patches/0034-Sync-workspace-presets-across-servers-and-configure-.patch) — shared `ServerSettings.workspacePresets` sync & Desktop iOS widget configuration.
+- [`0035-Mobile-workspace-presets-searchable-filter-sheets-sy.patch`](https://github.com/chomamateusz/t3code/blob/local/stack/stack/patches/0035-Mobile-workspace-presets-searchable-filter-sheets-sy.patch) — mobile presets, searchable multi-select filter sheets, Option A drift UX, configurable iOS `WorkspaceLauncher` widget & Quick Actions.
