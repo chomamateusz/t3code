@@ -1,0 +1,2343 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mateusz Choma <chomamateusz@gmail.com>
+Date: Thu, 10 Dec 2026 13:46:03 +0100
+Subject: =?UTF-8?q?=F0=9F=94=84=20Sync=20workspace=20presets=20across=20se?=
+ =?UTF-8?q?rvers=20and=20configure=20iOS=20widgets=20from=20desktop?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Workspace presets now live in server settings as well as on each client, so desktop, web, and mobile clients share one list. The main window merges the local presets, the last synced list, and every connected server's copy: the latest edit wins per preset, deletions travel as tombstones, existing local presets migrate on first sync, and the merged list is pushed once per connection to servers that allow settings writes. Window layouts stay local; presets that arrive from another client apply filters only.
+
+Saving or editing a preset now has a Mobile (iOS) section that picks its home screen widget tile (Auto, Tile 1-6, Hidden) and pins it to iOS Quick Actions. Edit preset replaces Rename in Manage presets, which also shows each preset's tile and Quick Action status.
+
+Audit R1 fixes folded in: monotonic nextSyncedWorkspacePresetTimestamp across Desktop/Web save/update/rename, atomic save with mobileWidgetSlot and pinToMobileQuickActions, connected+writable server sync filter, top-50 deletion inference + tombstone cap (200 max) with ForwardCompatibleArray decode, normalization-loop guard, and filter-only Option A drift label.
+---
+ apps/desktop/src/app/DesktopLifecycle.test.ts |   1 +
+ .../src/backend/DesktopBackendPool.test.ts    |   1 +
+ apps/desktop/src/ipc/DesktopIpcHandlers.ts    |   2 +
+ apps/desktop/src/ipc/channels.ts              |   1 +
+ .../src/ipc/methods/workspacePresets.ts       |  12 +
+ apps/desktop/src/preload.ts                   |   2 +
+ .../src/settings/DesktopAppSettings.test.ts   |  12 +
+ .../src/settings/DesktopAppSettings.ts        |  17 +
+ .../src/window/DesktopApplicationMenu.test.ts |   3 +
+ apps/desktop/src/window/DesktopWindow.test.ts |  75 ++++-
+ apps/desktop/src/window/DesktopWindow.ts      |  82 ++++-
+ apps/web/src/appInit.tsx                      |   2 +
+ .../src/components/WorkspacePresetDialog.tsx  | 104 +++++-
+ .../sidebar/SidebarPresetRow.browser.test.tsx |  40 ++-
+ .../components/sidebar/SidebarPresetRow.tsx   |  36 +-
+ apps/web/src/workspacePresetsServerSync.ts    | 144 ++++++++
+ apps/web/src/workspacePresetsStore.test.ts    | 111 ++++++-
+ apps/web/src/workspacePresetsStore.ts         | 181 ++++++++---
+ docs/user/thread-sidebar.md                   |   4 +-
+ packages/client-runtime/package.json          |   4 +
+ .../src/state/workspacePresetsSync.test.ts    | 239 ++++++++++++++
+ .../src/state/workspacePresetsSync.ts         | 307 ++++++++++++++++++
+ packages/contracts/src/ipc.ts                 |  19 +-
+ packages/contracts/src/settings.test.ts       |  40 +++
+ packages/contracts/src/settings.ts            |  45 +++
+ packages/shared/src/serverSettings.test.ts    |  21 ++
+ packages/shared/src/serverSettings.ts         |   1 +
+ 27 files changed, 1400 insertions(+), 106 deletions(-)
+ create mode 100644 apps/web/src/workspacePresetsServerSync.ts
+ create mode 100644 packages/client-runtime/src/state/workspacePresetsSync.test.ts
+ create mode 100644 packages/client-runtime/src/state/workspacePresetsSync.ts
+
+diff --git a/apps/desktop/src/app/DesktopLifecycle.test.ts b/apps/desktop/src/app/DesktopLifecycle.test.ts
+index 21839d80e6391ba9f6534cd69187ab2cc3d95f0d..e3ae46596acc3126a49d364f283959c448684154 100644
+--- a/apps/desktop/src/app/DesktopLifecycle.test.ts
++++ b/apps/desktop/src/app/DesktopLifecycle.test.ts
+@@ -114,6 +114,7 @@ function layerDesktopWindow(
+     saveWorkspacePreset: () => Effect.die("unexpected saveWorkspacePreset"),
+     updateWorkspacePreset: () => Effect.die("unexpected updateWorkspacePreset"),
+     renameWorkspacePreset: () => Effect.die("unexpected renameWorkspacePreset"),
++    applySyncedWorkspacePresets: () => Effect.die("unexpected applySyncedWorkspacePresets"),
+     deleteWorkspacePreset: () => Effect.die("unexpected deleteWorkspacePreset"),
+     applyWorkspacePreset: () => Effect.die("unexpected applyWorkspacePreset"),
+     onWorkspacePresetsChange: () => () => undefined,
+diff --git a/apps/desktop/src/backend/DesktopBackendPool.test.ts b/apps/desktop/src/backend/DesktopBackendPool.test.ts
+index 33f9f03aefe1cc800abe108d14dd3a735bd83d64..49c61c5b3f7e8e117ee412c9f61cb663e6859a42 100644
+--- a/apps/desktop/src/backend/DesktopBackendPool.test.ts
++++ b/apps/desktop/src/backend/DesktopBackendPool.test.ts
+@@ -233,6 +233,7 @@ function layerPool(
+           saveWorkspacePreset: () => Effect.die("unexpected saveWorkspacePreset"),
+           updateWorkspacePreset: () => Effect.die("unexpected updateWorkspacePreset"),
+           renameWorkspacePreset: () => Effect.die("unexpected renameWorkspacePreset"),
++          applySyncedWorkspacePresets: () => Effect.die("unexpected applySyncedWorkspacePresets"),
+           deleteWorkspacePreset: () => Effect.die("unexpected deleteWorkspacePreset"),
+           applyWorkspacePreset: () => Effect.die("unexpected applyWorkspacePreset"),
+           onWorkspacePresetsChange: () => () => undefined,
+diff --git a/apps/desktop/src/ipc/DesktopIpcHandlers.ts b/apps/desktop/src/ipc/DesktopIpcHandlers.ts
+index cbe8664059692e663fed11c30b24c73a840bf636..2e6b24fa3f8943d1a35cea429a21b5136e28f610 100644
+--- a/apps/desktop/src/ipc/DesktopIpcHandlers.ts
++++ b/apps/desktop/src/ipc/DesktopIpcHandlers.ts
+@@ -87,6 +87,7 @@ import {
+ } from "./methods/snapShot.ts";
+ import { openThreadWindow } from "./methods/threadWindow.ts";
+ import {
++  applySyncedWorkspacePresets,
+   applyWorkspacePreset,
+   deleteWorkspacePreset,
+   getInitialWindowViewState,
+@@ -207,6 +208,7 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
+   yield* ipc.handle(renameWorkspacePreset);
+   yield* ipc.handle(deleteWorkspacePreset);
+   yield* ipc.handle(applyWorkspacePreset);
++  yield* ipc.handle(applySyncedWorkspacePresets);
+   yield* ipc.handle(syncHtmlFullscreen);
+   yield* ipc.handle(probeRemoteEditors);
+   yield* ipc.handle(getUpdateState);
+diff --git a/apps/desktop/src/ipc/channels.ts b/apps/desktop/src/ipc/channels.ts
+index 2b3aa2fe08ed72604ef5f66d0b887ffd634cba8d..da285953fe7660fb360f1a724466a4e49798b041 100644
+--- a/apps/desktop/src/ipc/channels.ts
++++ b/apps/desktop/src/ipc/channels.ts
+@@ -24,6 +24,7 @@ export const WORKSPACE_PRESETS_UPDATE_CHANNEL = "desktop:workspace-presets-updat
+ export const WORKSPACE_PRESETS_RENAME_CHANNEL = "desktop:workspace-presets-rename";
+ export const WORKSPACE_PRESETS_DELETE_CHANNEL = "desktop:workspace-presets-delete";
+ export const WORKSPACE_PRESETS_APPLY_CHANNEL = "desktop:workspace-presets-apply";
++export const WORKSPACE_PRESETS_APPLY_SYNCED_CHANNEL = "desktop:workspace-presets-apply-synced";
+ export const REVEAL_WINDOW_CHANNEL = "desktop:reveal-window";
+ export const ALLOW_THREAD_POPOUT_CHANNEL = "desktop:allow-thread-popout";
+ export const REVEAL_THREAD_POPOUT_CHANNEL = "desktop:reveal-thread-popout";
+diff --git a/apps/desktop/src/ipc/methods/workspacePresets.ts b/apps/desktop/src/ipc/methods/workspacePresets.ts
+index 7336193c85761befedf48e2c76791f408f8cecc0..1d7f6a751560c5aad01b324b35f96a7170fd36ae 100644
+--- a/apps/desktop/src/ipc/methods/workspacePresets.ts
++++ b/apps/desktop/src/ipc/methods/workspacePresets.ts
+@@ -1,4 +1,5 @@
+ import {
++  ApplySyncedWorkspacePresetsInputSchema,
+   ApplyWorkspacePresetInputSchema,
+   DeleteWorkspacePresetInputSchema,
+   DesktopWindowViewStateSchema,
+@@ -16,6 +17,7 @@ import {
+   GET_WINDOW_VIEW_STATE_CHANNEL,
+   REPORT_WINDOW_VIEW_STATE_CHANNEL,
+   WORKSPACE_PRESETS_APPLY_CHANNEL,
++  WORKSPACE_PRESETS_APPLY_SYNCED_CHANNEL,
+   WORKSPACE_PRESETS_DELETE_CHANNEL,
+   WORKSPACE_PRESETS_GET_STATE_CHANNEL,
+   WORKSPACE_PRESETS_RENAME_CHANNEL,
+@@ -114,3 +116,13 @@ export const applyWorkspacePreset = makeIpcMethod({
+     return yield* desktopWindow.applyWorkspacePreset(event?.sender.id ?? null, input);
+   }),
+ });
++
++export const applySyncedWorkspacePresets = makeIpcMethod({
++  channel: WORKSPACE_PRESETS_APPLY_SYNCED_CHANNEL,
++  payload: ApplySyncedWorkspacePresetsInputSchema,
++  result: WorkspacePresetsStateSchema,
++  handler: Effect.fn("desktop.ipc.workspacePresets.applySynced")(function* (input) {
++    const desktopWindow = yield* DesktopWindow.DesktopWindow;
++    return yield* desktopWindow.applySyncedWorkspacePresets(input);
++  }),
++});
+diff --git a/apps/desktop/src/preload.ts b/apps/desktop/src/preload.ts
+index dd7aae056c6d5f4efe93b72fee03f127948033e3..976ba8432874b48713edca05bbc45ae1e12b185c 100644
+--- a/apps/desktop/src/preload.ts
++++ b/apps/desktop/src/preload.ts
+@@ -243,6 +243,8 @@ contextBridge.exposeInMainWorld("desktopBridge", {
+     rename: (input) => ipcRenderer.invoke(IpcChannels.WORKSPACE_PRESETS_RENAME_CHANNEL, input),
+     delete: (input) => ipcRenderer.invoke(IpcChannels.WORKSPACE_PRESETS_DELETE_CHANNEL, input),
+     apply: (input) => ipcRenderer.invoke(IpcChannels.WORKSPACE_PRESETS_APPLY_CHANNEL, input),
++    applySynced: (input) =>
++      ipcRenderer.invoke(IpcChannels.WORKSPACE_PRESETS_APPLY_SYNCED_CHANNEL, input),
+   },
+   isSecondaryWindow: process.argv.includes(SECONDARY_WINDOW_ARGUMENT),
+   getPrimaryPasteEnabled: () => primaryPasteEnabled,
+diff --git a/apps/desktop/src/settings/DesktopAppSettings.test.ts b/apps/desktop/src/settings/DesktopAppSettings.test.ts
+index 7fd704737417ae75273574ea4199ee5b185d8e69..9e093064e138a715c50c7f322faf515e44966b4e 100644
+--- a/apps/desktop/src/settings/DesktopAppSettings.test.ts
++++ b/apps/desktop/src/settings/DesktopAppSettings.test.ts
+@@ -588,6 +588,9 @@ describe("DesktopSettings", () => {
+             filter: windowFilter,
+           },
+           secondaryWindows: threadWindows,
++          order: 3,
++          mobileWidgetSlot: "2" as const,
++          pinToMobileQuickActions: true,
+         };
+         const updated = yield* settings.updateWorkspacePresetsState(() => ({
+           presets: [preset],
+@@ -599,6 +602,15 @@ describe("DesktopSettings", () => {
+           activePresetId: preset.id,
+         }));
+         assert.isFalse(duplicate.changed);
++        const unpinned = yield* settings.updateWorkspacePresetsState(() => ({
++          presets: [{ ...preset, pinToMobileQuickActions: false }],
++          activePresetId: preset.id,
++        }));
++        assert.isTrue(unpinned.changed);
++        yield* settings.updateWorkspacePresetsState(() => ({
++          presets: [preset],
++          activePresetId: preset.id,
++        }));
+ 
+         const reloaded = yield* settings.load;
+         assert.deepEqual(reloaded.threadWindows, threadWindows);
+diff --git a/apps/desktop/src/settings/DesktopAppSettings.ts b/apps/desktop/src/settings/DesktopAppSettings.ts
+index 0338114f6015c6ce8df0edb8f7e3a91e77a93a1b..172d57ca88b26071c72e057b8317ef89795b95fa 100644
+--- a/apps/desktop/src/settings/DesktopAppSettings.ts
++++ b/apps/desktop/src/settings/DesktopAppSettings.ts
+@@ -4,6 +4,7 @@ import {
+   type DesktopServerExposureMode,
+   type DesktopUpdateChannel,
+   type SidebarFilterPreset,
++  SyncedWorkspacePresetMobileWidgetSlot,
+   type WorkspacePreset,
+   type WorkspaceWindowPreset,
+ } from "@t3tools/contracts";
+@@ -450,9 +451,22 @@ function normalizeWorkspacePreset(value: unknown): WorkspacePreset | null {
+     includeWindowLayout: candidate.includeWindowLayout === true,
+     mainWindow,
+     secondaryWindows,
++    ...(typeof candidate.order === "number" &&
++    Number.isInteger(candidate.order) &&
++    candidate.order >= 0
++      ? { order: candidate.order }
++      : {}),
++    ...(isMobileWidgetSlot(candidate.mobileWidgetSlot)
++      ? { mobileWidgetSlot: candidate.mobileWidgetSlot }
++      : {}),
++    ...(typeof candidate.pinToMobileQuickActions === "boolean"
++      ? { pinToMobileQuickActions: candidate.pinToMobileQuickActions }
++      : {}),
+   };
+ }
+ 
++const isMobileWidgetSlot = Schema.is(SyncedWorkspacePresetMobileWidgetSlot);
++
+ function normalizeWorkspacePresets(value: unknown): readonly WorkspacePreset[] {
+   if (!Array.isArray(value)) return [];
+   const seenIds = new Set<string>();
+@@ -507,6 +521,9 @@ function workspacePresetsEqual(
+       a.name !== b.name ||
+       a.updatedAt !== b.updatedAt ||
+       a.includeWindowLayout !== b.includeWindowLayout ||
++      a.order !== b.order ||
++      a.mobileWidgetSlot !== b.mobileWidgetSlot ||
++      a.pinToMobileQuickActions !== b.pinToMobileQuickActions ||
+       !workspaceWindowPresetsEqual(a.mainWindow, b.mainWindow) ||
+       a.secondaryWindows.length !== b.secondaryWindows.length ||
+       !a.secondaryWindows.every((win, winIndex) => {
+diff --git a/apps/desktop/src/window/DesktopApplicationMenu.test.ts b/apps/desktop/src/window/DesktopApplicationMenu.test.ts
+index 5e859f19efd45f02e954c8870c446db86ab3fea4..5d8df9c5c3a1277468e2f6cc27a25a2eb849b072 100644
+--- a/apps/desktop/src/window/DesktopApplicationMenu.test.ts
++++ b/apps/desktop/src/window/DesktopApplicationMenu.test.ts
+@@ -117,6 +117,7 @@ const layerDesktopWindow = (selectedAction: Deferred.Deferred<string>) =>
+     saveWorkspacePreset: () => Effect.die("unexpected saveWorkspacePreset"),
+     updateWorkspacePreset: () => Effect.die("unexpected updateWorkspacePreset"),
+     renameWorkspacePreset: () => Effect.die("unexpected renameWorkspacePreset"),
++    applySyncedWorkspacePresets: () => Effect.die("unexpected applySyncedWorkspacePresets"),
+     deleteWorkspacePreset: () => Effect.die("unexpected deleteWorkspacePreset"),
+     applyWorkspacePreset: () => Effect.die("unexpected applyWorkspacePreset"),
+     onWorkspacePresetsChange: () => () => undefined,
+@@ -493,6 +494,8 @@ describe("DesktopApplicationMenu", () => {
+                 saveWorkspacePreset: () => Effect.die("unexpected saveWorkspacePreset"),
+                 updateWorkspacePreset: () => Effect.die("unexpected updateWorkspacePreset"),
+                 renameWorkspacePreset: () => Effect.die("unexpected renameWorkspacePreset"),
++                applySyncedWorkspacePresets: () =>
++                  Effect.die("unexpected applySyncedWorkspacePresets"),
+                 deleteWorkspacePreset: () => Effect.die("unexpected deleteWorkspacePreset"),
+                 applyWorkspacePreset: (_senderId, input) =>
+                   Effect.sync(() => {
+diff --git a/apps/desktop/src/window/DesktopWindow.test.ts b/apps/desktop/src/window/DesktopWindow.test.ts
+index 5b3734ec6ab00171e29964b389663e9ec7222020..f6f4520f09e9142475d264d4d52ab9915c43bfc3 100644
+--- a/apps/desktop/src/window/DesktopWindow.test.ts
++++ b/apps/desktop/src/window/DesktopWindow.test.ts
+@@ -2790,11 +2790,84 @@ describe("DesktopWindow", () => {
+           });
+           assert.equal(renamed.presets.find((p) => p.id === flowPresetId)?.name, "Renamed flow");
+ 
++          const syncedAt = "2999-01-01T00:00:00.000Z";
++          const synced = yield* desktopWindow.applySyncedWorkspacePresets({
++            presets: [
++              {
++                id: flowPresetId,
++                name: "Synced flow",
++                updatedAt: syncedAt,
++                order: 5,
++                ...mainFilter,
++                mobileWidgetSlot: "2",
++                pinToMobileQuickActions: true,
++              },
++              {
++                id: "preset-from-phone",
++                name: "From phone",
++                updatedAt: syncedAt,
++                order: 6,
++                ...mainFilter,
++                mobileWidgetSlot: "auto",
++                pinToMobileQuickActions: false,
++              },
++            ],
++          });
++          const syncedFlow = synced.presets.find((p) => p.id === flowPresetId);
++          const renamedFlow = renamed.presets.find((p) => p.id === flowPresetId);
++          assert.equal(syncedFlow?.name, "Synced flow");
++          assert.equal(syncedFlow?.mobileWidgetSlot, "2");
++          assert.deepEqual(syncedFlow?.secondaryWindows, renamedFlow?.secondaryWindows);
++          assert.isFalse(
++            synced.presets.find((p) => p.id === "preset-from-phone")?.includeWindowLayout,
++          );
++
++          const settingsBeforeNoisySync = persistedSettings;
++          yield* desktopWindow.applySyncedWorkspacePresets({
++            presets: [
++              {
++                id: "preset-from-phone",
++                name: "From phone",
++                updatedAt: syncedAt,
++                order: 6,
++                ...mainFilter,
++                projectExcludeKeys: ["proj-x", "", "proj-y", "proj-x"],
++                mobileWidgetSlot: "auto",
++                pinToMobileQuickActions: false,
++              },
++            ],
++          });
++          assert.strictEqual(persistedSettings, settingsBeforeNoisySync);
++
++          const renamedAfterSync = yield* desktopWindow.renameWorkspacePreset({
++            id: flowPresetId,
++            name: "Renamed again",
++          });
++          assert.equal(
++            renamedAfterSync.presets.find((p) => p.id === flowPresetId)?.updatedAt,
++            "2999-01-01T00:00:00.001Z",
++          );
++
++          const pinned = yield* desktopWindow.saveWorkspacePreset(10, {
++            name: "Pinned",
++            includeWindowLayout: false,
++            callerViewState: { sidebarOpen: true, filter: mainFilter },
++            mobileWidgetSlot: "2",
++            pinToMobileQuickActions: true,
++          });
++          const pinnedPreset = pinned.presets.find((p) => p.name === "Pinned");
++          assert.equal(pinnedPreset?.mobileWidgetSlot, "2");
++          assert.isTrue(pinnedPreset?.pinToMobileQuickActions);
++          assert.equal(pinnedPreset?.updatedAt, "2999-01-01T00:00:00.002Z");
++          const displacedFlow = pinned.presets.find((p) => p.id === flowPresetId);
++          assert.equal(displacedFlow?.mobileWidgetSlot, "auto");
++          assert.equal(displacedFlow?.updatedAt, "2999-01-01T00:00:00.002Z");
++
+           const deleted = yield* desktopWindow.deleteWorkspacePreset({
+             id: singleWindowId,
+           });
+           assert.isFalse(deleted.presets.some((p) => p.id === singleWindowId));
+-          assert.equal(persistedSettings.workspacePresets.length, 2);
++          assert.equal(persistedSettings.workspacePresets.length, 4);
+         }).pipe(Effect.provide(layer));
+       }),
+   );
+diff --git a/apps/desktop/src/window/DesktopWindow.ts b/apps/desktop/src/window/DesktopWindow.ts
+index b28d7d169dfadb91ae9c3fa7081bfead2f988941..c6f38e41bfca3e630cb1c20c7631000c56250800 100644
+--- a/apps/desktop/src/window/DesktopWindow.ts
++++ b/apps/desktop/src/window/DesktopWindow.ts
+@@ -15,6 +15,7 @@ import * as Electron from "electron";
+ import { msg } from "gt-i18n";
+ 
+ import {
++  type ApplySyncedWorkspacePresetsInput,
+   type ApplyWorkspacePresetInput,
+   type DatabaseMigrationProgress,
+   type DeleteWorkspacePresetInput,
+@@ -28,6 +29,12 @@ import {
+   type WorkspaceWindowPreset,
+   DEFAULT_CLIENT_SETTINGS,
+ } from "@t3tools/contracts";
++import {
++  applySyncedWorkspacePresetsToLocal,
++  assignMobileWidgetSlot,
++  nextSyncedWorkspacePresetTimestamp,
++  toSyncedWorkspacePresets,
++} from "@t3tools/client-runtime/state/workspace-presets-sync";
+ 
+ import * as DesktopAssets from "../app/DesktopAssets.ts";
+ import * as DesktopClerk from "../app/DesktopClerk.ts";
+@@ -189,6 +196,9 @@ export class DesktopWindow extends Context.Service<
+     readonly deleteWorkspacePreset: (
+       input: DeleteWorkspacePresetInput,
+     ) => Effect.Effect<WorkspacePresetsState, DesktopAppSettings.DesktopSettingsWriteError>;
++    readonly applySyncedWorkspacePresets: (
++      input: ApplySyncedWorkspacePresetsInput,
++    ) => Effect.Effect<WorkspacePresetsState, DesktopAppSettings.DesktopSettingsWriteError>;
+     readonly applyWorkspacePreset: (
+       senderId: number | null,
+       input: ApplyWorkspacePresetInput,
+@@ -1859,14 +1869,8 @@ export const make = Effect.gen(function* () {
+     ) {
+       return yield* getWorkspacePresetsState;
+     }
+-    const newPreset: WorkspacePreset = {
+-      id: yield* secureRandom.uuidV4(),
+-      name,
+-      updatedAt: DateTime.formatIso(yield* DateTime.now),
+-      includeWindowLayout: input.includeWindowLayout,
+-      mainWindow,
+-      secondaryWindows: presetSecondaryWindows,
+-    };
++    const id = yield* secureRandom.uuidV4();
++    const nowIso = DateTime.formatIso(yield* DateTime.now);
+     let saved = false;
+     yield* desktopSettings.updateWorkspacePresetsState((current) => {
+       if (current.presets.length >= MAX_WORKSPACE_PRESETS) {
+@@ -1874,12 +1878,38 @@ export const make = Effect.gen(function* () {
+         return current;
+       }
+       saved = true;
++      const updatedAt = nextSyncedWorkspacePresetTimestamp(
++        nowIso,
++        toSyncedWorkspacePresets(current.presets),
++      );
++      const order = current.presets.reduce(
++        (highest, preset, index) => Math.max(highest, (preset.order ?? index) + 1),
++        0,
++      );
++      const newPreset: WorkspacePreset = {
++        id,
++        name,
++        updatedAt,
++        includeWindowLayout: input.includeWindowLayout,
++        mainWindow,
++        secondaryWindows: presetSecondaryWindows,
++        order,
++        ...(input.mobileWidgetSlot === undefined
++          ? {}
++          : { mobileWidgetSlot: input.mobileWidgetSlot }),
++        ...(input.pinToMobileQuickActions === undefined
++          ? {}
++          : { pinToMobileQuickActions: input.pinToMobileQuickActions }),
++      };
++      const presets = [...current.presets, newPreset];
++      const slot = input.mobileWidgetSlot ?? "auto";
+       return {
+-        presets: [...current.presets, newPreset],
++        presets:
++          slot === "auto" || slot === "hidden"
++            ? presets
++            : assignMobileWidgetSlot(presets, id, slot, updatedAt),
+         activePresetId:
+-          callerRole === "secondary" && !input.includeWindowLayout
+-            ? current.activePresetId
+-            : newPreset.id,
++          callerRole === "secondary" && !input.includeWindowLayout ? current.activePresetId : id,
+       };
+     });
+     return saved ? yield* notifyWorkspacePresetsState : yield* getWorkspacePresetsState;
+@@ -1904,7 +1934,7 @@ export const make = Effect.gen(function* () {
+     ) {
+       return yield* getWorkspacePresetsState;
+     }
+-    const updatedAt = DateTime.formatIso(yield* DateTime.now);
++    const nowIso = DateTime.formatIso(yield* DateTime.now);
+     let changed = false;
+     yield* desktopSettings.updateWorkspacePresetsState((current) => {
+       const currentTarget = current.presets.find((preset) => preset.id === input.id);
+@@ -1913,6 +1943,10 @@ export const make = Effect.gen(function* () {
+         return current;
+       }
+       changed = true;
++      const updatedAt = nextSyncedWorkspacePresetTimestamp(
++        nowIso,
++        toSyncedWorkspacePresets(current.presets),
++      );
+       const resolvedLayout = input.includeWindowLayout ?? currentTarget.includeWindowLayout;
+       const updatedPreset: WorkspacePreset = {
+         ...currentTarget,
+@@ -1939,7 +1973,7 @@ export const make = Effect.gen(function* () {
+     if (name === null) {
+       return yield* getWorkspacePresetsState;
+     }
+-    const updatedAt = DateTime.formatIso(yield* DateTime.now);
++    const nowIso = DateTime.formatIso(yield* DateTime.now);
+     let changed = false;
+     yield* desktopSettings.updateWorkspacePresetsState((current) => {
+       if (!current.presets.some((preset) => preset.id === input.id)) {
+@@ -1947,6 +1981,10 @@ export const make = Effect.gen(function* () {
+         return current;
+       }
+       changed = true;
++      const updatedAt = nextSyncedWorkspacePresetTimestamp(
++        nowIso,
++        toSyncedWorkspacePresets(current.presets),
++      );
+       return {
+         presets: current.presets.map((preset) =>
+           preset.id === input.id ? { ...preset, name, updatedAt } : preset,
+@@ -1975,6 +2013,21 @@ export const make = Effect.gen(function* () {
+     return changed ? yield* notifyWorkspacePresetsState : yield* getWorkspacePresetsState;
+   });
+ 
++  const applySyncedWorkspacePresets = Effect.fn("DesktopWindow.applySyncedWorkspacePresets")(
++    function* (input: ApplySyncedWorkspacePresetsInput) {
++      const { changed } = yield* desktopSettings.updateWorkspacePresetsState((current) => {
++        const presets = applySyncedWorkspacePresetsToLocal(current.presets, input.presets);
++        return {
++          presets,
++          activePresetId: presets.some((preset) => preset.id === current.activePresetId)
++            ? current.activePresetId
++            : null,
++        };
++      });
++      return changed ? yield* notifyWorkspacePresetsState : yield* getWorkspacePresetsState;
++    },
++  );
++
+   const applyWorkspacePreset = Effect.fn("DesktopWindow.applyWorkspacePreset")(function* (
+     senderId: number | null,
+     input: ApplyWorkspacePresetInput,
+@@ -2434,6 +2487,7 @@ export const make = Effect.gen(function* () {
+     updateWorkspacePreset,
+     renameWorkspacePreset,
+     deleteWorkspacePreset,
++    applySyncedWorkspacePresets,
+     applyWorkspacePreset,
+     onWorkspacePresetsChange: (listener) => {
+       workspacePresetsListeners.add(listener);
+diff --git a/apps/web/src/appInit.tsx b/apps/web/src/appInit.tsx
+index 39db610b355d9aee136c33218f75d32d1ad5ad2a..fab4aff3400b27bab8a3dc1cb4043c721b58bffb 100644
+--- a/apps/web/src/appInit.tsx
++++ b/apps/web/src/appInit.tsx
+@@ -72,6 +72,7 @@ import { registerOpenFavoriteEditorCommand } from "./components/chat/OpenInPicke
+ import { environmentThreadShells, threadEnvironment } from "./state/threads";
+ import { resolveActiveThreadRouteRef, resolveThreadRouteTarget } from "./threadRoutes";
+ import { startWorkspacePresetsSync } from "./workspacePresetsStore";
++import { startWorkspacePresetsServerSync } from "./workspacePresetsServerSync";
+ 
+ /** Writes appearance settings onto the document, touching only the groups that changed. */
+ function startClientAppearance(): void {
+@@ -330,6 +331,7 @@ export function startAppServices(): AppRouter {
+   startWorkspacePresetsSync();
+ 
+   if (!isSecondaryWindow) {
++    startWorkspacePresetsServerSync();
+     startAgentOpenedPreviews();
+     if (isElectron) startElectronBrowserHost();
+     startPreviewTitleRecording();
+diff --git a/apps/web/src/components/WorkspacePresetDialog.tsx b/apps/web/src/components/WorkspacePresetDialog.tsx
+index fd0eb8417a8ce382c62aeee16bb25ad0d9f68993..1bcb8c0ebfe8288f617b021c4a5771f545defb04 100644
+--- a/apps/web/src/components/WorkspacePresetDialog.tsx
++++ b/apps/web/src/components/WorkspacePresetDialog.tsx
+@@ -1,3 +1,5 @@
++import { SyncedWorkspacePresetMobileWidgetSlot, type WorkspacePreset } from "@t3tools/contracts";
++import * as Schema from "effect/Schema";
+ import { T, useGT, useMessages } from "gt-react";
+ import { useEffect, useId, useState } from "react";
+ import { create } from "zustand";
+@@ -23,11 +25,20 @@ import {
+ } from "./ui/dialog";
+ import { Input } from "./ui/input";
+ import { Label } from "./ui/label";
++import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "./ui/select";
+ import { stackedThreadToast, toastManager } from "./ui/toast";
+ 
++type EditablePreset = Pick<
++  WorkspacePreset,
++  "id" | "name" | "mobileWidgetSlot" | "pinToMobileQuickActions"
++>;
++
+ type WorkspacePresetDialogRequest =
+   | { readonly kind: "save" }
+-  | { readonly kind: "rename"; readonly id: string; readonly name: string };
++  | { readonly kind: "edit"; readonly preset: EditablePreset };
++
++const isMobileWidgetSlot = Schema.is(SyncedWorkspacePresetMobileWidgetSlot);
++const NUMBERED_WIDGET_SLOTS = ["1", "2", "3", "4", "5", "6"] as const;
+ 
+ const usePresetDialogStore = create<{
+   readonly request: WorkspacePresetDialogRequest | null;
+@@ -44,12 +55,9 @@ export function openSaveWorkspacePresetDialog(): void {
+   }));
+ }
+ 
+-export function openRenameWorkspacePresetDialog(preset: {
+-  readonly id: string;
+-  readonly name: string;
+-}): void {
++export function openEditWorkspacePresetDialog(preset: EditablePreset): void {
+   usePresetDialogStore.setState((state) => ({
+-    request: { kind: "rename", id: preset.id, name: preset.name },
++    request: { kind: "edit", preset },
+     session: state.session + 1,
+   }));
+ }
+@@ -70,8 +78,15 @@ function WorkspacePresetDialog({ request }: { readonly request: WorkspacePresetD
+   const gt = useGT();
+   const messages = useMessages();
+   const id = useId();
+-  const [name, setName] = useState(request.kind === "rename" ? request.name : "");
++  const editing = request.kind === "edit" ? request.preset : null;
++  const [name, setName] = useState(editing?.name ?? "");
+   const [includeWindowLayout, setIncludeWindowLayout] = useState(isElectron);
++  const [mobileWidgetSlot, setMobileWidgetSlot] = useState<SyncedWorkspacePresetMobileWidgetSlot>(
++    editing?.mobileWidgetSlot ?? "auto",
++  );
++  const [pinToMobileQuickActions, setPinToMobileQuickActions] = useState(
++    editing?.pinToMobileQuickActions ?? false,
++  );
+   const [error, setError] = useState<string | null>(null);
+   const [submitting, setSubmitting] = useState(false);
+ 
+@@ -95,7 +110,18 @@ function WorkspacePresetDialog({ request }: { readonly request: WorkspacePresetD
+     },
+   );
+ 
+-  const isSave = request.kind === "save";
++  const isSave = editing === null;
++  const tile = (slot: string) => gt`Tile ${{ slot }}`;
++  const widgetSlotItems: Record<SyncedWorkspacePresetMobileWidgetSlot, string> = {
++    auto: gt`Auto`,
++    "1": tile("1"),
++    "2": tile("2"),
++    "3": tile("3"),
++    "4": tile("4"),
++    "5": tile("5"),
++    "6": tile("6"),
++    hidden: gt`Hidden`,
++  };
+ 
+   return (
+     <Dialog
+@@ -130,8 +156,14 @@ function WorkspacePresetDialog({ request }: { readonly request: WorkspacePresetD
+               ? useWorkspacePresetsStore.getState().savePreset({
+                   name: normalized,
+                   includeWindowLayout: isElectron && includeWindowLayout,
++                  mobileWidgetSlot,
++                  pinToMobileQuickActions,
+                 })
+-              : useWorkspacePresetsStore.getState().renamePreset(request.id, normalized);
++              : useWorkspacePresetsStore.getState().editPreset(editing.id, {
++                  name: normalized,
++                  mobileWidgetSlot,
++                  pinToMobileQuickActions,
++                });
+             void action.then(
+               (result) => {
+                 if (result === null) {
+@@ -141,7 +173,7 @@ function WorkspacePresetDialog({ request }: { readonly request: WorkspacePresetD
+                       ? useWorkspacePresetsStore.getState().presets.length >= MAX_WORKSPACE_PRESETS
+                         ? gt`Maximum of 50 workspace presets reached. Delete an existing preset first.`
+                         : gt`Could not save preset.`
+-                      : gt`Could not rename preset.`,
++                      : gt`Could not update preset.`,
+                   );
+                   return;
+                 }
+@@ -151,26 +183,26 @@ function WorkspacePresetDialog({ request }: { readonly request: WorkspacePresetD
+                     type: "success",
+                     title: isSave
+                       ? gt`Saved preset "${{ name: normalized }}"`
+-                      : gt`Renamed preset to "${{ name: normalized }}"`,
++                      : gt`Updated preset "${{ name: normalized }}"`,
+                   }),
+                 );
+               },
+               () => {
+                 setSubmitting(false);
+-                setError(isSave ? gt`Could not save preset.` : gt`Could not rename preset.`);
++                setError(isSave ? gt`Could not save preset.` : gt`Could not update preset.`);
+               },
+             );
+           }}
+         >
+           <DialogHeader>
+             <DialogTitle>
+-              {isSave ? <T>Save workspace preset</T> : <T>Rename workspace preset</T>}
++              {isSave ? <T>Save workspace preset</T> : <T>Edit workspace preset</T>}
+             </DialogTitle>
+             <DialogDescription>
+               {isSave ? (
+                 <T>Save the current sidebar filters and optionally your open windows.</T>
+               ) : (
+-                <T>Choose a new name for this workspace preset.</T>
++                <T>Change the name and how this preset appears on iOS.</T>
+               )}
+             </DialogDescription>
+           </DialogHeader>
+@@ -218,6 +250,50 @@ function WorkspacePresetDialog({ request }: { readonly request: WorkspacePresetD
+ 
+               {isSave ? <p className="text-muted-foreground text-xs">{summary}</p> : null}
+ 
++              <div className="flex flex-col gap-3">
++                <p className="font-medium text-sm">
++                  <T>Mobile (iOS)</T>
++                </p>
++                <div className="flex flex-col gap-2">
++                  <Label htmlFor={`${id}-widget-slot`}>
++                    <T>iOS Widget</T>
++                  </Label>
++                  <Select
++                    value={mobileWidgetSlot}
++                    items={widgetSlotItems}
++                    disabled={submitting}
++                    onValueChange={(value) => {
++                      if (isMobileWidgetSlot(value)) setMobileWidgetSlot(value);
++                    }}
++                  >
++                    <SelectTrigger id={`${id}-widget-slot`}>
++                      <SelectValue />
++                    </SelectTrigger>
++                    <SelectPopup>
++                      <SelectItem value="auto">
++                        <T>Auto</T>
++                      </SelectItem>
++                      {NUMBERED_WIDGET_SLOTS.map((slot) => (
++                        <SelectItem key={slot} value={slot}>
++                          {widgetSlotItems[slot]}
++                        </SelectItem>
++                      ))}
++                      <SelectItem value="hidden">
++                        <T>Hidden</T>
++                      </SelectItem>
++                    </SelectPopup>
++                  </Select>
++                </div>
++                <label className="flex cursor-pointer items-center gap-2.5 text-sm">
++                  <Checkbox
++                    checked={pinToMobileQuickActions}
++                    disabled={submitting}
++                    onCheckedChange={(checked) => setPinToMobileQuickActions(checked === true)}
++                  />
++                  <T>Pin to iOS Quick Actions</T>
++                </label>
++              </div>
++
+               {error ? <p className="text-destructive-foreground text-sm">{error}</p> : null}
+             </div>
+           </DialogPanel>
+diff --git a/apps/web/src/components/sidebar/SidebarPresetRow.browser.test.tsx b/apps/web/src/components/sidebar/SidebarPresetRow.browser.test.tsx
+index 7890e7b8c2c04335b207030ee2d80be94587bf66..2f9556a92401a755e27e56d5353c5078b549af29 100644
+--- a/apps/web/src/components/sidebar/SidebarPresetRow.browser.test.tsx
++++ b/apps/web/src/components/sidebar/SidebarPresetRow.browser.test.tsx
+@@ -73,11 +73,11 @@ function checkedPresetMenuItemText(): string | null {
+   );
+ }
+ 
+-function Harness() {
++function Harness({ sidebarOpen = true }: { readonly sidebarOpen?: boolean }) {
+   return (
+     <ToastProvider>
+       <AnchoredToastProvider>
+-        <SidebarProvider>
++        <SidebarProvider defaultOpen={sidebarOpen}>
+           <div style={{ width: 220 }}>
+             <SidebarPresetRow />
+           </div>
+@@ -124,6 +124,19 @@ it("unselects the preset on filter drift but keeps its quick update", async () =
+     .toBeVisible();
+ });
+ 
++it("keeps the preset name when only the sidebar state drifted", async () => {
++  setup();
++  await using screen = await render(<Harness sidebarOpen={false} />);
++
++  const trigger = screen.getByRole("button", {
++    name: "Workspace preset: Deep work (modified from Deep work)",
++  });
++  await expect.element(trigger).toBeVisible();
++  await userEvent.click(trigger);
++  await expect.element(page.getByRole("menuitem", { name: 'Update "Deep work"' })).toBeVisible();
++  expect(checkedPresetMenuItemText()).toContain("Deep work");
++});
++
+ it("saves a new preset from the Save current as preset dialog", async () => {
+   setup({ presets: [], activePresetId: null });
+   await using screen = await render(<Harness />);
+@@ -142,7 +155,7 @@ it("saves a new preset from the Save current as preset dialog", async () => {
+   ]);
+ });
+ 
+-it("renames and deletes a preset through Manage presets", async () => {
++it("edits and deletes a preset through Manage presets", async () => {
+   setup();
+   await using screen = await render(<Harness />);
+ 
+@@ -150,23 +163,28 @@ it("renames and deletes a preset through Manage presets", async () => {
+   await userEvent.hover(page.getByRole("menuitem", { name: "Manage presets" }));
+   await expect.element(page.getByRole("menuitem", { name: "All clear" }).last()).toBeVisible();
+   await userEvent.hover(page.getByRole("menuitem", { name: "All clear" }).last());
+-  await expect.element(page.getByRole("menuitem", { name: "Rename…" })).toBeVisible();
+-  await userEvent.click(page.getByRole("menuitem", { name: "Rename…" }));
++  await expect.element(page.getByRole("menuitem", { name: "Edit preset…" })).toBeVisible();
++  await userEvent.click(page.getByRole("menuitem", { name: "Edit preset…" }));
+ 
+   const nameInput = page.getByLabelText("Preset name");
+   await expect.element(nameInput).toHaveValue("All clear");
+   await userEvent.clear(nameInput);
+   await userEvent.type(nameInput, "Clean slate");
++  await userEvent.click(page.getByRole("checkbox", { name: "Pin to iOS Quick Actions" }));
+   await userEvent.click(page.getByRole("button", { name: "Save", exact: true }));
+ 
+   await vi.waitFor(() => {
+-    expect(useWorkspacePresetsStore.getState().presets.map((p) => p.name)).toContain("Clean slate");
++    expect(
++      useWorkspacePresetsStore.getState().presets.find((p) => p.name === "Clean slate"),
++    ).toMatchObject({ mobileWidgetSlot: "auto", pinToMobileQuickActions: true });
+   });
+ 
+   await userEvent.click(screen.getByRole("button", { name: /Deep work/ }));
+   await userEvent.hover(page.getByRole("menuitem", { name: "Manage presets" }));
+-  await expect.element(page.getByRole("menuitem", { name: "Clean slate" }).last()).toBeVisible();
+-  await userEvent.hover(page.getByRole("menuitem", { name: "Clean slate" }).last());
++  await expect
++    .element(page.getByRole("menuitem", { name: "Clean slate Quick Action" }).last())
++    .toBeVisible();
++  await userEvent.hover(page.getByRole("menuitem", { name: "Clean slate Quick Action" }).last());
+   await expect.element(page.getByRole("menuitem", { name: "Delete" })).toBeVisible();
+   await userEvent.click(page.getByRole("menuitem", { name: "Delete" }));
+ 
+@@ -177,8 +195,10 @@ it("renames and deletes a preset through Manage presets", async () => {
+ 
+   await userEvent.click(screen.getByRole("button", { name: /Deep work/ }));
+   await userEvent.hover(page.getByRole("menuitem", { name: "Manage presets" }));
+-  await expect.element(page.getByRole("menuitem", { name: "Clean slate" }).last()).toBeVisible();
+-  await userEvent.hover(page.getByRole("menuitem", { name: "Clean slate" }).last());
++  await expect
++    .element(page.getByRole("menuitem", { name: "Clean slate Quick Action" }).last())
++    .toBeVisible();
++  await userEvent.hover(page.getByRole("menuitem", { name: "Clean slate Quick Action" }).last());
+   await expect.element(page.getByRole("menuitem", { name: "Delete" })).toBeVisible();
+   await userEvent.click(page.getByRole("menuitem", { name: "Delete" }));
+ 
+diff --git a/apps/web/src/components/sidebar/SidebarPresetRow.tsx b/apps/web/src/components/sidebar/SidebarPresetRow.tsx
+index 4c0035d89ddaf9cd7c0558ccf6adc30c311c821d..99f53073a019b049d1f4b55629c26a28a81727f0 100644
+--- a/apps/web/src/components/sidebar/SidebarPresetRow.tsx
++++ b/apps/web/src/components/sidebar/SidebarPresetRow.tsx
+@@ -15,7 +15,9 @@ import { requestConfirmDialog } from "../../confirmDialog";
+ import { isElectron, isSecondaryWindow } from "../../env";
+ import { useUiStateStore } from "../../uiStateStore";
+ import {
++  formatWorkspacePresetMobileDetail,
+   formatWorkspacePresetSummary,
++  isWorkspacePresetFilterModified,
+   isWorkspacePresetModified,
+   useWorkspacePresetsStore,
+ } from "../../workspacePresetsStore";
+@@ -35,7 +37,7 @@ import { useSidebar } from "../ui/sidebar";
+ import { stackedThreadToast, toastManager } from "../ui/toast";
+ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+ import {
+-  openRenameWorkspacePresetDialog,
++  openEditWorkspacePresetDialog,
+   openSaveWorkspacePresetDialog,
+ } from "../WorkspacePresetDialog";
+ import "./SidebarPresetRow.css";
+@@ -71,13 +73,18 @@ export function SidebarPresetRow() {
+     currentSidebarOpen: sidebarOpen,
+     isSecondaryWindow,
+   });
++  const filterModified = isWorkspacePresetFilterModified({
++    activePreset,
++    currentFilter,
++    isSecondaryWindow,
++  });
+   const hasActiveFilters =
+     environmentScopeKeys.length > 0 ||
+     (projectFilterMode === "include" ? projectScopeKeys.length > 0 : projectExcludeKeys.length > 0);
+-  const matchedPreset = modified ? null : activePreset;
++  const matchedPreset = filterModified ? null : activePreset;
+   const label = matchedPreset
+     ? matchedPreset.name
+-    : modified && hasActiveFilters
++    : filterModified && hasActiveFilters
+       ? gt({ context: "sidebar filters that match no saved workspace preset" })`Custom`
+       : gt`Workspace presets`;
+   const modifiedFromName = modified && activePreset ? activePreset.name : null;
+@@ -167,7 +174,14 @@ export function SidebarPresetRow() {
+             <ChevronDownIcon className="size-3.5 shrink-0" />
+           </TooltipTrigger>
+           <TooltipPopup side="bottom">
+-            {matchedPreset ? (
++            {modifiedFromName !== null ? (
++              <span className="flex flex-col gap-0.5">
++                <span>{label}</span>
++                <span className="text-muted-foreground text-xs">
++                  {gt`Modified from "${{ name: modifiedFromName }}"`}
++                </span>
++              </span>
++            ) : matchedPreset ? (
+               <span className="flex flex-col gap-0.5">
+                 <span>{matchedPreset.name}</span>
+                 <span className="text-muted-foreground text-xs">
+@@ -178,13 +192,6 @@ export function SidebarPresetRow() {
+                   })}
+                 </span>
+               </span>
+-            ) : modifiedFromName !== null ? (
+-              <span className="flex flex-col gap-0.5">
+-                <span>{label}</span>
+-                <span className="text-muted-foreground text-xs">
+-                  {gt`Modified from "${{ name: modifiedFromName }}"`}
+-                </span>
+-              </span>
+             ) : (
+               gt`Workspace presets`
+             )}
+@@ -252,6 +259,9 @@ export function SidebarPresetRow() {
+                   <MenuSub key={preset.id}>
+                     <MenuSubTrigger>
+                       <MenuItemLabel>{preset.name}</MenuItemLabel>
++                      <MenuItemDetail>
++                        {formatWorkspacePresetMobileDetail(preset, messages)}
++                      </MenuItemDetail>
+                     </MenuSubTrigger>
+                     <MenuSubPopup>
+                       <MenuItem onClick={() => void handleApply(preset.id)}>
+@@ -279,12 +289,12 @@ export function SidebarPresetRow() {
+                       <MenuItem
+                         onClick={() => {
+                           setOpen(false);
+-                          openRenameWorkspacePresetDialog(preset);
++                          openEditWorkspacePresetDialog(preset);
+                         }}
+                       >
+                         <PencilIcon />
+                         <MenuItemLabel>
+-                          <T>Rename…</T>
++                          <T>Edit preset…</T>
+                         </MenuItemLabel>
+                       </MenuItem>
+                       <MenuSeparator />
+diff --git a/apps/web/src/workspacePresetsServerSync.ts b/apps/web/src/workspacePresetsServerSync.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..d844ddd8faae0661eae1971a63b370233e660cb6
+--- /dev/null
++++ b/apps/web/src/workspacePresetsServerSync.ts
+@@ -0,0 +1,144 @@
++import {
++  AuthSettingsWriteScope,
++  type EnvironmentId,
++  type SyncedWorkspacePreset,
++  SyncedWorkspacePresets,
++} from "@t3tools/contracts";
++import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
++import {
++  applySyncedWorkspacePresetsToLocal,
++  reconcileSyncedWorkspacePresets,
++  syncedWorkspacePresetsEqual,
++  toSyncedWorkspacePresets,
++} from "@t3tools/client-runtime/state/workspace-presets-sync";
++import * as Equal from "effect/Equal";
++import * as Option from "effect/Option";
++import { AsyncResult, Atom } from "effect/reactivity";
++
++import { environmentCatalog } from "./connection/catalog";
++import { getLocalStorageItem, setLocalStorageItem } from "./hooks/useLocalStorage";
++import { appAtomRegistry } from "./rpc/atomRegistry";
++import { serverEnvironment } from "./state/server";
++import { environmentSession, sessionHasScope } from "./state/session";
++import { useWorkspacePresetsStore } from "./workspacePresetsStore";
++
++const LAST_SYNCED_KEY = "t3code:workspace-presets-synced:v1";
++
++interface PresetServer {
++  readonly environmentId: EnvironmentId;
++  /** Null while disconnected. */
++  readonly generation: number | null;
++  /** Null until the server's settings load. */
++  readonly presets: ReadonlyArray<SyncedWorkspacePreset> | null;
++  readonly canWriteSettings: boolean;
++}
++
++const presetServersAtom = Atom.make((get): ReadonlyArray<PresetServer> =>
++  [...get(environmentCatalog.catalogValueAtom).entries.keys()].map((environmentId) => ({
++    environmentId,
++    generation: Option.match(AsyncResult.value(get(environmentCatalog.stateAtom(environmentId))), {
++      onNone: () => null,
++      onSome: (connection) => (connection.phase === "connected" ? connection.generation : null),
++    }),
++    presets: get(serverEnvironment.settingsValueAtom(environmentId))?.workspacePresets ?? null,
++    canWriteSettings: sessionHasScope(
++      get(environmentSession.sessionStateAtom(environmentId)),
++      AuthSettingsWriteScope,
++    ),
++  })),
++).pipe(Atom.withEquality(Equal.equals), Atom.withLabel("web-workspace-preset-servers"));
++
++function readLastSynced(): ReadonlyArray<SyncedWorkspacePreset> {
++  try {
++    return getLocalStorageItem(LAST_SYNCED_KEY, SyncedWorkspacePresets) ?? [];
++  } catch {
++    return [];
++  }
++}
++
++function writeLastSynced(presets: ReadonlyArray<SyncedWorkspacePreset>): void {
++  try {
++    setLocalStorageItem(LAST_SYNCED_KEY, presets, SyncedWorkspacePresets);
++  } catch {}
++}
++
++// One push per connection and list: a server that drops the field must not be retried in a loop.
++const pushedLists = new Map<EnvironmentId, { generation: number; key: string }>();
++
++async function syncOnce(): Promise<void> {
++  const store = useWorkspacePresetsStore.getState();
++  if (!store.loaded) return;
++  const servers = appAtomRegistry.get(presetServersAtom);
++  const merged = reconcileSyncedWorkspacePresets({
++    previous: readLastSynced(),
++    local: toSyncedWorkspacePresets(store.presets),
++    servers: servers.flatMap((server) =>
++      server.generation !== null && server.canWriteSettings && server.presets !== null
++        ? [server.presets]
++        : [],
++    ),
++    nowIso: new Date().toISOString(),
++  });
++
++  const nextLocal = applySyncedWorkspacePresetsToLocal(store.presets, merged);
++  const localChanged =
++    nextLocal.length !== store.presets.length ||
++    nextLocal.some((preset, index) => preset !== store.presets[index]);
++  if (localChanged) {
++    try {
++      await store.applySyncedPresets(merged);
++    } catch {
++      return;
++    }
++  }
++  writeLastSynced(merged);
++
++  const key = JSON.stringify(merged);
++  for (const server of servers) {
++    const { environmentId, generation, presets, canWriteSettings } = server;
++    if (generation === null || presets === null || !canWriteSettings) continue;
++    if (syncedWorkspacePresetsEqual(presets, merged)) continue;
++    const pushed = pushedLists.get(environmentId);
++    if (pushed?.generation === generation && pushed.key === key) continue;
++    pushedLists.set(environmentId, { generation, key });
++    void runAtomCommand(
++      appAtomRegistry,
++      serverEnvironment.updateSettings,
++      { environmentId, input: { patch: { workspacePresets: merged } } },
++      { label: "sync workspace presets", reportFailure: false, reportDefect: false },
++    ).then((result) => {
++      if (result._tag === "Failure" && pushedLists.get(environmentId)?.key === key) {
++        pushedLists.delete(environmentId);
++      }
++    });
++  }
++}
++
++let running = false;
++let dirty = false;
++
++function scheduleSync(): void {
++  dirty = true;
++  if (running) return;
++  running = true;
++  queueMicrotask(async () => {
++    while (dirty) {
++      dirty = false;
++      await syncOnce();
++    }
++    running = false;
++  });
++}
++
++export function startWorkspacePresetsServerSync(): () => void {
++  const unsubscribes = [
++    appAtomRegistry.subscribe(presetServersAtom, scheduleSync),
++    useWorkspacePresetsStore.subscribe((state, previous) => {
++      if (state.presets !== previous.presets || state.loaded !== previous.loaded) scheduleSync();
++    }),
++  ];
++  scheduleSync();
++  return () => {
++    for (const unsubscribe of unsubscribes) unsubscribe();
++  };
++}
+diff --git a/apps/web/src/workspacePresetsStore.test.ts b/apps/web/src/workspacePresetsStore.test.ts
+index 9b9e4002b05bfac05745ccce65dfbe61b6f28a83..f9f8b128496c5991b396df75217d4cbae46c8518 100644
+--- a/apps/web/src/workspacePresetsStore.test.ts
++++ b/apps/web/src/workspacePresetsStore.test.ts
+@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
+ import { useThreadSelectionStore } from "./threadSelectionStore";
+ import { PERSISTED_STATE_KEY, useUiStateStore } from "./uiStateStore";
+ import {
++  isWorkspacePresetFilterModified,
+   isWorkspacePresetModified,
+   registerWorkspacePresetSidebarOpenBridge,
+   startWorkspacePresetsSync,
+@@ -60,7 +61,7 @@ describe("workspacePresetsStore", () => {
+     vi.unstubAllGlobals();
+   });
+ 
+-  it("saves, updates, renames, applies, and deletes presets in localStorage web mode", async () => {
++  it("saves, updates, edits, applies, and deletes presets in localStorage web mode", async () => {
+     let sidebarOpen = false;
+     const unregisterBridge = registerWorkspacePresetSidebarOpenBridge({
+       getOpen: () => sidebarOpen,
+@@ -107,21 +108,90 @@ describe("workspacePresetsStore", () => {
+       await useWorkspacePresetsStore.getState().updatePreset(preset.id);
+       expect(useWorkspacePresetsStore.getState().presets[0]?.mainWindow.sidebarOpen).toBe(true);
+ 
+-      await useWorkspacePresetsStore.getState().renamePreset(preset.id, "Evening");
+-      expect(useWorkspacePresetsStore.getState().presets[0]?.name).toBe("Evening");
++      const pinned = await useWorkspacePresetsStore.getState().savePreset({
++        name: "Pinned",
++        includeWindowLayout: false,
++        mobileWidgetSlot: "1",
++        pinToMobileQuickActions: true,
++      });
++      expect(pinned?.presets[1]).toMatchObject({
++        name: "Pinned",
++        order: 1,
++        mobileWidgetSlot: "1",
++        pinToMobileQuickActions: true,
++      });
++
++      await useWorkspacePresetsStore.getState().editPreset(preset.id, {
++        name: "Evening",
++        mobileWidgetSlot: "1",
++        pinToMobileQuickActions: false,
++      });
++      expect(
++        useWorkspacePresetsStore
++          .getState()
++          .presets.map((entry) => [entry.name, entry.mobileWidgetSlot ?? "auto"]),
++      ).toEqual([
++        ["Evening", "1"],
++        ["Pinned", "auto"],
++      ]);
++      expect(useWorkspacePresetsStore.getState().presets[0]?.mainWindow.sidebarOpen).toBe(true);
+ 
+       const persistedRaw = localStorageStub.getItem(WORKSPACE_PRESETS_STORAGE_KEY);
+       expect(persistedRaw).not.toBeNull();
+       expect(localStorageStub.getItem(PERSISTED_STATE_KEY)).toBeNull();
+ 
+       await useWorkspacePresetsStore.getState().deletePreset(preset.id);
+-      expect(useWorkspacePresetsStore.getState().presets).toHaveLength(0);
++      expect(useWorkspacePresetsStore.getState().presets).toHaveLength(1);
++      expect(useWorkspacePresetsStore.getState().activePresetId).toBe(pinned?.presets[1]?.id);
++
++      await useWorkspacePresetsStore.getState().deletePreset(pinned?.presets[1]?.id ?? "");
+       expect(useWorkspacePresetsStore.getState().activePresetId).toBeNull();
+     } finally {
+       unregisterBridge();
+     }
+   });
+ 
++  it("stamps web-mode edits after the newest synced version and moves a widget slot atomically", async () => {
++    const filter = {
++      environmentScopeKeys: [],
++      projectFilterMode: "include" as const,
++      projectScopeKeys: [],
++      projectExcludeKeys: [],
++    };
++    useWorkspacePresetsStore.setState({
++      presets: [
++        {
++          id: "from-phone",
++          name: "From phone",
++          updatedAt: "2999-01-01T00:00:00.000Z",
++          includeWindowLayout: false,
++          mainWindow: { route: null, bounds: null, isMaximized: false, sidebarOpen: true, filter },
++          secondaryWindows: [],
++          order: 0,
++          mobileWidgetSlot: "1",
++        },
++      ],
++    });
++
++    const saved = await useWorkspacePresetsStore.getState().savePreset({
++      name: "Pinned",
++      includeWindowLayout: false,
++      mobileWidgetSlot: "1",
++      pinToMobileQuickActions: true,
++    });
++    expect(
++      saved?.presets.map((entry) => [entry.name, entry.mobileWidgetSlot, entry.updatedAt]),
++    ).toEqual([
++      ["From phone", "auto", "2999-01-01T00:00:00.001Z"],
++      ["Pinned", "1", "2999-01-01T00:00:00.001Z"],
++    ]);
++
++    await useWorkspacePresetsStore.getState().updatePreset("from-phone");
++    expect(useWorkspacePresetsStore.getState().presets[0]?.updatedAt).toBe(
++      "2999-01-01T00:00:00.002Z",
++    );
++  });
++
+   it("detects preset modifications on main window and ignores secondary window drift", () => {
+     const filter = {
+       environmentScopeKeys: ["mac", "linux"],
+@@ -170,6 +240,22 @@ describe("workspacePresetsStore", () => {
+         isSecondaryWindow: true,
+       }),
+     ).toBe(false);
++
++    expect(
++      isWorkspacePresetModified({
++        activePreset: preset,
++        currentFilter: filter,
++        currentSidebarOpen: false,
++        isSecondaryWindow: false,
++      }),
++    ).toBe(true);
++    expect(
++      isWorkspacePresetFilterModified({
++        activePreset: preset,
++        currentFilter: filter,
++        isSecondaryWindow: false,
++      }),
++    ).toBe(false);
+   });
+ 
+   it("delegates to desktopBridge.workspacePresets and syncs on state changes", async () => {
+@@ -200,7 +286,10 @@ describe("workspacePresetsStore", () => {
+       openSecondaryWindowCount: 4,
+     };
+     const apply = vi.fn(async () => desktopState);
+-    const save = vi.fn(async () => desktopState);
++    const save = vi.fn(async (_input: unknown): Promise<WorkspacePresetsState> => ({
++      ...desktopState,
++      presets: [...desktopState.presets, { ...desktopState.presets[0]!, id: "desktop-2" }],
++    }));
+ 
+     vi.stubGlobal("window", {
+       localStorage: localStorageStub,
+@@ -238,11 +327,21 @@ describe("workspacePresetsStore", () => {
+     await useWorkspacePresetsStore.getState().applyPreset("desktop-1", { filtersOnly: true });
+     expect(apply).toHaveBeenCalledWith({ id: "desktop-1", filtersOnly: true });
+ 
+-    await useWorkspacePresetsStore.getState().savePreset({
++    const savedOnDesktop = await useWorkspacePresetsStore.getState().savePreset({
+       name: "New desktop preset",
+       includeWindowLayout: true,
++      mobileWidgetSlot: "3",
++      pinToMobileQuickActions: true,
+     });
+     expect(save).toHaveBeenCalledTimes(1);
++    expect(save).toHaveBeenCalledWith(
++      expect.objectContaining({
++        name: "New desktop preset",
++        mobileWidgetSlot: "3",
++        pinToMobileQuickActions: true,
++      }),
++    );
++    expect(savedOnDesktop?.presets.map((preset) => preset.id)).toEqual(["desktop-1", "desktop-2"]);
+ 
+     const pushed: WorkspacePresetsState = {
+       ...desktopState,
+diff --git a/apps/web/src/workspacePresetsStore.ts b/apps/web/src/workspacePresetsStore.ts
+index 95f840d18c06b68c599b2dc7f4d2dfd2b79ef7e6..d70f53c17ca24d5acb4b820a70510dbb7ca8a121 100644
+--- a/apps/web/src/workspacePresetsStore.ts
++++ b/apps/web/src/workspacePresetsStore.ts
+@@ -1,11 +1,21 @@
+-import type {
+-  DesktopWindowViewState,
+-  DesktopWorkspacePresetsBridge,
+-  SidebarFilterPreset,
+-  WorkspacePreset,
+-  WorkspacePresetsState,
+-  WorkspaceWindowPreset,
++import {
++  type DesktopWindowViewState,
++  type DesktopWorkspacePresetsBridge,
++  type SidebarFilterPreset,
++  type SyncedWorkspacePreset,
++  SyncedWorkspacePresetMobileWidgetSlot,
++  type WorkspacePreset,
++  type WorkspacePresetsState,
++  type WorkspaceWindowPreset,
+ } from "@t3tools/contracts";
++import {
++  applySyncedWorkspacePresetsToLocal,
++  assignMobileWidgetSlot,
++  nextSyncedWorkspacePresetTimestamp,
++  toSyncedWorkspacePresets,
++  upsertSyncedWorkspacePreset,
++} from "@t3tools/client-runtime/state/workspace-presets-sync";
++import * as Schema from "effect/Schema";
+ import { msg, part, plural } from "gt-react";
+ import { create } from "zustand";
+ 
+@@ -98,6 +108,8 @@ export function normalizeWorkspacePresetName(raw: unknown): string | null {
+   return trimmed;
+ }
+ 
++const isMobileWidgetSlot = Schema.is(SyncedWorkspacePresetMobileWidgetSlot);
++
+ function sanitizeStoredPresetsState(raw: unknown): {
+   readonly presets: readonly WorkspacePreset[];
+   readonly activePresetId: string | null;
+@@ -126,6 +138,15 @@ function sanitizeStoredPresetsState(raw: unknown): {
+       includeWindowLayout: false,
+       mainWindow: sanitizeWindowPreset(item.mainWindow),
+       secondaryWindows: [],
++      ...(typeof item.order === "number" && Number.isInteger(item.order) && item.order >= 0
++        ? { order: item.order }
++        : {}),
++      ...(isMobileWidgetSlot(item.mobileWidgetSlot)
++        ? { mobileWidgetSlot: item.mobileWidgetSlot }
++        : {}),
++      ...(typeof item.pinToMobileQuickActions === "boolean"
++        ? { pinToMobileQuickActions: item.pinToMobileQuickActions }
++        : {}),
+     });
+     if (presets.length >= MAX_WORKSPACE_PRESETS) break;
+   }
+@@ -181,27 +202,33 @@ function normalizedSetEqual(left: readonly string[], right: readonly string[]):
+   return true;
+ }
+ 
+-export function isWorkspacePresetModified(input: {
++export function isWorkspacePresetFilterModified(input: {
+   readonly activePreset: WorkspacePreset | null;
+   readonly currentFilter: SidebarFilterPreset;
+-  readonly currentSidebarOpen: boolean;
+   readonly isSecondaryWindow: boolean;
+ }): boolean {
+   if (input.activePreset === null || input.isSecondaryWindow) return false;
+-  const saved = input.activePreset.mainWindow;
+-  if (saved.sidebarOpen !== input.currentSidebarOpen) return true;
+-  if (saved.filter.projectFilterMode !== input.currentFilter.projectFilterMode) return true;
+-  if (
+-    !normalizedSetEqual(saved.filter.environmentScopeKeys, input.currentFilter.environmentScopeKeys)
+-  ) {
++  const saved = input.activePreset.mainWindow.filter;
++  if (saved.projectFilterMode !== input.currentFilter.projectFilterMode) return true;
++  if (!normalizedSetEqual(saved.environmentScopeKeys, input.currentFilter.environmentScopeKeys)) {
+     return true;
+   }
+-  if (!normalizedSetEqual(saved.filter.projectScopeKeys, input.currentFilter.projectScopeKeys)) {
++  if (!normalizedSetEqual(saved.projectScopeKeys, input.currentFilter.projectScopeKeys)) {
+     return true;
+   }
+-  return !normalizedSetEqual(
+-    saved.filter.projectExcludeKeys,
+-    input.currentFilter.projectExcludeKeys,
++  return !normalizedSetEqual(saved.projectExcludeKeys, input.currentFilter.projectExcludeKeys);
++}
++
++export function isWorkspacePresetModified(input: {
++  readonly activePreset: WorkspacePreset | null;
++  readonly currentFilter: SidebarFilterPreset;
++  readonly currentSidebarOpen: boolean;
++  readonly isSecondaryWindow: boolean;
++}): boolean {
++  if (input.activePreset === null || input.isSecondaryWindow) return false;
++  return (
++    input.activePreset.mainWindow.sidebarOpen !== input.currentSidebarOpen ||
++    isWorkspacePresetFilterModified(input)
+   );
+ }
+ 
+@@ -270,17 +297,42 @@ export function formatWorkspacePresetSummary(
+   return parts.join(" · ");
+ }
+ 
++export function formatWorkspacePresetMobileDetail(
++  preset: Pick<WorkspacePreset, "mobileWidgetSlot" | "pinToMobileQuickActions">,
++  resolve: MessageResolver = m,
++): string | null {
++  const slot = preset.mobileWidgetSlot ?? "auto";
++  const parts: string[] = [];
++  if (slot === "hidden") parts.push(resolve(msg("Hidden on widget")));
++  else if (slot !== "auto") parts.push(resolve(msg`Tile ${{ slot }}`));
++  if (preset.pinToMobileQuickActions === true) parts.push(resolve(msg("Quick Action")));
++  return parts.length === 0 ? null : parts.join(" · ");
++}
++
++export interface WorkspacePresetMobileOptions {
++  readonly mobileWidgetSlot: SyncedWorkspacePresetMobileWidgetSlot;
++  readonly pinToMobileQuickActions: boolean;
++}
++
+ interface WorkspacePresetsStore extends WorkspacePresetsState {
+   readonly loaded: boolean;
+-  readonly savePreset: (input: {
+-    readonly name: string;
+-    readonly includeWindowLayout: boolean;
+-  }) => Promise<WorkspacePresetsState | null>;
++  readonly savePreset: (
++    input: {
++      readonly name: string;
++      readonly includeWindowLayout: boolean;
++    } & Partial<WorkspacePresetMobileOptions>,
++  ) => Promise<WorkspacePresetsState | null>;
+   readonly updatePreset: (
+     id: string,
+     options?: { readonly includeWindowLayout?: boolean },
+   ) => Promise<WorkspacePresetsState | null>;
+-  readonly renamePreset: (id: string, name: string) => Promise<WorkspacePresetsState | null>;
++  readonly editPreset: (
++    id: string,
++    input: { readonly name: string } & WorkspacePresetMobileOptions,
++  ) => Promise<WorkspacePresetsState | null>;
++  readonly applySyncedPresets: (
++    presets: readonly SyncedWorkspacePreset[],
++  ) => Promise<WorkspacePresetsState>;
+   readonly deletePreset: (id: string) => Promise<WorkspacePresetsState | null>;
+   readonly applyPreset: (
+     id: string,
+@@ -300,24 +352,33 @@ export const useWorkspacePresetsStore = create<WorkspacePresetsStore>((set, get)
+     const name = normalizeWorkspacePresetName(input.name);
+     if (name === null || get().presets.length >= MAX_WORKSPACE_PRESETS) return null;
+     const callerViewState = readCurrentWindowViewState();
++    const mobileOptions = {
++      ...(input.mobileWidgetSlot === undefined ? {} : { mobileWidgetSlot: input.mobileWidgetSlot }),
++      ...(input.pinToMobileQuickActions === undefined
++        ? {}
++        : { pinToMobileQuickActions: input.pinToMobileQuickActions }),
++    };
+     const bridge = getDesktopWorkspacePresetsBridge();
+     if (bridge) {
+       const beforeIds = new Set(get().presets.map((preset) => preset.id));
+-      const next = await bridge.save({
++      const saved = await bridge.save({
+         name,
+         includeWindowLayout: input.includeWindowLayout,
+         callerViewState,
++        ...mobileOptions,
+       });
+-      set({ ...next, loaded: true });
+-      if (next.presets.every((preset) => beforeIds.has(preset.id))) {
+-        return null;
+-      }
+-      return next;
++      set({ ...saved, loaded: true });
++      return saved.presets.some((preset) => !beforeIds.has(preset.id)) ? saved : null;
+     }
++    const current = get().presets;
++    const updatedAt = nextSyncedWorkspacePresetTimestamp(
++      new Date().toISOString(),
++      toSyncedWorkspacePresets(current),
++    );
+     const newPreset: WorkspacePreset = {
+       id: randomUUID(),
+       name,
+-      updatedAt: new Date().toISOString(),
++      updatedAt,
+       includeWindowLayout: false,
+       mainWindow: {
+         route: null,
+@@ -327,15 +388,25 @@ export const useWorkspacePresetsStore = create<WorkspacePresetsStore>((set, get)
+         filter: callerViewState.filter,
+       },
+       secondaryWindows: [],
++      order: current.reduce(
++        (highest, preset, index) => Math.max(highest, (preset.order ?? index) + 1),
++        0,
++      ),
++      ...mobileOptions,
+     };
+-    const nextState: WorkspacePresetsState = {
+-      presets: [...get().presets, newPreset],
++    const presets = [...current, newPreset];
++    const slot = input.mobileWidgetSlot ?? "auto";
++    const saved: WorkspacePresetsState = {
++      presets:
++        slot === "auto" || slot === "hidden"
++          ? presets
++          : assignMobileWidgetSlot(presets, newPreset.id, slot, updatedAt),
+       activePresetId: newPreset.id,
+       openSecondaryWindowCount: 0,
+     };
+-    writeStoredWebWorkspacePresetsState(nextState);
+-    set({ ...nextState, loaded: true });
+-    return nextState;
++    writeStoredWebWorkspacePresetsState(saved);
++    set({ ...saved, loaded: true });
++    return saved;
+   },
+ 
+   updatePreset: async (id, options) => {
+@@ -357,7 +428,10 @@ export const useWorkspacePresetsStore = create<WorkspacePresetsStore>((set, get)
+     if (existing === undefined) return null;
+     const updated: WorkspacePreset = {
+       ...existing,
+-      updatedAt: new Date().toISOString(),
++      updatedAt: nextSyncedWorkspacePresetTimestamp(
++        new Date().toISOString(),
++        toSyncedWorkspacePresets(current.presets),
++      ),
+       mainWindow: {
+         ...existing.mainWindow,
+         sidebarOpen: callerViewState.sidebarOpen,
+@@ -374,23 +448,38 @@ export const useWorkspacePresetsStore = create<WorkspacePresetsStore>((set, get)
+     return nextState;
+   },
+ 
+-  renamePreset: async (id, nameInput) => {
+-    const name = normalizeWorkspacePresetName(nameInput);
++  editPreset: async (id, input) => {
++    const name = normalizeWorkspacePresetName(input.name);
+     if (name === null) return null;
++    const synced = toSyncedWorkspacePresets(get().presets);
++    const target = synced.find((preset) => preset.id === id);
++    if (target === undefined) return null;
++    const nowIso = nextSyncedWorkspacePresetTimestamp(new Date().toISOString(), synced);
++    const renamed = upsertSyncedWorkspacePreset(synced, {
++      ...target,
++      name,
++      pinToMobileQuickActions: input.pinToMobileQuickActions,
++      updatedAt: nowIso,
++    });
++    return get().applySyncedPresets(
++      assignMobileWidgetSlot(renamed, id, input.mobileWidgetSlot, nowIso),
++    );
++  },
++
++  applySyncedPresets: async (synced) => {
+     const bridge = getDesktopWorkspacePresetsBridge();
+     if (bridge) {
+-      const next = await bridge.rename({ id, name });
++      const next = await bridge.applySynced({ presets: synced });
+       set({ ...next, loaded: true });
+       return next;
+     }
+     const current = get();
+-    if (!current.presets.some((preset) => preset.id === id)) return null;
+-    const updatedAt = new Date().toISOString();
++    const presets = applySyncedWorkspacePresetsToLocal(current.presets, synced);
+     const nextState: WorkspacePresetsState = {
+-      presets: current.presets.map((preset) =>
+-        preset.id === id ? { ...preset, name, updatedAt } : preset,
+-      ),
+-      activePresetId: current.activePresetId,
++      presets,
++      activePresetId: presets.some((preset) => preset.id === current.activePresetId)
++        ? current.activePresetId
++        : null,
+       openSecondaryWindowCount: 0,
+     };
+     writeStoredWebWorkspacePresetsState(nextState);
+diff --git a/docs/user/thread-sidebar.md b/docs/user/thread-sidebar.md
+index 32b350fd0d58f972c2e4798cdb38da645836fde0..84a6c96534f2182f46ac543875f1e53e49b09562 100644
+--- a/docs/user/thread-sidebar.md
++++ b/docs/user/thread-sidebar.md
+@@ -85,7 +85,9 @@ Use the preset selector at the top of the sidebar (above the machine filter), th
+ - **What presets save**: Each preset records your selected machines, Show/Hide project filter mode and keys, and sidebar open/closed state. In the desktop app, **Include window layout** (on by default) also records the main window's size and position plus every open secondary thread window with its route, bounds, maximized state, sidebar state, and own machine/project filters.
+ - **Switching presets**: Choosing a preset keeps the main window on its active thread while restoring its sidebar state, filters, and bounds. On desktop with window layout enabled, matching secondary windows are updated in place, extra ones are closed, and missing ones reopen at their saved bounds.
+ - **Filters only**: In the desktop **Manage presets** submenu, **Apply filters only** applies the preset's saved filter and sidebar state to the focused window without changing open windows. If you turn **Include window layout** off when saving, the preset only applies filters on web and desktop.
+-- **Updating, renaming, and deleting**: Click **Update** in the preset menu to overwrite the active preset with your current layout and filters, or open **Manage presets** to rename or delete any preset.
++- **Changing filters after applying**: When your filters stop matching the applied preset, the selector shows **Custom** (or **Workspace presets** once every filter is cleared). **Update "<name>"** stays at the top of the menu to save the change into the preset you started from.
++- **Updating, editing, and deleting**: Click **Update** in the preset menu to overwrite the active preset with your current layout and filters, or open **Manage presets** and choose **Edit preset…** to rename it or **Delete** to remove it.
++- **Syncing and the iOS app**: Preset names and filters sync through every connected server, so desktop, web, and the iOS app share one list. Window layouts stay on the computer that saved them. When saving or editing a preset, the **Mobile (iOS)** section picks which home screen widget tile shows it (**Auto**, **Tile 1–6**, or **Hidden**) and can pin it to the app icon's Quick Actions. A tile holds one preset, so choosing a taken tile moves the previous preset back to **Auto**.
+ 
+ ### Group threads by project (beta)
+ 
+diff --git a/packages/client-runtime/package.json b/packages/client-runtime/package.json
+index 31bad257e0fc1e921d73d0c7b291055fb9d9c324..ab4ac5d4f0897f14060baf30104964228463a6db 100644
+--- a/packages/client-runtime/package.json
++++ b/packages/client-runtime/package.json
+@@ -256,6 +256,10 @@
+       "types": "./src/relay/index.ts",
+       "default": "./src/relay/index.ts"
+     },
++    "./state/workspace-presets-sync": {
++      "types": "./src/state/workspacePresetsSync.ts",
++      "default": "./src/state/workspacePresetsSync.ts"
++    },
+     "./state/revisionedQuery": {
+       "types": "./src/state/revisionedQuery.ts",
+       "default": "./src/state/revisionedQuery.ts"
+diff --git a/packages/client-runtime/src/state/workspacePresetsSync.test.ts b/packages/client-runtime/src/state/workspacePresetsSync.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..fffa13743633b86dd83d8deb263a9868d214d688
+--- /dev/null
++++ b/packages/client-runtime/src/state/workspacePresetsSync.test.ts
+@@ -0,0 +1,239 @@
++import {
++  MAX_SYNCED_WORKSPACE_PRESETS,
++  type SyncedWorkspacePreset,
++  type WorkspacePreset,
++} from "@t3tools/contracts";
++import * as DateTime from "effect/DateTime";
++import { describe, expect, it } from "vite-plus/test";
++
++import {
++  activeSyncedWorkspacePresets,
++  applySyncedWorkspacePresetsToLocal,
++  assignMobileWidgetSlot,
++  deleteSyncedWorkspacePreset,
++  mergeSyncedWorkspacePresets,
++  nextSyncedWorkspacePresetTimestamp,
++  reconcileSyncedWorkspacePresets,
++  syncedWorkspacePresetsEqual,
++  toSyncedWorkspacePresets,
++} from "./workspacePresetsSync.ts";
++
++const synced = (
++  id: string,
++  overrides: Partial<SyncedWorkspacePreset> = {},
++): SyncedWorkspacePreset => ({
++  id,
++  name: id,
++  updatedAt: "2026-12-01T10:00:00.000Z",
++  order: 0,
++  environmentScopeKeys: [],
++  projectFilterMode: "include",
++  projectScopeKeys: [],
++  projectExcludeKeys: [],
++  mobileWidgetSlot: "auto",
++  pinToMobileQuickActions: false,
++  ...overrides,
++});
++
++const local = (id: string, overrides: Partial<WorkspacePreset> = {}): WorkspacePreset => ({
++  id,
++  name: id,
++  updatedAt: "2026-12-01T10:00:00.000Z",
++  includeWindowLayout: true,
++  mainWindow: {
++    route: "/threads",
++    bounds: { x: 0, y: 0, width: 800, height: 600 },
++    isMaximized: false,
++    sidebarOpen: false,
++    filter: {
++      environmentScopeKeys: [],
++      projectFilterMode: "include",
++      projectScopeKeys: [],
++      projectExcludeKeys: [],
++    },
++  },
++  secondaryWindows: [],
++  ...overrides,
++});
++
++describe("mergeSyncedWorkspacePresets", () => {
++  it("keeps the newest edit per preset and lets a tombstone win a tie", () => {
++    const merged = mergeSyncedWorkspacePresets([
++      [synced("a", { name: "Old" }), synced("b")],
++      [
++        synced("a", { name: "New", updatedAt: "2026-12-02T10:00:00.000Z" }),
++        synced("b", { deleted: true }),
++      ],
++    ]);
++    expect(merged).toEqual([
++      synced("a", { name: "New", updatedAt: "2026-12-02T10:00:00.000Z" }),
++      synced("b", { deleted: true }),
++    ]);
++    expect(activeSyncedWorkspacePresets(merged).map((preset) => preset.id)).toEqual(["a"]);
++  });
++
++  it("picks the same winner whatever order the servers answer in", () => {
++    const left = synced("a", { name: "Left" });
++    const right = synced("a", { name: "Right" });
++    expect(mergeSyncedWorkspacePresets([[left], [right]])).toEqual(
++      mergeSyncedWorkspacePresets([[right], [left]]),
++    );
++    expect(syncedWorkspacePresetsEqual([left, synced("b")], [synced("b"), left])).toBe(true);
++    expect(syncedWorkspacePresetsEqual([left], [right])).toBe(false);
++  });
++
++  it("keeps every active preset and only the newest tombstones within the list cap", () => {
++    const active = Array.from({ length: 120 }, (_, index) => synced(`a${index}`));
++    const tombstones = Array.from({ length: 150 }, (_, index) =>
++      synced(`t${index}`, {
++        deleted: true,
++        updatedAt: DateTime.formatIso(DateTime.makeUnsafe(Date.UTC(2026, 11, 1) + index)),
++      }),
++    );
++    const merged = mergeSyncedWorkspacePresets([[...active, ...tombstones]]);
++    expect(merged).toHaveLength(MAX_SYNCED_WORKSPACE_PRESETS);
++    expect(activeSyncedWorkspacePresets(merged)).toHaveLength(120);
++    const kept = merged.filter((preset) => preset.deleted === true).map((preset) => preset.id);
++    expect(kept).toHaveLength(80);
++    expect(kept).toContain("t149");
++    expect(kept).not.toContain("t69");
++
++    expect(
++      mergeSyncedWorkspacePresets([active.slice(0, 10), tombstones]).filter(
++        (preset) => preset.deleted === true,
++      ),
++    ).toHaveLength(100);
++  });
++
++  it("reads a duplicated or empty filter key as the same preset", () => {
++    const clean = synced("a", { projectScopeKeys: ["p1", "p2"] });
++    const noisy = synced("a", { projectScopeKeys: ["p1", "", "p1", "p2"] });
++    expect(mergeSyncedWorkspacePresets([[clean], [noisy]])).toEqual([clean]);
++    expect(mergeSyncedWorkspacePresets([[noisy]])).toEqual([clean]);
++
++    const stored = local("a", {
++      order: 0,
++      mainWindow: {
++        ...local("a").mainWindow,
++        filter: { ...local("a").mainWindow.filter, projectScopeKeys: ["p1", "p2"] },
++      },
++    });
++    const applied = applySyncedWorkspacePresetsToLocal([stored], [noisy]);
++    expect(applied[0]).toBe(stored);
++    expect(toSyncedWorkspacePresets([stored])).toEqual([
++      synced("a", { projectScopeKeys: ["p1", "p2"] }),
++    ]);
++  });
++});
++
++describe("reconcileSyncedWorkspacePresets", () => {
++  it("turns presets deleted on this client into tombstones and imports new server presets", () => {
++    const nowIso = "2026-12-05T10:00:00.000Z";
++    const merged = reconcileSyncedWorkspacePresets({
++      previous: [synced("a"), synced("b")],
++      local: [synced("a")],
++      servers: [[synced("a"), synced("b"), synced("c")]],
++      nowIso,
++    });
++    expect(merged).toEqual([
++      synced("a"),
++      synced("b", { deleted: true, updatedAt: nowIso }),
++      synced("c"),
++    ]);
++  });
++
++  it("tombstones only presets this client could hold, never ones its cap cut", () => {
++    const nowIso = "2026-12-05T10:00:00.000Z";
++    const previous = Array.from({ length: 52 }, (_, index) =>
++      synced(`p${String(index).padStart(2, "0")}`, { order: index }),
++    );
++    const local = previous.slice(0, 50).filter((preset) => preset.id !== "p03");
++    const merged = reconcileSyncedWorkspacePresets({ previous, local, servers: [], nowIso });
++    expect(merged.filter((preset) => preset.deleted === true).map((preset) => preset.id)).toEqual([
++      "p03",
++    ]);
++    expect(activeSyncedWorkspacePresets(merged)).toHaveLength(51);
++
++    const tiedAtCut = previous.map((preset) => ({ ...preset, order: 0 }));
++    expect(
++      reconcileSyncedWorkspacePresets({
++        previous: tiedAtCut,
++        local: tiedAtCut.slice(1, 50),
++        servers: [],
++        nowIso,
++      }).some((preset) => preset.deleted === true),
++    ).toBe(false);
++  });
++});
++
++describe("nextSyncedWorkspacePresetTimestamp", () => {
++  it("stamps an edit after every version it could tie with", () => {
++    const presets = [synced("a", { updatedAt: "2026-12-03T10:00:00.005Z" }), synced("b")];
++    expect(nextSyncedWorkspacePresetTimestamp("2026-12-03T10:00:00.005Z", presets)).toBe(
++      "2026-12-03T10:00:00.006Z",
++    );
++    expect(nextSyncedWorkspacePresetTimestamp("2026-12-04T00:00:00.000Z", presets)).toBe(
++      "2026-12-04T00:00:00.000Z",
++    );
++  });
++});
++
++describe("assignMobileWidgetSlot", () => {
++  it("moves a numbered tile to the new preset and returns the previous holder to auto", () => {
++    const presets = [
++      synced("a", { mobileWidgetSlot: "1" }),
++      synced("b"),
++      synced("c", { mobileWidgetSlot: "1", deleted: true }),
++    ];
++    const now = "2026-12-03T10:00:00.000Z";
++    expect(assignMobileWidgetSlot(presets, "b", "1", now)).toEqual([
++      synced("a", { mobileWidgetSlot: "auto", updatedAt: now }),
++      synced("b", { mobileWidgetSlot: "1", updatedAt: now }),
++      synced("c", { mobileWidgetSlot: "1", deleted: true }),
++    ]);
++    expect(assignMobileWidgetSlot(presets, "b", "hidden", now)[0]).toBe(presets[0]);
++  });
++});
++
++describe("applySyncedWorkspacePresetsToLocal", () => {
++  it("takes newer synced fields, keeps the local window layout, and drops tombstones", () => {
++    const newer = "2026-12-02T10:00:00.000Z";
++    const result = applySyncedWorkspacePresetsToLocal(
++      [local("a"), local("b"), local("c", { updatedAt: newer, name: "Local wins", order: 0 })],
++      deleteSyncedWorkspacePreset(
++        [
++          synced("a", {
++            name: "Renamed",
++            updatedAt: newer,
++            order: 2,
++            environmentScopeKeys: ["env-1"],
++            mobileWidgetSlot: "3",
++            pinToMobileQuickActions: true,
++          }),
++          synced("b"),
++          synced("c", { name: "Stale" }),
++          synced("d", { order: 1 }),
++        ],
++        "b",
++        newer,
++      ),
++    );
++    expect(result.map((preset) => [preset.id, preset.name])).toEqual([
++      ["c", "Local wins"],
++      ["d", "d"],
++      ["a", "Renamed"],
++    ]);
++    const renamed = result[2];
++    expect(renamed?.mainWindow.bounds).toEqual({ x: 0, y: 0, width: 800, height: 600 });
++    expect(renamed?.mainWindow.filter.environmentScopeKeys).toEqual(["env-1"]);
++    expect(renamed?.mobileWidgetSlot).toBe("3");
++    expect(result[1]?.includeWindowLayout).toBe(false);
++  });
++
++  it("leaves local presets untouched when the synced list matches them", () => {
++    const presets = [local("a"), local("b")];
++    const result = applySyncedWorkspacePresetsToLocal(presets, toSyncedWorkspacePresets(presets));
++    expect(result[0]).toBe(presets[0]);
++    expect(result[1]).toBe(presets[1]);
++  });
++});
+diff --git a/packages/client-runtime/src/state/workspacePresetsSync.ts b/packages/client-runtime/src/state/workspacePresetsSync.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a68beb7d83fcb31a4a04547a5b5e415719d7ec6
+--- /dev/null
++++ b/packages/client-runtime/src/state/workspacePresetsSync.ts
+@@ -0,0 +1,307 @@
++import {
++  MAX_SYNCED_WORKSPACE_PRESETS,
++  type SyncedWorkspacePreset,
++  type SyncedWorkspacePresetMobileWidgetSlot,
++  type WorkspacePreset,
++} from "@t3tools/contracts";
++import * as DateTime from "effect/DateTime";
++
++const MAX_LOCAL_WORKSPACE_PRESETS = 50;
++const MAX_SYNCED_WORKSPACE_PRESET_TOMBSTONES = 100;
++
++function canonicalSyncedWorkspacePreset(preset: SyncedWorkspacePreset): string {
++  return JSON.stringify([
++    preset.id,
++    preset.name,
++    preset.updatedAt,
++    preset.deleted === true,
++    preset.order,
++    preset.environmentScopeKeys,
++    preset.projectFilterMode,
++    preset.projectScopeKeys,
++    preset.projectExcludeKeys,
++    preset.mobileWidgetSlot,
++    preset.pinToMobileQuickActions,
++  ]);
++}
++
++function compareUpdatedAt(left: string, right: string): number {
++  const leftTime = Date.parse(left);
++  const rightTime = Date.parse(right);
++  if (Number.isFinite(leftTime) && Number.isFinite(rightTime)) {
++    return Math.sign(leftTime - rightTime);
++  }
++  return left === right ? 0 : left < right ? -1 : 1;
++}
++
++/** Positive when `left` should replace `right`; every server picks the same winner. */
++function compareSyncedWorkspacePresetVersions(
++  left: SyncedWorkspacePreset,
++  right: SyncedWorkspacePreset,
++): number {
++  const byTime = compareUpdatedAt(left.updatedAt, right.updatedAt);
++  if (byTime !== 0) return byTime;
++  const leftDeleted = left.deleted === true;
++  if (leftDeleted !== (right.deleted === true)) return leftDeleted ? 1 : -1;
++  const leftCanonical = canonicalSyncedWorkspacePreset(left);
++  const rightCanonical = canonicalSyncedWorkspacePreset(right);
++  return leftCanonical === rightCanonical ? 0 : leftCanonical < rightCanonical ? -1 : 1;
++}
++
++/** An edit stamped in the same millisecond as the version it replaces would lose the tie. */
++export function nextSyncedWorkspacePresetTimestamp(
++  nowIso: string,
++  presets: ReadonlyArray<SyncedWorkspacePreset>,
++): string {
++  const latest = presets.reduce((highest, preset) => {
++    const time = Date.parse(preset.updatedAt);
++    return Number.isFinite(time) ? Math.max(highest, time) : highest;
++  }, Number.NEGATIVE_INFINITY);
++  const now = Date.parse(nowIso);
++  return Number.isFinite(now) && now <= latest
++    ? DateTime.formatIso(DateTime.makeUnsafe(latest + 1))
++    : nowIso;
++}
++
++export function mergeSyncedWorkspacePresets(
++  lists: ReadonlyArray<ReadonlyArray<SyncedWorkspacePreset>>,
++): SyncedWorkspacePreset[] {
++  const winners = new Map<string, SyncedWorkspacePreset>();
++  for (const list of lists) {
++    for (const raw of list) {
++      const preset = normalizeSyncedWorkspacePreset(raw);
++      const current = winners.get(preset.id);
++      if (current === undefined || compareSyncedWorkspacePresetVersions(preset, current) > 0) {
++        winners.set(preset.id, preset);
++      }
++    }
++  }
++  const active = activeSyncedWorkspacePresets([...winners.values()]).slice(
++    0,
++    MAX_SYNCED_WORKSPACE_PRESETS,
++  );
++  const tombstones = [...winners.values()]
++    .filter((preset) => preset.deleted === true)
++    .sort(
++      (left, right) =>
++        compareUpdatedAt(right.updatedAt, left.updatedAt) ||
++        (left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
++    )
++    .slice(
++      0,
++      Math.min(
++        MAX_SYNCED_WORKSPACE_PRESET_TOMBSTONES,
++        MAX_SYNCED_WORKSPACE_PRESETS - active.length,
++      ),
++    );
++  return [...active, ...tombstones].sort((left, right) =>
++    left.id < right.id ? -1 : left.id > right.id ? 1 : 0,
++  );
++}
++
++/**
++ * A preset the previous sync saw that this client no longer lists was deleted here. Only the
++ * presets this client could hold count: the rest were cut by its local cap, not deleted.
++ */
++export function reconcileSyncedWorkspacePresets(input: {
++  readonly previous: ReadonlyArray<SyncedWorkspacePreset>;
++  readonly local: ReadonlyArray<SyncedWorkspacePreset>;
++  readonly servers: ReadonlyArray<ReadonlyArray<SyncedWorkspacePreset>>;
++  readonly nowIso: string;
++}): SyncedWorkspacePreset[] {
++  const localIds = new Set(input.local.map((preset) => preset.id));
++  const ranked = activeSyncedWorkspacePresets(input.previous);
++  const firstCut = ranked[MAX_LOCAL_WORKSPACE_PRESETS];
++  const deletable = new Set(
++    ranked
++      .slice(0, MAX_LOCAL_WORKSPACE_PRESETS)
++      .filter((preset) => firstCut === undefined || preset.order !== firstCut.order)
++      .map((preset) => preset.id),
++  );
++  const deletedAt = nextSyncedWorkspacePresetTimestamp(input.nowIso, input.previous);
++  const previous = input.previous.map((preset) =>
++    deletable.has(preset.id) && !localIds.has(preset.id)
++      ? { ...preset, deleted: true, updatedAt: deletedAt }
++      : preset,
++  );
++  return mergeSyncedWorkspacePresets([previous, input.local, ...input.servers]);
++}
++
++export function activeSyncedWorkspacePresets(
++  presets: ReadonlyArray<SyncedWorkspacePreset>,
++): SyncedWorkspacePreset[] {
++  return presets
++    .filter((preset) => preset.deleted !== true)
++    .sort(
++      (left, right) =>
++        left.order - right.order ||
++        left.name.localeCompare(right.name) ||
++        (left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
++    );
++}
++
++export function syncedWorkspacePresetsEqual(
++  left: ReadonlyArray<SyncedWorkspacePreset>,
++  right: ReadonlyArray<SyncedWorkspacePreset>,
++): boolean {
++  if (left.length !== right.length) return false;
++  const leftKeys = left.map(canonicalSyncedWorkspacePreset).sort();
++  const rightKeys = right.map(canonicalSyncedWorkspacePreset).sort();
++  return leftKeys.every((key, index) => key === rightKeys[index]);
++}
++
++export function upsertSyncedWorkspacePreset(
++  presets: ReadonlyArray<SyncedWorkspacePreset>,
++  preset: SyncedWorkspacePreset,
++): SyncedWorkspacePreset[] {
++  return presets.some((candidate) => candidate.id === preset.id)
++    ? presets.map((candidate) => (candidate.id === preset.id ? preset : candidate))
++    : [...presets, preset];
++}
++
++export function deleteSyncedWorkspacePreset(
++  presets: ReadonlyArray<SyncedWorkspacePreset>,
++  id: string,
++  nowIso: string,
++): SyncedWorkspacePreset[] {
++  return presets.map((preset) =>
++    preset.id === id ? { ...preset, deleted: true, updatedAt: nowIso } : preset,
++  );
++}
++
++/** A numbered widget tile holds one preset; whoever held it before falls back to automatic placement. */
++export function assignMobileWidgetSlot<
++  Preset extends {
++    readonly id: string;
++    readonly updatedAt: string;
++    readonly deleted?: boolean;
++    readonly mobileWidgetSlot?: SyncedWorkspacePresetMobileWidgetSlot;
++  },
++>(
++  presets: ReadonlyArray<Preset>,
++  targetId: string,
++  slot: SyncedWorkspacePresetMobileWidgetSlot,
++  nowIso: string,
++): Preset[] {
++  const numbered = slot !== "auto" && slot !== "hidden";
++  return presets.map((preset) => {
++    if (preset.id === targetId) {
++      return preset.mobileWidgetSlot === slot
++        ? preset
++        : { ...preset, mobileWidgetSlot: slot, updatedAt: nowIso };
++    }
++    if (numbered && preset.deleted !== true && preset.mobileWidgetSlot === slot) {
++      return { ...preset, mobileWidgetSlot: "auto", updatedAt: nowIso };
++    }
++    return preset;
++  });
++}
++
++function toSyncedWorkspacePreset(preset: WorkspacePreset, index: number): SyncedWorkspacePreset {
++  return {
++    id: preset.id,
++    name: preset.name,
++    updatedAt: preset.updatedAt,
++    order: preset.order ?? index,
++    environmentScopeKeys: uniqueFilterKeys(preset.mainWindow.filter.environmentScopeKeys),
++    projectFilterMode: preset.mainWindow.filter.projectFilterMode,
++    projectScopeKeys: uniqueFilterKeys(preset.mainWindow.filter.projectScopeKeys),
++    projectExcludeKeys: uniqueFilterKeys(preset.mainWindow.filter.projectExcludeKeys),
++    mobileWidgetSlot: preset.mobileWidgetSlot ?? "auto",
++    pinToMobileQuickActions: preset.pinToMobileQuickActions ?? false,
++  };
++}
++
++export function toSyncedWorkspacePresets(
++  presets: ReadonlyArray<WorkspacePreset>,
++): SyncedWorkspacePreset[] {
++  return presets.map(toSyncedWorkspacePreset);
++}
++
++/** Window layout never syncs: an incoming preset keeps the local layout, or starts filter-only. */
++export function applySyncedWorkspacePresetsToLocal(
++  local: ReadonlyArray<WorkspacePreset>,
++  synced: ReadonlyArray<SyncedWorkspacePreset>,
++): WorkspacePreset[] {
++  const syncedById = new Map(
++    synced.map((preset) => [preset.id, normalizeSyncedWorkspacePreset(preset)]),
++  );
++  const localIds = new Set<string>();
++  const next: Array<{ readonly preset: WorkspacePreset; readonly order: number }> = [];
++  local.forEach((preset, index) => {
++    localIds.add(preset.id);
++    const incoming = syncedById.get(preset.id);
++    const current = toSyncedWorkspacePreset(preset, index);
++    if (incoming === undefined || compareSyncedWorkspacePresetVersions(incoming, current) <= 0) {
++      next.push({ preset, order: current.order });
++      return;
++    }
++    if (incoming.deleted === true) return;
++    next.push({
++      preset: {
++        ...preset,
++        name: incoming.name,
++        updatedAt: incoming.updatedAt,
++        order: incoming.order,
++        mobileWidgetSlot: incoming.mobileWidgetSlot,
++        pinToMobileQuickActions: incoming.pinToMobileQuickActions,
++        mainWindow: { ...preset.mainWindow, filter: filterOf(incoming) },
++      },
++      order: incoming.order,
++    });
++  });
++  for (const incoming of syncedById.values()) {
++    if (incoming.deleted === true || localIds.has(incoming.id)) continue;
++    next.push({
++      preset: {
++        id: incoming.id,
++        name: incoming.name,
++        updatedAt: incoming.updatedAt,
++        includeWindowLayout: false,
++        mainWindow: {
++          route: null,
++          bounds: null,
++          isMaximized: false,
++          sidebarOpen: true,
++          filter: filterOf(incoming),
++        },
++        secondaryWindows: [],
++        order: incoming.order,
++        mobileWidgetSlot: incoming.mobileWidgetSlot,
++        pinToMobileQuickActions: incoming.pinToMobileQuickActions,
++      },
++      order: incoming.order,
++    });
++  }
++  return next
++    .map((entry, index) => ({ ...entry, index }))
++    .sort((left, right) => left.order - right.order || left.index - right.index)
++    .slice(0, MAX_LOCAL_WORKSPACE_PRESETS)
++    .map((entry) => entry.preset);
++}
++
++function filterOf(preset: SyncedWorkspacePreset): WorkspacePreset["mainWindow"]["filter"] {
++  return {
++    environmentScopeKeys: uniqueFilterKeys(preset.environmentScopeKeys),
++    projectFilterMode: preset.projectFilterMode,
++    projectScopeKeys: uniqueFilterKeys(preset.projectScopeKeys),
++    projectExcludeKeys: uniqueFilterKeys(preset.projectExcludeKeys),
++  };
++}
++
++function uniqueFilterKeys(keys: ReadonlyArray<string>): ReadonlyArray<string> {
++  const unique = [...new Set(keys)].filter((key) => key.length > 0);
++  return unique.length === keys.length ? keys : unique;
++}
++
++/** Clients store filters deduplicated, so a duplicated key on a server must not read as an edit. */
++function normalizeSyncedWorkspacePreset(preset: SyncedWorkspacePreset): SyncedWorkspacePreset {
++  const environmentScopeKeys = uniqueFilterKeys(preset.environmentScopeKeys);
++  const projectScopeKeys = uniqueFilterKeys(preset.projectScopeKeys);
++  const projectExcludeKeys = uniqueFilterKeys(preset.projectExcludeKeys);
++  return environmentScopeKeys === preset.environmentScopeKeys &&
++    projectScopeKeys === preset.projectScopeKeys &&
++    projectExcludeKeys === preset.projectExcludeKeys
++    ? preset
++    : { ...preset, environmentScopeKeys, projectScopeKeys, projectExcludeKeys };
++}
+diff --git a/packages/contracts/src/ipc.ts b/packages/contracts/src/ipc.ts
+index ac74c1ee1b6f03be28628b90013d4f064810aa89..da0e267abb8c3826db534ac0a1045af61990006e 100644
+--- a/packages/contracts/src/ipc.ts
++++ b/packages/contracts/src/ipc.ts
+@@ -13,7 +13,13 @@ import type {
+ import { AuthAccessTokenResult, AuthSessionState } from "./auth.ts";
+ import { AdvertisedEndpoint } from "./remoteAccess.ts";
+ import { ExecutionEnvironmentDescriptor } from "./environment.ts";
+-import { type ClientSettings, type QuitConfirmationMode, SnapShotShortcut } from "./settings.ts";
++import {
++  type ClientSettings,
++  type QuitConfirmationMode,
++  SnapShotShortcut,
++  SyncedWorkspacePresetMobileWidgetSlot,
++  SyncedWorkspacePresets,
++} from "./settings.ts";
+ import type { EditorId } from "./editor.ts";
+ import { KeybindingShortcut, type PreviewForwardedShortcut } from "./keybindings.ts";
+ 
+@@ -1167,6 +1173,9 @@ export const WorkspacePresetSchema = Schema.Struct({
+   includeWindowLayout: Schema.Boolean,
+   mainWindow: WorkspaceWindowPresetSchema,
+   secondaryWindows: Schema.Array(WorkspaceWindowPresetSchema),
++  order: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
++  mobileWidgetSlot: Schema.optionalKey(SyncedWorkspacePresetMobileWidgetSlot),
++  pinToMobileQuickActions: Schema.optionalKey(Schema.Boolean),
+ });
+ export type WorkspacePreset = typeof WorkspacePresetSchema.Type;
+ 
+@@ -1181,6 +1190,8 @@ export const SaveWorkspacePresetInputSchema = Schema.Struct({
+   name: TrimmedNonEmptyString.check(Schema.isMaxLength(80)),
+   includeWindowLayout: Schema.Boolean,
+   callerViewState: DesktopWindowViewStateSchema,
++  mobileWidgetSlot: Schema.optionalKey(SyncedWorkspacePresetMobileWidgetSlot),
++  pinToMobileQuickActions: Schema.optionalKey(Schema.Boolean),
+ });
+ export type SaveWorkspacePresetInput = typeof SaveWorkspacePresetInputSchema.Type;
+ 
+@@ -1208,6 +1219,11 @@ export const ApplyWorkspacePresetInputSchema = Schema.Struct({
+ });
+ export type ApplyWorkspacePresetInput = typeof ApplyWorkspacePresetInputSchema.Type;
+ 
++export const ApplySyncedWorkspacePresetsInputSchema = Schema.Struct({
++  presets: SyncedWorkspacePresets,
++});
++export type ApplySyncedWorkspacePresetsInput = typeof ApplySyncedWorkspacePresetsInputSchema.Type;
++
+ export interface DesktopWorkspacePresetsBridge {
+   getInitialWindowViewState: () => DesktopWindowViewState | null;
+   getWindowViewState: () => Promise<DesktopWindowViewState | null>;
+@@ -1220,6 +1236,7 @@ export interface DesktopWorkspacePresetsBridge {
+   rename: (input: RenameWorkspacePresetInput) => Promise<WorkspacePresetsState>;
+   delete: (input: DeleteWorkspacePresetInput) => Promise<WorkspacePresetsState>;
+   apply: (input: ApplyWorkspacePresetInput) => Promise<WorkspacePresetsState>;
++  applySynced: (input: ApplySyncedWorkspacePresetsInput) => Promise<WorkspacePresetsState>;
+ }
+ 
+ export interface DesktopBridge {
+diff --git a/packages/contracts/src/settings.test.ts b/packages/contracts/src/settings.test.ts
+index 3aa8a56d6758c40e968a87243637114ca3af92de..627506e8fd44bd548a427fc0c792b7a228c1be7e 100644
+--- a/packages/contracts/src/settings.test.ts
++++ b/packages/contracts/src/settings.test.ts
+@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
+ import * as Schema from "effect/Schema";
+ 
+ import { DEFAULT_READ_ALOUD_SETTINGS } from "./readAloud.ts";
++import { AuthSettingsWriteScope } from "./auth.ts";
+ import { type CommandId, ProjectId } from "./baseSchemas.ts";
+ import {
+   ProviderDriverKind,
+@@ -13,7 +14,9 @@ import {
+   ClientSettingsSchema,
+   ClaudeSettings,
+   DEFAULT_SERVER_SETTINGS,
++  MAX_SYNCED_WORKSPACE_PRESETS,
+   requiredScopesForProjectMutation,
++  requiredScopesForServerSettingsPatch,
+   resolveIdleCompaction,
+   resolveProjectProviderInstanceEnabled,
+   resolveProviderInstanceEnabled,
+@@ -333,6 +336,43 @@ describe("requiredScopesForProjectMutation", () => {
+   });
+ });
+ 
++describe("ServerSettings.workspacePresets", () => {
++  it("fills mobile defaults for presets a desktop wrote before mobile config existed", () => {
++    const preset = {
++      id: "preset-a",
++      name: "Deep work",
++      updatedAt: "2026-12-01T10:00:00.000Z",
++      order: 0,
++      environmentScopeKeys: ["env-a"],
++      projectFilterMode: "include",
++      projectScopeKeys: [],
++      projectExcludeKeys: [],
++    };
++    expect(DEFAULT_SERVER_SETTINGS.workspacePresets).toEqual([]);
++    expect(decodeServerSettings({ workspacePresets: [preset] }).workspacePresets).toEqual([
++      { ...preset, mobileWidgetSlot: "auto", pinToMobileQuickActions: false },
++    ]);
++    const patch = decodeServerSettingsPatch({ workspacePresets: [{ ...preset, deleted: true }] });
++    expect(requiredScopesForServerSettingsPatch(patch)).toEqual([AuthSettingsWriteScope]);
++    expect(() =>
++      decodeServerSettingsPatch({ workspacePresets: [{ ...preset, mobileWidgetSlot: "7" }] }),
++    ).toThrow();
++    expect(
++      decodeServerSettings({
++        workspacePresets: [
++          { ...preset, mobileWidgetSlot: "7" },
++          { ...preset, id: "preset-b" },
++        ],
++      }).workspacePresets.map((entry) => entry.id),
++    ).toEqual(["preset-b"]);
++    const tooMany = Array.from({ length: MAX_SYNCED_WORKSPACE_PRESETS + 1 }, (_, index) => ({
++      ...preset,
++      id: `preset-${index}`,
++    }));
++    expect(() => decodeServerSettingsPatch({ workspacePresets: tooMany })).toThrow();
++  });
++});
++
+ describe("server model preferences", () => {
+   it("distinguishes unmigrated lists from deliberately cleared lists", () => {
+     expect(decodeServerSettings({})).toMatchObject({
+diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
+index b657d76f8e70938b2dec27bc811e904a6f2a9ce0..a24825513a62372061dbcad87c046daf8be1ffd1 100644
+--- a/packages/contracts/src/settings.ts
++++ b/packages/contracts/src/settings.ts
+@@ -17,6 +17,7 @@ import * as Struct from "effect/Struct";
+ import * as SchemaTransformation from "effect/SchemaTransformation";
+ import {
+   EnvironmentId,
++  ForwardCompatibleArray,
+   ForwardCompatibleNullable,
+   CliArgsString,
+   ForwardCompatibleOptional,
+@@ -1448,6 +1449,45 @@ export const CloudSpeechCredentials = Schema.Struct({
+   elevenlabs: CloudSpeechCredential,
+ });
+ 
++export const SyncedWorkspacePresetMobileWidgetSlot = Schema.Literals([
++  "auto",
++  "hidden",
++  "1",
++  "2",
++  "3",
++  "4",
++  "5",
++  "6",
++]);
++export type SyncedWorkspacePresetMobileWidgetSlot =
++  typeof SyncedWorkspacePresetMobileWidgetSlot.Type;
++
++const WorkspacePresetFilterKeys = Schema.Array(Schema.String).check(Schema.isMaxLength(500));
++
++/** A workspace preset as every server stores it, so desktop and mobile clients share one list. */
++export const SyncedWorkspacePreset = Schema.Struct({
++  id: Schema.NonEmptyString.check(Schema.isMaxLength(64)),
++  name: TrimmedNonEmptyString.check(Schema.isMaxLength(80)),
++  updatedAt: Schema.String,
++  /** Tombstone: kept so a server that still lists the preset cannot bring it back. */
++  deleted: Schema.optionalKey(Schema.Boolean),
++  order: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
++  environmentScopeKeys: WorkspacePresetFilterKeys,
++  projectFilterMode: Schema.Literals(["include", "exclude"]),
++  projectScopeKeys: WorkspacePresetFilterKeys,
++  projectExcludeKeys: WorkspacePresetFilterKeys,
++  mobileWidgetSlot: SyncedWorkspacePresetMobileWidgetSlot.pipe(
++    Schema.withDecodingDefault(Effect.succeed("auto" as const)),
++  ),
++  pinToMobileQuickActions: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
++});
++export type SyncedWorkspacePreset = typeof SyncedWorkspacePreset.Type;
++
++export const MAX_SYNCED_WORKSPACE_PRESETS = 200;
++export const SyncedWorkspacePresets = Schema.Array(SyncedWorkspacePreset).check(
++  Schema.isMaxLength(MAX_SYNCED_WORKSPACE_PRESETS),
++);
++
+ export const ServerSettings = Schema.Struct({
+   // Null means unmigrated; empty is authoritative and must not resurrect cleared preferences.
+   favorites: Schema.NullOr(ModelFavorites).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
+@@ -1727,6 +1767,10 @@ export const ServerSettings = Schema.Struct({
+   mcpServers: McpServers.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+   /** Skill names hidden from every agent on this environment. */
+   disabledSkills: DisabledSkills.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
++  /** One unreadable preset must not reject the whole settings file. */
++  workspacePresets: ForwardCompatibleArray(SyncedWorkspacePreset).pipe(
++    Schema.withDecodingDefault(Effect.succeed([])),
++  ),
+ });
+ export type ServerSettings = typeof ServerSettings.Type;
+ 
+@@ -2371,6 +2415,7 @@ export const ServerSettingsPatch = Schema.Struct({
+    */
+   mcpServers: Schema.optionalKey(Schema.Record(McpServerName, Schema.NullOr(McpServerConfig))),
+   disabledSkills: Schema.optionalKey(DisabledSkills),
++  workspacePresets: Schema.optionalKey(SyncedWorkspacePresets),
+ });
+ export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
+ 
+diff --git a/packages/shared/src/serverSettings.test.ts b/packages/shared/src/serverSettings.test.ts
+index 01e0b67fe84b3b292a23253d255750e92dcbad95..8c691b06d1b23daa4173c7df2889c63fee40a8e8 100644
+--- a/packages/shared/src/serverSettings.test.ts
++++ b/packages/shared/src/serverSettings.test.ts
+@@ -88,6 +88,27 @@ describe("serverSettings helpers", () => {
+     expect([on.idleCompaction, on.compactIdleThreads]).toEqual(["beforeCacheExpires", true]);
+   });
+ 
++  it("replaces the synced workspace preset list instead of merging it by index", () => {
++    const preset = (id: string, name: string) => ({
++      id,
++      name,
++      updatedAt: "2026-12-01T10:00:00.000Z",
++      order: 0,
++      environmentScopeKeys: [],
++      projectFilterMode: "include" as const,
++      projectScopeKeys: [],
++      projectExcludeKeys: [],
++      mobileWidgetSlot: "auto" as const,
++      pinToMobileQuickActions: false,
++    });
++    const two = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
++      workspacePresets: [preset("a", "Deep work"), preset("b", "Review")],
++    });
++    expect(
++      applyServerSettingsPatch(two, { workspacePresets: [preset("b", "Review")] }).workspacePresets,
++    ).toEqual([preset("b", "Review")]);
++  });
++
+   it("changes a cleanup rule without replacing the machine's other rules", () => {
+     const enabled = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+       storageCleanup: { worktreeAfterDays: 8, worktreeOnMerge: true, logsAfterDays: 30 },
+diff --git a/packages/shared/src/serverSettings.ts b/packages/shared/src/serverSettings.ts
+index 693a8b7ed8b07e0603503910cea14c1355976374..ce1f44189ba1165b906221da3335a55d871b1716 100644
+--- a/packages/shared/src/serverSettings.ts
++++ b/packages/shared/src/serverSettings.ts
+@@ -650,6 +650,7 @@ export function applyServerSettingsPatch(
+       ? { mcpServers: mergeSettingsEntries(current.mcpServers, mcpServersPatch) }
+       : {}),
+     ...(patch.disabledSkills !== undefined ? { disabledSkills: patch.disabledSkills } : {}),
++    ...(patch.workspacePresets !== undefined ? { workspacePresets: patch.workspacePresets } : {}),
+     ...(patch.sourceControlWriterModelSelection !== undefined
+       ? { sourceControlWriterModelSelection: patch.sourceControlWriterModelSelection }
+       : {}),

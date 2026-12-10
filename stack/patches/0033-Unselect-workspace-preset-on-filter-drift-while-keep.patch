@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mateusz Choma <chomamateusz@gmail.com>
+Date: Thu, 10 Dec 2026 12:03:57 +0100
+Subject: =?UTF-8?q?=F0=9F=8E=9B=EF=B8=8F=20Unselect=20workspace=20preset?=
+ =?UTF-8?q?=20on=20filter=20drift=20while=20keeping=20quick=20update?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+When the sidebar filters drift from the active preset, the switcher no longer shows the preset name with a dirty dot. It shows Custom while any machine or project filter is set and Workspace presets once they are cleared, drops the preset's checkmark in the list, and keeps Update "<name>" at the top of the menu; the tooltip and accessible name say which preset the state was modified from.
+---
+ .../sidebar/SidebarPresetRow.browser.test.tsx | 39 +++++++++++++-----
+ .../components/sidebar/SidebarPresetRow.css   |  8 ----
+ .../components/sidebar/SidebarPresetRow.tsx   | 40 ++++++++++++-------
+ 3 files changed, 56 insertions(+), 31 deletions(-)
+
+diff --git a/apps/web/src/components/sidebar/SidebarPresetRow.browser.test.tsx b/apps/web/src/components/sidebar/SidebarPresetRow.browser.test.tsx
+index 37c0c6bfb9a59edd72761817cf36d9aa7313c534..7890e7b8c2c04335b207030ee2d80be94587bf66 100644
+--- a/apps/web/src/components/sidebar/SidebarPresetRow.browser.test.tsx
++++ b/apps/web/src/components/sidebar/SidebarPresetRow.browser.test.tsx
+@@ -66,6 +66,13 @@ function setup(overrides?: {
+   });
+ }
+ 
++function checkedPresetMenuItemText(): string | null {
++  return (
++    document.querySelector('[role="menuitem"] svg.lucide-check')?.closest('[role="menuitem"]')
++      ?.textContent ?? null
++  );
++}
++
+ function Harness() {
+   return (
+     <ToastProvider>
+@@ -82,25 +89,39 @@ function Harness() {
+   );
+ }
+ 
+-it("renders active preset, shows dirty dot on drift, and switches presets on click", async () => {
++it("unselects the preset on filter drift but keeps its quick update", async () => {
+   setup();
+   using applySpy = vi.spyOn(useWorkspacePresetsStore.getState(), "applyPreset");
+   await using screen = await render(<Harness />);
+ 
+-  await expect.element(screen.getByRole("button", { name: /Deep work/ })).toBeVisible();
+-  expect(document.querySelector('[data-preset-row="dirty-dot"]')).toBeNull();
++  await userEvent.click(screen.getByRole("button", { name: "Workspace preset: Deep work" }));
++  await expect.element(page.getByRole("menuitem", { name: 'Update "Deep work"' })).toBeVisible();
++  expect(checkedPresetMenuItemText()).toContain("Deep work");
++  await userEvent.keyboard("{Escape}");
+ 
+   useUiStateStore.getState().setSidebarEnvironmentScopeKeys([]);
+-  await vi.waitFor(() => {
+-    expect(document.querySelector('[data-preset-row="dirty-dot"]')).not.toBeNull();
++  await expect
++    .element(
++      screen.getByRole("button", { name: "Workspace preset: Custom (modified from Deep work)" }),
++    )
++    .toBeVisible();
++
++  useUiStateStore.getState().setSidebarProjectExcludeKeys([]);
++  const trigger = screen.getByRole("button", {
++    name: "Workspace preset: Workspace presets (modified from Deep work)",
+   });
++  await expect.element(trigger).toBeVisible();
++  expect(trigger.element().textContent).not.toContain("Deep work");
+ 
+-  await userEvent.click(screen.getByRole("button", { name: /Deep work \(modified\)/ }));
+-  await expect.element(page.getByRole("menuitem", { name: /All clear/ })).toBeVisible();
+-  await userEvent.click(page.getByRole("menuitem", { name: /All clear/ }));
++  await userEvent.click(trigger);
++  await expect.element(page.getByRole("menuitem", { name: 'Update "Deep work"' })).toBeVisible();
++  expect(checkedPresetMenuItemText()).toBeNull();
+ 
++  await userEvent.click(page.getByRole("menuitem", { name: /All clear/ }));
+   expect(applySpy).toHaveBeenCalledWith("preset-b", undefined);
+-  await expect.element(screen.getByRole("button", { name: /All clear/ })).toBeVisible();
++  await expect
++    .element(screen.getByRole("button", { name: "Workspace preset: All clear" }))
++    .toBeVisible();
+ });
+ 
+ it("saves a new preset from the Save current as preset dialog", async () => {
+diff --git a/apps/web/src/components/sidebar/SidebarPresetRow.css b/apps/web/src/components/sidebar/SidebarPresetRow.css
+index 887b48179cddc6ed787f7fbe442c5e27d2636d12..b1f8e2e15549d81b208fc715aefbef90f2c0f2c1 100644
+--- a/apps/web/src/components/sidebar/SidebarPresetRow.css
++++ b/apps/web/src/components/sidebar/SidebarPresetRow.css
+@@ -39,11 +39,3 @@
+   white-space: nowrap;
+   text-align: start;
+ }
+-
+-[data-preset-row="dirty-dot"] {
+-  width: 6px;
+-  height: 6px;
+-  border-radius: 9999px;
+-  flex-shrink: 0;
+-  background: var(--primary);
+-}
+diff --git a/apps/web/src/components/sidebar/SidebarPresetRow.tsx b/apps/web/src/components/sidebar/SidebarPresetRow.tsx
+index 5d283f49737f7d0656831f05c40050d7a764418a..4c0035d89ddaf9cd7c0558ccf6adc30c311c821d 100644
+--- a/apps/web/src/components/sidebar/SidebarPresetRow.tsx
++++ b/apps/web/src/components/sidebar/SidebarPresetRow.tsx
+@@ -71,7 +71,16 @@ export function SidebarPresetRow() {
+     currentSidebarOpen: sidebarOpen,
+     isSecondaryWindow,
+   });
+-  const label = activePreset ? activePreset.name : gt`Workspace presets`;
++  const hasActiveFilters =
++    environmentScopeKeys.length > 0 ||
++    (projectFilterMode === "include" ? projectScopeKeys.length > 0 : projectExcludeKeys.length > 0);
++  const matchedPreset = modified ? null : activePreset;
++  const label = matchedPreset
++    ? matchedPreset.name
++    : modified && hasActiveFilters
++      ? gt({ context: "sidebar filters that match no saved workspace preset" })`Custom`
++      : gt`Workspace presets`;
++  const modifiedFromName = modified && activePreset ? activePreset.name : null;
+ 
+   const handleApply = async (id: string, options?: { readonly filtersOnly?: boolean }) => {
+     setOpen(false);
+@@ -144,9 +153,9 @@ export function SidebarPresetRow() {
+                     type="button"
+                     data-preset-row="trigger"
+                     aria-label={
+-                      modified
+-                        ? gt`Workspace preset: ${{ label }} (modified)`
+-                        : gt`Workspace preset: ${{ label }}`
++                      modifiedFromName === null
++                        ? gt`Workspace preset: ${{ label }}`
++                        : gt`Workspace preset: ${{ label }} (modified from ${{ name: modifiedFromName }})`
+                     }
+                   />
+                 }
+@@ -155,24 +164,27 @@ export function SidebarPresetRow() {
+           >
+             <LayersIcon className="size-4 shrink-0" />
+             <span data-preset-row="label">{label}</span>
+-            {modified ? <span data-preset-row="dirty-dot" aria-hidden="true" /> : null}
+             <ChevronDownIcon className="size-3.5 shrink-0" />
+           </TooltipTrigger>
+           <TooltipPopup side="bottom">
+-            {activePreset ? (
++            {matchedPreset ? (
+               <span className="flex flex-col gap-0.5">
+-                <span>
+-                  {activePreset.name}
+-                  {modified ? ` (${gt`modified`})` : ""}
+-                </span>
++                <span>{matchedPreset.name}</span>
+                 <span className="text-muted-foreground text-xs">
+-                  {formatWorkspacePresetSummary(activePreset.mainWindow.filter, {
+-                    includeWindowLayout: isElectron && activePreset.includeWindowLayout,
+-                    secondaryWindowCount: activePreset.secondaryWindows.length,
++                  {formatWorkspacePresetSummary(matchedPreset.mainWindow.filter, {
++                    includeWindowLayout: isElectron && matchedPreset.includeWindowLayout,
++                    secondaryWindowCount: matchedPreset.secondaryWindows.length,
+                     resolve: messages,
+                   })}
+                 </span>
+               </span>
++            ) : modifiedFromName !== null ? (
++              <span className="flex flex-col gap-0.5">
++                <span>{label}</span>
++                <span className="text-muted-foreground text-xs">
++                  {gt`Modified from "${{ name: modifiedFromName }}"`}
++                </span>
++              </span>
+             ) : (
+               gt`Workspace presets`
+             )}
+@@ -180,7 +192,7 @@ export function SidebarPresetRow() {
+         </Tooltip>
+         <MenuPopup align="start">
+           {presets.map((preset) => {
+-            const isActive = preset.id === activePresetId;
++            const isActive = preset.id === matchedPreset?.id;
+             const detail =
+               isElectron && preset.includeWindowLayout
+                 ? gt`${plural(
