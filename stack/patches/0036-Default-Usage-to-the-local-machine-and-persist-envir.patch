@@ -1,0 +1,277 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mateusz Choma <chomamateusz@gmail.com>
+Date: Thu, 10 Dec 2026 20:09:26 +0100
+Subject: =?UTF-8?q?=F0=9F=8E=AF=20Default=20Usage=20to=20the=20local=20mac?=
+ =?UTF-8?q?hine=20and=20persist=20environment=20filter?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Behaviours:
+- Default the Usage page (Limits, Cost, Tokens) environment filter to the local/primary machine (localEnvironmentIdAtom) instead of all connected environments so accounts logged in on both the primary machine and linked hosts are not duplicated by default.
+- Persist Usage environment filter changes in usagePagePreferences (localStorage) as "local", "all", or an explicit list of environment IDs, keeping existing saves without environmentScope compatible and falling back to the local machine when a saved selection is empty or only references removed environments.
+- Keep an in-menu uncheck-all action ephemeral while the Usage modal stays open so closing Usage without re-selecting a machine does not persist a blank view, and avoid collapsing a single-environment toggle to "all".
+
+Files:
+
+apps/web:
+- apps/web/src/components/usage/usagePagePreferences.ts
+- apps/web/src/components/usage/UsagePage.tsx
+- apps/web/src/components/usage/usagePagePreferences.test.ts
+
+Tests:
+- apps/web/src/components/usage/usagePagePreferences.test.ts
+---
+ apps/web/src/components/usage/UsagePage.tsx   | 32 +++++++++--
+ .../usage/usagePagePreferences.test.ts        | 52 ++++++++++++++++-
+ .../components/usage/usagePagePreferences.ts  | 56 ++++++++++++++++++-
+ 3 files changed, 131 insertions(+), 9 deletions(-)
+
+diff --git a/apps/web/src/components/usage/UsagePage.tsx b/apps/web/src/components/usage/UsagePage.tsx
+index 573b7d8985b43d330ce86945f0dec9ec54977ba9..fa404bbb061c13cae9115a3bab67220a4baf32de 100644
+--- a/apps/web/src/components/usage/UsagePage.tsx
++++ b/apps/web/src/components/usage/UsagePage.tsx
+@@ -42,6 +42,7 @@ import { usePrimarySettings } from "../../hooks/useSettings";
+ import { resolveHour12 } from "../../timestampFormat";
+ import { appAtomRegistry } from "~/rpc/atomRegistry";
+ import { environmentPresentations } from "../../state/presentation";
++import { localEnvironmentIdAtom } from "../../state/primaryEnvironment";
+ import { primaryServerKeybindingsAtom, serverEnvironment } from "../../state/server";
+ import { isCommandPaletteOpen } from "../../commandPaletteBus";
+ import { isModelPickerOpen } from "../../modelPickerVisibility";
+@@ -111,7 +112,9 @@ import {
+ } from "./usageProviders";
+ import {
+   readUsagePagePreferences,
++  resolveUsageEnvironmentIds,
+   saveUsagePagePreferences,
++  toUsageEnvironmentScope,
+   type UsagePagePreferences,
+ } from "./usagePagePreferences";
+ 
+@@ -217,8 +220,16 @@ export function UsagePage() {
+   const refreshingRef = useRef(false);
+   const modalActionsRef = useRef<DialogPrimitive.Root.Actions | null>(null);
+   const [priceDialog, setPriceDialog] = useState<{ readonly model?: string } | null>(null);
+-  const [selectedEnvironmentIds, setSelectedEnvironmentIds] =
+-    useState<ReadonlySet<EnvironmentId> | null>(null);
++  const [emptyEnvironmentSelection, setEmptyEnvironmentSelection] = useState(false);
++  const presentations = useAtomValue(environmentPresentations.presentationsAtom);
++  const localEnvironmentId = useAtomValue(localEnvironmentIdAtom);
++  const selectedEnvironmentIds = emptyEnvironmentSelection
++    ? new Set<EnvironmentId>()
++    : resolveUsageEnvironmentIds(
++        preferences.environmentScope,
++        localEnvironmentId,
++        new Set(presentations.keys()),
++      );
+   const hiddenProviders = new Set(preferences.hiddenProviders);
+   const { days: windowDays, window } = windowSelection;
+   const {
+@@ -234,7 +245,6 @@ export function UsagePage() {
+   const shownHourly = shownWindow.resolution === "hour";
+   const refreshingUsage = isRefreshing && !showingLimits;
+   const showingKept = shown !== null && shown.window !== window;
+-  const presentations = useAtomValue(environmentPresentations.presentationsAtom);
+   const presentationsWithProviders = useAtomValue(
+     environmentPresentations.presentationsWithProvidersAtom,
+   );
+@@ -271,6 +281,16 @@ export function UsagePage() {
+     if (nextMetric === "limits") setLimitsNow(Date.now());
+     updatePreferences({ metric: nextMetric });
+   };
++  const selectEnvironments = (next: ReadonlySet<EnvironmentId> | null) => {
++    if (next !== null && next.size === 0) {
++      setEmptyEnvironmentSelection(true);
++      return;
++    }
++    setEmptyEnvironmentSelection(false);
++    updatePreferences({
++      environmentScope: toUsageEnvironmentScope(next, localEnvironmentId),
++    });
++  };
+   const refreshLimits = (automatic = false) =>
+     // Settled so the timestamp still advances when a refresh throws.
+     settlePromise(() =>
+@@ -408,7 +428,7 @@ export function UsagePage() {
+             environments={environments}
+             selectedEnvironments={selectedEnvironments}
+             selectedEnvironmentIds={selectedEnvironmentIds}
+-            onSelectionChange={setSelectedEnvironmentIds}
++            onSelectionChange={selectEnvironments}
+             showUsageStatus={!showingLimits}
+             refreshing={refreshingUsage}
+             isPartial={isPartial}
+@@ -1347,7 +1367,9 @@ function UsageEnvironmentFilter({
+                   const next = new Set(selectedEnvironments.map((entry) => entry.environmentId));
+                   if (nextChecked) next.add(environment.environmentId);
+                   else next.delete(environment.environmentId);
+-                  onSelectionChange(next.size === environments.length ? null : next);
++                  onSelectionChange(
++                    next.size === environments.length && environments.length > 1 ? null : next,
++                  );
+                 }}
+               >
+                 <span className="flex min-w-0 items-center gap-2">
+diff --git a/apps/web/src/components/usage/usagePagePreferences.test.ts b/apps/web/src/components/usage/usagePagePreferences.test.ts
+index 220a71fdb440d37b4e3bf72e0675bd6cc1084913..5da12db2899e1dbb8f30c0942b80b41bbb297439 100644
+--- a/apps/web/src/components/usage/usagePagePreferences.test.ts
++++ b/apps/web/src/components/usage/usagePagePreferences.test.ts
+@@ -1,8 +1,17 @@
++import { EnvironmentId } from "@t3tools/contracts";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+ 
+-import { readUsagePagePreferences, saveUsagePagePreferences } from "./usagePagePreferences";
++import {
++  readUsagePagePreferences,
++  resolveUsageEnvironmentIds,
++  saveUsagePagePreferences,
++  toUsageEnvironmentScope,
++} from "./usagePagePreferences";
+ 
+ const key = "t3code:usage-page-preferences:v1";
++const macbook = EnvironmentId.make("env-macbook");
++const hp = EnvironmentId.make("env-hp");
++const m1 = EnvironmentId.make("env-m1");
+ let values: Map<string, string>;
+ let storage: Pick<Storage, "getItem" | "setItem">;
+ 
+@@ -24,10 +33,21 @@ afterEach(() => {
+ });
+ 
+ describe("Usage page preferences", () => {
+-  it("round-trips the all-time range with provider preferences", () => {
+-    const preferences = { metric: "cost", windowDays: "all", hiddenProviders: ["codex"] } as const;
++  it("round-trips the all-time range with provider and environment preferences", () => {
++    const preferences = {
++      metric: "cost",
++      windowDays: "all",
++      hiddenProviders: ["codex"],
++      environmentScope: [macbook, m1],
++    } as const;
+     saveUsagePagePreferences(preferences);
+     expect(readUsagePagePreferences()).toEqual(preferences);
++
++    saveUsagePagePreferences({ metric: "limits", windowDays: 30, environmentScope: "all" });
++    expect(readUsagePagePreferences().environmentScope).toBe("all");
++
++    saveUsagePagePreferences({ metric: "limits", windowDays: 30, environmentScope: "local" });
++    expect(readUsagePagePreferences().environmentScope).toBe("local");
+   });
+ 
+   it("round-trips hidden providers and reads older saves without them", () => {
+@@ -38,11 +58,37 @@ describe("Usage page preferences", () => {
+     expect(readUsagePagePreferences()).toEqual({ metric: "tokens", windowDays: 30 });
+   });
+ 
++  it("defaults usage environments to the local machine and respects explicit saved scopes", () => {
++    const known = new Set([macbook, hp, m1]);
++
++    expect(resolveUsageEnvironmentIds(undefined, macbook, known)).toEqual(new Set([macbook]));
++    expect(resolveUsageEnvironmentIds("local", macbook, known)).toEqual(new Set([macbook]));
++    expect(resolveUsageEnvironmentIds("local", null, known)).toBeNull();
++    expect(resolveUsageEnvironmentIds("local", macbook, new Set([hp]))).toBeNull();
++    expect(resolveUsageEnvironmentIds("all", macbook, known)).toBeNull();
++    expect(resolveUsageEnvironmentIds([macbook, m1], macbook, known)).toEqual(
++      new Set([macbook, m1]),
++    );
++    expect(resolveUsageEnvironmentIds([], macbook, known)).toEqual(new Set([macbook]));
++    expect(resolveUsageEnvironmentIds([EnvironmentId.make("env-removed")], macbook, known)).toEqual(
++      new Set([macbook]),
++    );
++  });
++
++  it("encodes environment selections back to local, all, or explicit ids", () => {
++    expect(toUsageEnvironmentScope(null, macbook)).toBe("all");
++    expect(toUsageEnvironmentScope(new Set([macbook]), macbook)).toBe("local");
++    expect(toUsageEnvironmentScope(new Set([hp]), macbook)).toEqual([hp]);
++    expect(toUsageEnvironmentScope(new Set([macbook, hp]), macbook)).toEqual([macbook, hp]);
++    expect(toUsageEnvironmentScope(new Set([macbook]), null)).toEqual([macbook]);
++  });
++
+   // regression: #10189 an invalid saved usage selection was never replaced
+   it.each([
+     "not-json",
+     '{"metric":"unknown","windowDays":7}',
+     '{"metric":"cost","windowDays":365}',
++    '{"metric":"limits","windowDays":30,"environmentScope":"invalid"}',
+   ])("replaces invalid preferences on the next save: %s", (value) => {
+     values.set(key, value);
+     expect(readUsagePagePreferences()).toEqual({ metric: "limits", windowDays: 30 });
+diff --git a/apps/web/src/components/usage/usagePagePreferences.ts b/apps/web/src/components/usage/usagePagePreferences.ts
+index 98bb7e393b33f2d0111cbae92d5a77e53798e23e..2614bd4712fb5d9a5002564c3010e688c1716c9e 100644
+--- a/apps/web/src/components/usage/usagePagePreferences.ts
++++ b/apps/web/src/components/usage/usagePagePreferences.ts
+@@ -1,13 +1,21 @@
+-import { UsageProviderKind } from "@t3tools/contracts";
++import { EnvironmentId, UsageProviderKind } from "@t3tools/contracts";
+ import * as Schema from "effect/Schema";
+ 
+ import { getLocalStorageItem, setLocalStorageItem } from "../../hooks/useLocalStorage";
+ 
+ const STORAGE_KEY = "t3code:usage-page-preferences:v1";
++const UsageEnvironmentScopeSchema = Schema.Union([
++  Schema.Literal("local"),
++  Schema.Literal("all"),
++  Schema.Array(EnvironmentId),
++]);
++export type UsageEnvironmentScope = typeof UsageEnvironmentScopeSchema.Type;
++
+ const UsagePagePreferencesSchema = Schema.Struct({
+   metric: Schema.Literals(["cost", "tokens", "limits"]),
+   windowDays: Schema.Literals([1, 7, 30, 90, "all"]),
+   hiddenProviders: Schema.optional(Schema.Array(UsageProviderKind)),
++  environmentScope: Schema.optional(UsageEnvironmentScopeSchema),
+ });
+ export type UsagePagePreferences = typeof UsagePagePreferencesSchema.Type;
+ 
+@@ -29,3 +37,49 @@ export function saveUsagePagePreferences(preferences: UsagePagePreferences): voi
+     console.error("Could not save Usage page preferences.", error);
+   }
+ }
++
++function defaultLocalEnvironmentIds(
++  localEnvironmentId: EnvironmentId | null,
++  knownEnvironmentIds: ReadonlySet<EnvironmentId>,
++): ReadonlySet<EnvironmentId> | null {
++  if (localEnvironmentId === null) {
++    return null;
++  }
++  if (knownEnvironmentIds.size > 0 && !knownEnvironmentIds.has(localEnvironmentId)) {
++    return null;
++  }
++  return new Set([localEnvironmentId]);
++}
++
++export function resolveUsageEnvironmentIds(
++  scope: UsageEnvironmentScope | undefined,
++  localEnvironmentId: EnvironmentId | null,
++  knownEnvironmentIds: ReadonlySet<EnvironmentId>,
++): ReadonlySet<EnvironmentId> | null {
++  if (scope === undefined || scope === "local") {
++    return defaultLocalEnvironmentIds(localEnvironmentId, knownEnvironmentIds);
++  }
++  if (scope === "all") {
++    return null;
++  }
++  if (scope.length === 0) {
++    return defaultLocalEnvironmentIds(localEnvironmentId, knownEnvironmentIds);
++  }
++  if (knownEnvironmentIds.size > 0 && !scope.some((id) => knownEnvironmentIds.has(id))) {
++    return defaultLocalEnvironmentIds(localEnvironmentId, knownEnvironmentIds);
++  }
++  return new Set(scope);
++}
++
++export function toUsageEnvironmentScope(
++  selection: ReadonlySet<EnvironmentId> | null,
++  localEnvironmentId: EnvironmentId | null,
++): UsageEnvironmentScope {
++  if (selection === null) {
++    return "all";
++  }
++  if (localEnvironmentId !== null && selection.size === 1 && selection.has(localEnvironmentId)) {
++    return "local";
++  }
++  return [...selection];
++}
