@@ -1,0 +1,2816 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mateusz Choma <chomamateusz@gmail.com>
+Date: Fri, 11 Dec 2026 22:52:03 +0100
+Subject: =?UTF-8?q?=F0=9F=93=B1=20Fix=20widget=20preset=20back-loop=20and?=
+ =?UTF-8?q?=20add=204/8-tile=20adaptive=20widgets=20with=20threads?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- Reset the root stack back to the existing Home route (homeLinkAction) and switch the active workspace tab to threads when a Home or workspace preset deep link arrives while another thread, settings page, or modal is open, preventing React Navigation from pushing a duplicate Home route above Thread that trapped iOS Back in a snap-back loop.
+- Split iOS workspace widgets into Small WorkspaceLauncher (systemSmall, max 4 configurable tiles) and WorkspaceLauncherLarge (systemMedium/systemLarge, max 8 configurable tiles), adding an explicit Empty (none) slot option and adaptive icon/card grids: 1 big card, 2 stacked rows, 3-4 tiles in a 2x2 grid (4-cell grid), and 5-8 tiles in a 4x2 (Medium) or 2x4 (Large) grid.
+- Add native SwiftUI rendering and T3OpenWidgetURLIntent (openAppWhenRun = true) via withWorkspaceLauncherNativeWidget.cjs plus T3NativeControlsModule event/cold-start delivery so all 2-4 tiles in systemSmall widgets are independently tappable without Universal Links.
+- Support pinning specific non-archived threads (pinned first, then newest updatedAt) in widget Edit Widget pickers with direct thread deep links, and extend synced mobileWidgetSlot to tiles 1-8 across contracts, web, and mobile.
+
+Files:
+packages/contracts:
+- packages/contracts/src/settings.ts
+apps/web:
+- apps/web/src/components/WorkspacePresetDialog.tsx
+apps/mobile:
+- apps/mobile/app.config.ts
+- apps/mobile/modules/t3-native-controls/ios/T3NativeControlsModule.swift
+- apps/mobile/plugins/withWorkspaceLauncherNativeWidget.cjs
+- apps/mobile/src/App.tsx
+- apps/mobile/src/features/layout/workspace/WorkspaceTabsContext.tsx
+- apps/mobile/src/features/layout/workspace/workspace-detail-selection.ts
+- apps/mobile/src/features/settings/SettingsWorkspacePresetsRouteScreen.tsx
+- apps/mobile/src/native/iosWidgetOpenUrl.ts
+- apps/mobile/src/widgets/WorkspaceLauncherCoordinator.tsx
+- apps/mobile/src/widgets/WorkspaceLauncherLargeWidget.tsx
+- apps/mobile/src/widgets/WorkspaceLauncherWidget.tsx
+- apps/mobile/src/widgets/publishWorkspaceLauncher.ios.ts
+- apps/mobile/src/widgets/workspaceLauncherSnapshot.ts
+- apps/mobile/src/widgets/workspaceLauncherWidgetPresence.ts
+- apps/mobile/src/i18n/translations/*.json
+
+Tests:
+- apps/mobile/app.config.test.ts
+- apps/mobile/plugins/withWorkspaceLauncherNativeWidget.test.ts
+- apps/mobile/src/features/layout/workspace/workspace-detail-selection.test.ts
+- apps/mobile/src/native/iosWidgetOpenUrl.test.ts
+- apps/mobile/src/widgets/workspaceLauncherSnapshot.test.ts
+- apps/mobile/src/widgets/WorkspaceLauncherWidget.test.tsx
+---
+ apps/mobile/app.config.test.ts                |  46 +-
+ apps/mobile/app.config.ts                     |  93 ++-
+ .../ios/T3NativeControlsModule.swift          |  42 +-
+ .../withWorkspaceLauncherNativeWidget.cjs     | 597 ++++++++++++++++++
+ .../withWorkspaceLauncherNativeWidget.test.ts |  44 ++
+ apps/mobile/src/App.tsx                       |  32 +-
+ .../layout/workspace/WorkspaceTabsContext.tsx |  34 +-
+ .../workspace-detail-selection.test.ts        |  29 +
+ .../workspace/workspace-detail-selection.ts   |  23 +
+ .../SettingsWorkspacePresetsRouteScreen.tsx   |   2 +
+ apps/mobile/src/i18n/translations/de.json     |   4 +-
+ apps/mobile/src/i18n/translations/en.json     |   4 +-
+ apps/mobile/src/i18n/translations/es.json     |   4 +-
+ apps/mobile/src/i18n/translations/fr.json     |   4 +-
+ apps/mobile/src/i18n/translations/ja.json     |   4 +-
+ apps/mobile/src/i18n/translations/ko.json     |   4 +-
+ apps/mobile/src/i18n/translations/pl.json     |   4 +-
+ apps/mobile/src/i18n/translations/pt-BR.json  |   4 +-
+ apps/mobile/src/i18n/translations/ru.json     |   4 +-
+ apps/mobile/src/i18n/translations/sv.json     |   4 +-
+ apps/mobile/src/i18n/translations/zh.json     |   4 +-
+ .../src/native/iosWidgetOpenUrl.test.ts       |  27 +
+ apps/mobile/src/native/iosWidgetOpenUrl.ts    |  53 ++
+ .../widgets/WorkspaceLauncherCoordinator.tsx  |  35 +-
+ .../widgets/WorkspaceLauncherLargeWidget.tsx  | 211 +++++++
+ .../widgets/WorkspaceLauncherWidget.test.tsx  |  98 ++-
+ .../src/widgets/WorkspaceLauncherWidget.tsx   | 108 +++-
+ .../widgets/publishWorkspaceLauncher.ios.ts   |  21 +-
+ .../widgets/workspaceLauncherSnapshot.test.ts | 166 ++++-
+ .../src/widgets/workspaceLauncherSnapshot.ts  | 243 +++++--
+ .../workspaceLauncherWidgetPresence.ts        |  10 +-
+ .../src/components/WorkspacePresetDialog.tsx  |   4 +-
+ packages/contracts/src/settings.ts            |   2 +
+ 33 files changed, 1755 insertions(+), 209 deletions(-)
+ create mode 100644 apps/mobile/plugins/withWorkspaceLauncherNativeWidget.cjs
+ create mode 100644 apps/mobile/plugins/withWorkspaceLauncherNativeWidget.test.ts
+ create mode 100644 apps/mobile/src/native/iosWidgetOpenUrl.test.ts
+ create mode 100644 apps/mobile/src/native/iosWidgetOpenUrl.ts
+ create mode 100644 apps/mobile/src/widgets/WorkspaceLauncherLargeWidget.tsx
+
+diff --git a/apps/mobile/app.config.test.ts b/apps/mobile/app.config.test.ts
+index e648f02b3a6730ec8a38c5ef723926c84af9f9d9..acf5a725a6d5f3724ed75469c8fbedb51be00527 100644
+--- a/apps/mobile/app.config.test.ts
++++ b/apps/mobile/app.config.test.ts
+@@ -44,26 +44,52 @@ it.each([
+   expect(assetLinks.map((link) => link.target.package_name)).toContain(identifier);
+ });
+ 
+-it("registers the iOS workspace launcher widget with six configurable tiles", async () => {
++it("registers Small (4-slot) and Large (8-slot) iOS workspace launcher widgets", async () => {
+   const config = await loadConfig(undefined);
+-  const widgets = config.plugins?.find(
++  const plugins = config.plugins ?? [];
++  const nativeWidgetIndex = plugins.indexOf("./plugins/withWorkspaceLauncherNativeWidget.cjs");
++  const expoWidgetsIndex = plugins.findIndex(
+     (plugin) => Array.isArray(plugin) && plugin[0] === "expo-widgets",
+-  )?.[1] as {
++  );
++  expect(nativeWidgetIndex).toBeGreaterThanOrEqual(0);
++  expect(nativeWidgetIndex).toBeLessThan(expoWidgetsIndex);
++
++  const widgets = (plugins[expoWidgetsIndex] as readonly [string, unknown])[1] as {
+     readonly widgets: ReadonlyArray<{
+       readonly name: string;
+       readonly android: unknown;
+       readonly ios: {
+         readonly supportedFamilies: ReadonlyArray<string>;
+-        readonly configuration: { readonly parameters: Record<string, { dynamic?: boolean }> };
++        readonly configuration: {
++          readonly parameters: Record<
++            string,
++            { dynamic?: boolean; values?: ReadonlyArray<{ value: string }> }
++          >;
++        };
+       };
+     }>;
+   };
+-  const launcher = widgets.widgets.find((widget) => widget.name === "WorkspaceLauncher");
+-  expect(launcher?.android).toBeNull();
+-  expect(launcher?.ios.supportedFamilies).toEqual(["systemSmall", "systemMedium", "systemLarge"]);
++  const small = widgets.widgets.find((widget) => widget.name === "WorkspaceLauncher");
++  expect(small?.android).toBeNull();
++  expect(small?.ios.supportedFamilies).toEqual(["systemSmall"]);
+   expect(
+-    Object.entries(launcher?.ios.configuration.parameters ?? {}).map(
+-      ([name, parameter]) => `${name}:${parameter.dynamic}`,
++    Object.entries(small?.ios.configuration.parameters ?? {}).map(
++      ([name, parameter]) =>
++        `${name}:${parameter.dynamic}:${parameter.values?.map((v) => v.value).join(",")}`,
+     ),
+-  ).toEqual(["slot1", "slot2", "slot3", "slot4", "slot5", "slot6"].map((name) => `${name}:true`));
++  ).toEqual(["slot1", "slot2", "slot3", "slot4"].map((name) => `${name}:true:auto,none`));
++
++  const large = widgets.widgets.find((widget) => widget.name === "WorkspaceLauncherLarge");
++  expect(large?.android).toBeNull();
++  expect(large?.ios.supportedFamilies).toEqual(["systemMedium", "systemLarge"]);
++  expect(
++    Object.entries(large?.ios.configuration.parameters ?? {}).map(
++      ([name, parameter]) =>
++        `${name}:${parameter.dynamic}:${parameter.values?.map((v) => v.value).join(",")}`,
++    ),
++  ).toEqual(
++    ["slot1", "slot2", "slot3", "slot4", "slot5", "slot6", "slot7", "slot8"].map(
++      (name) => `${name}:true:auto,none`,
++    ),
++  );
+ });
+diff --git a/apps/mobile/app.config.ts b/apps/mobile/app.config.ts
+index b5ac8c8698966a3f66fd000b34ca8584540f6fc7..2479d9660331f00461962687a88b843239f40f70 100644
+--- a/apps/mobile/app.config.ts
++++ b/apps/mobile/app.config.ts
+@@ -129,6 +129,25 @@ const mesloFonts = {
+   bold: "./assets/fonts/MesloLGS-NF-Bold.ttf",
+ } as const;
+ 
++const workspaceLauncherSlotParam = (index: number) => ({
++  title: `Tile ${index}`,
++  type: "enum" as const,
++  dynamic: true,
++  default: "auto",
++  values: [
++    { name: "Auto", value: "auto" },
++    { name: "Empty", value: "none" },
++  ],
++});
++
++const workspaceLauncherSlots = (count: number) =>
++  Object.fromEntries(
++    Array.from({ length: count }, (_, index) => [
++      `slot${index + 1}`,
++      workspaceLauncherSlotParam(index + 1),
++    ]),
++  );
++
+ const widgetsPlugin: NonNullable<ExpoConfig["plugins"]>[number] = [
+   "expo-widgets",
+   {
+@@ -206,61 +225,33 @@ const widgetsPlugin: NonNullable<ExpoConfig["plugins"]>[number] = [
+       {
+         name: "WorkspaceLauncher",
+         displayName: "Workspaces",
+-        description: "Open saved machines and projects in one tap.",
++        description: "Open up to 4 saved presets, machines, or threads in one tap.",
+         android: null,
+         ios: {
+           configuration: {
+             title: "Workspaces",
+-            description: "Choose a preset or machine for each tile.",
+-            parameters: {
+-              slot1: {
+-                title: "Tile 1",
+-                type: "enum",
+-                dynamic: true,
+-                default: "auto",
+-                values: [{ name: "Auto", value: "auto" }],
+-              },
+-              slot2: {
+-                title: "Tile 2",
+-                type: "enum",
+-                dynamic: true,
+-                default: "auto",
+-                values: [{ name: "Auto", value: "auto" }],
+-              },
+-              slot3: {
+-                title: "Tile 3",
+-                type: "enum",
+-                dynamic: true,
+-                default: "auto",
+-                values: [{ name: "Auto", value: "auto" }],
+-              },
+-              slot4: {
+-                title: "Tile 4",
+-                type: "enum",
+-                dynamic: true,
+-                default: "auto",
+-                values: [{ name: "Auto", value: "auto" }],
+-              },
+-              slot5: {
+-                title: "Tile 5",
+-                type: "enum",
+-                dynamic: true,
+-                default: "auto",
+-                values: [{ name: "Auto", value: "auto" }],
+-              },
+-              slot6: {
+-                title: "Tile 6",
+-                type: "enum",
+-                dynamic: true,
+-                default: "auto",
+-                values: [{ name: "Auto", value: "auto" }],
+-              },
+-            },
++            description: "Choose up to 4 presets, machines, or threads.",
++            parameters: workspaceLauncherSlots(4),
+           },
+-          supportedFamilies: ["systemSmall", "systemMedium", "systemLarge"],
++          supportedFamilies: ["systemSmall"],
+           initialLayout: "./src/widgets/WorkspaceLauncherWidget.tsx",
+         },
+       },
++      {
++        name: "WorkspaceLauncherLarge",
++        displayName: "Workspaces",
++        description: "Open up to 8 saved presets, machines, or threads in one tap.",
++        android: null,
++        ios: {
++          configuration: {
++            title: "Workspaces",
++            description: "Choose up to 8 presets, machines, or threads.",
++            parameters: workspaceLauncherSlots(8),
++          },
++          supportedFamilies: ["systemMedium", "systemLarge"],
++          initialLayout: "./src/widgets/WorkspaceLauncherLargeWidget.tsx",
++        },
++      },
+     ],
+   },
+ ];
+@@ -522,7 +513,13 @@ const config: ExpoConfig = {
+     // Compile out the unused pedometer to avoid an iOS motion purpose string.
+     ["expo-sensors", { motionPermission: false }],
+     // Mods run in reverse order; expo-widgets must create and wipe the target before assets are added.
+-    ...(!isIosPersonalTeamBuild ? ["./plugins/withWidgetLogoAsset.cjs", widgetsPlugin] : []),
++    ...(!isIosPersonalTeamBuild
++      ? [
++          "./plugins/withWorkspaceLauncherNativeWidget.cjs",
++          "./plugins/withWidgetLogoAsset.cjs",
++          widgetsPlugin,
++        ]
++      : []),
+     "./plugins/withAndroidNetworkSecurityConfig.cjs",
+     "./plugins/withAndroidGradleHeap.cjs",
+     "./plugins/withAndroidInputBackground.cjs",
+diff --git a/apps/mobile/modules/t3-native-controls/ios/T3NativeControlsModule.swift b/apps/mobile/modules/t3-native-controls/ios/T3NativeControlsModule.swift
+index 4a6d4e526bdba4c07c4e42030c8a27d02b4fd40d..01e91827bf730611f6150ce40d080f0974ad4ed6 100644
+--- a/apps/mobile/modules/t3-native-controls/ios/T3NativeControlsModule.swift
++++ b/apps/mobile/modules/t3-native-controls/ios/T3NativeControlsModule.swift
+@@ -12,12 +12,13 @@ public final class T3NativeControlsModule: Module {
+   private var videoPresentation: T3NativeVideoPresentation?
+   private var filePresentation: T3NativeFilePresentation?
+   private var imageViewer: T3NativeImageViewer?
++  private var widgetOpenURLObserver: NSObjectProtocol?
+   /// The last file preview that closed. Written on main, read synchronously from JS.
+   private let filePreviewActivity = NSLock()
+   private var finishedFilePreview: String?
+ 
+   public func definition() -> ModuleDefinition {
+-    Events("videoPlaybackChange")
++    Events("videoPlaybackChange", "widgetOpenURL")
+     Constants {
+       if #available(iOS 26.0, *) {
+         return [
+@@ -177,6 +178,45 @@ public final class T3NativeControlsModule: Module {
+     Function("consumeInitialQuickActionHref") { () -> String? in
+       T3QuickActionLaunchStore.shared.consumeInitialHref()
+     }
++
++    Function("consumeInitialWidgetOpenURL") { () -> String? in
++      Self.consumePendingWidgetOpenURL()
++    }
++
++    OnStartObserving("widgetOpenURL") {
++      self.widgetOpenURLObserver = NotificationCenter.default.addObserver(
++        forName: Notification.Name("T3WidgetOpenURLNotification"),
++        object: nil,
++        queue: .main
++      ) { [weak self] notification in
++        let url = Self.consumePendingWidgetOpenURL() ?? (notification.userInfo?["url"] as? String)
++        if let url, !url.isEmpty {
++          self?.sendEvent("widgetOpenURL", ["url": url])
++        }
++      }
++    }
++
++    OnStopObserving("widgetOpenURL") {
++      if let observer = self.widgetOpenURLObserver {
++        NotificationCenter.default.removeObserver(observer)
++        self.widgetOpenURLObserver = nil
++      }
++    }
++  }
++
++  private static func consumePendingWidgetOpenURL() -> String? {
++    let defaults = UserDefaults.standard
++    guard let entry = defaults.dictionary(forKey: "T3PendingWidgetOpenURL") else { return nil }
++    defaults.removeObject(forKey: "T3PendingWidgetOpenURL")
++    guard
++      let url = entry["url"] as? String,
++      let pid = entry["pid"] as? Int,
++      pid == Int(ProcessInfo.processInfo.processIdentifier),
++      !url.isEmpty
++    else {
++      return nil
++    }
++    return url
+   }
+ 
+   // UIKit presenters are main-actor isolated rather than run on the JS thread
+diff --git a/apps/mobile/plugins/withWorkspaceLauncherNativeWidget.cjs b/apps/mobile/plugins/withWorkspaceLauncherNativeWidget.cjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ef43c216039ed49a7b8f9d4f1cffc337bc3b157f
+--- /dev/null
++++ b/apps/mobile/plugins/withWorkspaceLauncherNativeWidget.cjs
+@@ -0,0 +1,597 @@
++"use strict";
++
++const fs = require("fs");
++const path = require("path");
++const { IOSConfig, withDangerousMod, withXcodeProject } = require("expo/config-plugins");
++
++const TARGET_NAME = "ExpoWidgetsTarget";
++const INTENT_FILE = "T3WidgetOpenURLIntent.swift";
++const VIEW_FILE = "T3WorkspaceLauncherView.swift";
++
++const INTENT_SWIFT = `import AppIntents
++import Foundation
++
++@available(iOS 17.0, *)
++struct T3OpenWidgetURLIntent: AppIntent {
++  static var title: LocalizedStringResource = "Open Workspace"
++  static var isDiscoverable: Bool = false
++  static var openAppWhenRun: Bool = true
++
++  @Parameter(title: "URL")
++  var url: String?
++
++  init() {}
++
++  init(url: String?) {
++    self.url = url
++  }
++
++  @MainActor
++  func perform() async throws -> some IntentResult {
++    guard let url, !url.isEmpty else {
++      return .result()
++    }
++    UserDefaults.standard.set(
++      ["url": url, "pid": Int(ProcessInfo.processInfo.processIdentifier)],
++      forKey: "T3PendingWidgetOpenURL"
++    )
++    NotificationCenter.default.post(
++      name: Notification.Name("T3WidgetOpenURLNotification"),
++      object: nil,
++      userInfo: ["url": url]
++    )
++    return .result()
++  }
++}
++`;
++
++const LAUNCHER_VIEW_SWIFT = `import AppIntents
++import SwiftUI
++import WidgetKit
++
++@available(iOS 17.0, *)
++struct T3WorkspaceLauncherView: View {
++  @Environment(\\.widgetFamily) private var family
++  @Environment(\\.colorScheme) private var colorScheme
++  @Environment(\\.widgetRenderingMode) private var renderingMode
++  @Environment(\\.showsWidgetContainerBackground) private var showsContainerBackground
++
++  let props: [String: Any]?
++  let configuredSlots: [String?]
++
++  private struct Tile: Identifiable {
++    let id: String
++    let key: String
++    let kind: String
++    let title: String
++    let shortTitle: String
++    let glyph: String?
++    let subtitle: String
++    let status: String
++    let deepLink: String
++    let activeCount: Int
++    let attentionCount: Int
++    let mobileWidgetSlot: String?
++  }
++
++  private struct Palette {
++    let background: Color?
++    let foreground: Color?
++    let secondary: Color?
++    let track: Color?
++    let danger: Color?
++  }
++
++  private var isMonochrome: Bool {
++    renderingMode != .fullColor
++  }
++
++  private var appearance: String {
++    if let theme = props?["theme"] as? [String: Any],
++       let mode = theme["mode"] as? String,
++       mode == "light" || mode == "dark" {
++      return mode
++    }
++    return colorScheme == .dark ? "dark" : "light"
++  }
++
++  private var palette: Palette? {
++    guard !isMonochrome, showsContainerBackground else { return nil }
++    guard let theme = props?["theme"] as? [String: Any],
++          let colors = theme[appearance] as? [String: Any] else {
++      return nil
++    }
++    return Palette(
++      background: (colors["background"] as? String).flatMap(Self.colorFromHex),
++      foreground: (colors["foreground"] as? String).flatMap(Self.colorFromHex),
++      secondary: (colors["secondary"] as? String).flatMap(Self.colorFromHex),
++      track: (colors["track"] as? String).flatMap(Self.colorFromHex),
++      danger: (colors["danger"] as? String).flatMap(Self.colorFromHex)
++    )
++  }
++
++  private var primaryColor: Color {
++    palette?.foreground ?? .primary
++  }
++
++  private var secondaryColor: Color {
++    palette?.secondary ?? .secondary
++  }
++
++  private var tileBackgroundColor: Color {
++    palette?.track ?? (appearance == "dark" ? Color.white.opacity(0.12) : Color.black.opacity(0.06))
++  }
++
++  private var attentionColor: Color {
++    palette?.danger ?? (colorScheme == .light ? Color(red: 0.86, green: 0.15, blue: 0.15) : Color(red: 0.99, green: 0.65, blue: 0.65))
++  }
++
++  private var surfaceBackgroundColor: Color {
++    palette?.background ?? (appearance == "dark" ? Color(red: 0.11, green: 0.11, blue: 0.12) : .white)
++  }
++
++  private var emptyText: String {
++    if let text = props?["text"] as? [String: Any], let empty = text["empty"] as? String, !empty.isEmpty {
++      return empty
++    }
++    return "Open T3 Code to connect a machine."
++  }
++
++  private var resolvedTiles: [Tile] {
++    let rawItems = (props?["itemsByValue"] as? [String: Any]) ?? [:]
++    var itemsByValue: [String: Tile] = [:]
++    for (key, value) in rawItems {
++      guard let dict = value as? [String: Any],
++            let title = dict["title"] as? String,
++            let deepLink = dict["deepLink"] as? String else {
++        continue
++      }
++      let shortTitle = (dict["shortTitle"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? title
++      let glyph = (dict["glyph"] as? String).flatMap { $0.isEmpty ? nil : $0 }
++      itemsByValue[key] = Tile(
++        id: key,
++        key: key,
++        kind: (dict["kind"] as? String) ?? "preset",
++        title: title,
++        shortTitle: shortTitle,
++        glyph: glyph,
++        subtitle: (dict["subtitle"] as? String) ?? "",
++        status: (dict["status"] as? String) ?? "",
++        deepLink: deepLink,
++        activeCount: (dict["activeCount"] as? NSNumber)?.intValue ?? 0,
++        attentionCount: (dict["attentionCount"] as? NSNumber)?.intValue ?? 0,
++        mobileWidgetSlot: dict["mobileWidgetSlot"] as? String
++      )
++    }
++
++    let autoOrder = (props?["autoOrder"] as? [String]) ?? []
++    let maxTiles = family == .systemSmall ? min(4, configuredSlots.count) : min(8, configuredSlots.count)
++    let chosen = (0..<maxTiles).map { configuredSlots[$0] ?? "auto" }
++    let used = Set(chosen.filter { itemsByValue[$0] != nil })
++    let free = autoOrder.filter { !used.contains($0) }
++    var queue =
++      free.filter { itemsByValue[$0]?.mobileWidgetSlot == "auto" } +
++      free.filter { itemsByValue[$0]?.mobileWidgetSlot == nil }
++
++    var result: [Tile] = []
++    for (index, value) in chosen.enumerated() {
++      if value == "none" { continue }
++      let picked: String?
++      if itemsByValue[value] != nil {
++        picked = value
++      } else if let numbered = free.first(where: { itemsByValue[$0]?.mobileWidgetSlot == "\\(index + 1)" }) {
++        picked = numbered
++      } else if !queue.isEmpty {
++        picked = queue.removeFirst()
++      } else {
++        picked = nil
++      }
++      if let picked, let tile = itemsByValue[picked] {
++        result.append(
++          Tile(
++            id: "slot\\(index + 1):\\(tile.key)",
++            key: tile.key,
++            kind: tile.kind,
++            title: tile.title,
++            shortTitle: tile.shortTitle,
++            glyph: tile.glyph,
++            subtitle: tile.subtitle,
++            status: tile.status,
++            deepLink: tile.deepLink,
++            activeCount: tile.activeCount,
++            attentionCount: tile.attentionCount,
++            mobileWidgetSlot: tile.mobileWidgetSlot
++          )
++        )
++      }
++    }
++    return result
++  }
++
++  var body: some View {
++    let tiles = resolvedTiles
++    let singleSmallURL: URL? =
++      family == .systemSmall && tiles.count == 1 ? URL(string: tiles[0].deepLink) : nil
++
++    contentView(tiles: tiles)
++      .frame(maxWidth: .infinity, maxHeight: .infinity)
++      .containerBackground(for: .widget) {
++        surfaceBackgroundColor
++      }
++      .widgetURL(singleSmallURL)
++      .environment(\\.colorScheme, appearance == "dark" ? .dark : .light)
++  }
++
++  @ViewBuilder
++  private func contentView(tiles: [Tile]) -> some View {
++    if tiles.isEmpty {
++      Text(emptyText)
++        .font(.caption)
++        .foregroundStyle(secondaryColor)
++        .multilineTextAlignment(.center)
++        .frame(maxWidth: .infinity, maxHeight: .infinity)
++    } else if tiles.count == 1 {
++      let tile = tiles[0]
++      if family == .systemSmall {
++        singleCard(tile)
++      } else {
++        tappableTile(tile) {
++          singleCard(tile)
++        }
++      }
++    } else if tiles.count == 2 {
++      VStack(spacing: 6) {
++        ForEach(tiles) { tile in
++          tappableTile(tile) {
++            rowCard(tile)
++          }
++        }
++      }
++    } else {
++      let columns = (tiles.count <= 4 || family == .systemLarge) ? 2 : 4
++      let rowCount = (tiles.count <= 4 || family == .systemMedium) ? 2 : 4
++      let useIconCells =
++        (family == .systemSmall && tiles.count >= 3) ||
++        (family == .systemMedium && tiles.count >= 5)
++      VStack(spacing: 6) {
++        ForEach(0..<rowCount, id: \\.self) { row in
++          HStack(spacing: 6) {
++            ForEach(0..<columns, id: \\.self) { col in
++              let idx = row * columns + col
++              if idx < tiles.count {
++                let tile = tiles[idx]
++                tappableTile(tile) {
++                  if useIconCells {
++                    iconCell(tile)
++                  } else {
++                    rowCard(tile)
++                  }
++                }
++              } else {
++                Color.clear
++                  .frame(maxWidth: .infinity, maxHeight: .infinity)
++              }
++            }
++          }
++        }
++      }
++    }
++  }
++
++  @ViewBuilder
++  private func tappableTile<Content: View>(_ tile: Tile, @ViewBuilder content: () -> Content) -> some View {
++    if family == .systemSmall {
++      Button(intent: T3OpenWidgetURLIntent(url: tile.deepLink)) {
++        content()
++      }
++      .buttonStyle(.plain)
++    } else if let url = URL(string: tile.deepLink) {
++      Link(destination: url) {
++        content()
++      }
++    } else {
++      content()
++    }
++  }
++
++  private func sfSymbolName(for kind: String) -> String {
++    switch kind {
++    case "thread":
++      return "text.bubble.fill"
++    case "environment":
++      return "desktopcomputer"
++    case "all":
++      return "square.grid.2x2.fill"
++    default:
++      return "folder.fill"
++    }
++  }
++
++  @ViewBuilder
++  private func tileIcon(_ tile: Tile, emojiSize: CGFloat, symbolSize: CGFloat) -> some View {
++    if let glyph = tile.glyph {
++      Text(glyph)
++        .font(.system(size: emojiSize))
++        .lineLimit(1)
++    } else {
++      Image(systemName: sfSymbolName(for: tile.kind))
++        .font(.system(size: symbolSize, weight: .semibold))
++        .foregroundStyle(
++          tile.attentionCount > 0 && !isMonochrome
++            ? attentionColor
++            : tile.activeCount > 0 && !isMonochrome
++              ? Color.accentColor
++              : primaryColor
++        )
++    }
++  }
++
++  private func statusDotColor(for tile: Tile) -> Color? {
++    if tile.attentionCount > 0 {
++      return isMonochrome ? primaryColor : attentionColor
++    }
++    if tile.activeCount > 0 {
++      return isMonochrome ? secondaryColor : Color.accentColor
++    }
++    return nil
++  }
++
++  private func singleCard(_ tile: Tile) -> some View {
++    VStack(alignment: .leading, spacing: 4) {
++      HStack(alignment: .top) {
++        tileIcon(tile, emojiSize: 24, symbolSize: 20)
++        Spacer(minLength: 4)
++        if let dotColor = statusDotColor(for: tile) {
++          Circle()
++            .fill(dotColor)
++            .frame(width: 7, height: 7)
++        }
++      }
++      Text(tile.shortTitle)
++        .font(.headline.weight(.semibold))
++        .foregroundStyle(primaryColor)
++        .lineLimit(2)
++      if !tile.subtitle.isEmpty {
++        Text(tile.subtitle)
++          .font(.caption2)
++          .foregroundStyle(secondaryColor)
++          .lineLimit(1)
++      }
++      Spacer(minLength: 2)
++      if !tile.status.isEmpty {
++        Text(tile.status)
++          .font(.caption.weight(tile.attentionCount > 0 ? .semibold : .regular))
++          .foregroundStyle(tile.attentionCount > 0 && !isMonochrome ? attentionColor : secondaryColor)
++          .lineLimit(1)
++      }
++    }
++    .padding(10)
++    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
++    .background(tileBackgroundColor)
++    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
++  }
++
++  private func rowCard(_ tile: Tile) -> some View {
++    let detailText = (tile.attentionCount > 0 || tile.activeCount > 0) ? tile.status : tile.subtitle
++    return HStack(spacing: 8) {
++      tileIcon(tile, emojiSize: 19, symbolSize: 16)
++        .frame(width: 24, alignment: .center)
++      VStack(alignment: .leading, spacing: 1) {
++        Text(tile.shortTitle)
++          .font(.subheadline.weight(.semibold))
++          .foregroundStyle(primaryColor)
++          .lineLimit(1)
++        if !detailText.isEmpty {
++          Text(detailText)
++            .font(.caption2.weight(tile.attentionCount > 0 ? .semibold : .regular))
++            .foregroundStyle(tile.attentionCount > 0 && !isMonochrome ? attentionColor : secondaryColor)
++            .lineLimit(1)
++        }
++      }
++      Spacer(minLength: 0)
++      if let dotColor = statusDotColor(for: tile) {
++        Circle()
++          .fill(dotColor)
++          .frame(width: 6, height: 6)
++      }
++    }
++    .padding(.horizontal, 9)
++    .padding(.vertical, 6)
++    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
++    .background(tileBackgroundColor)
++    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
++  }
++
++  private func iconCell(_ tile: Tile) -> some View {
++    ZStack(alignment: .topTrailing) {
++      VStack(spacing: 3) {
++        tileIcon(tile, emojiSize: 22, symbolSize: 18)
++        Text(tile.shortTitle)
++          .font(.system(size: 11, weight: .semibold))
++          .foregroundStyle(tile.attentionCount > 0 && !isMonochrome ? attentionColor : primaryColor)
++          .lineLimit(1)
++          .minimumScaleFactor(0.8)
++      }
++      .padding(.horizontal, 4)
++      .padding(.vertical, 4)
++      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
++
++      if let dotColor = statusDotColor(for: tile) {
++        Circle()
++          .fill(dotColor)
++          .frame(width: 6, height: 6)
++          .padding(5)
++      }
++    }
++    .background(tileBackgroundColor)
++    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
++  }
++
++  private static func colorFromHex(_ hex: String) -> Color? {
++    let cleaned = hex.trimmingCharacters(in: CharacterSet(charactersIn: "#"))
++    var value: UInt64 = 0
++    guard Scanner(string: cleaned).scanHexInt64(&value) else { return nil }
++    switch cleaned.count {
++    case 6:
++      return Color(
++        red: Double((value >> 16) & 0xff) / 255.0,
++        green: Double((value >> 8) & 0xff) / 255.0,
++        blue: Double(value & 0xff) / 255.0
++      )
++    case 8:
++      return Color(
++        red: Double((value >> 24) & 0xff) / 255.0,
++        green: Double((value >> 16) & 0xff) / 255.0,
++        blue: Double((value >> 8) & 0xff) / 255.0,
++        opacity: Double(value & 0xff) / 255.0
++      )
++    default:
++      return nil
++    }
++  }
++}
++`;
++
++function patchWidgetEntryView(swiftPath, slotCount) {
++  if (!fs.existsSync(swiftPath)) {
++    throw new Error(`withWorkspaceLauncherNativeWidget: expected generated file at ${swiftPath}`);
++  }
++  const source = fs.readFileSync(swiftPath, "utf8");
++  const slotLines = Array.from(
++    { length: slotCount },
++    (_, index) => `      entry.configuration.slot${index + 1}`,
++  ).join(",\n");
++  const replacement = `  public var body: some View {\n    T3WorkspaceLauncherView(\n      props: entry.props,\n      configuredSlots: [\n${slotLines}\n      ]\n    )\n  }`;
++  const bodyPattern =
++    /  public var body: some View \{\n    if let layout = WidgetsLayoutRegistry\.layout\(for: entry\.name\) \{[\s\S]*?    \} else \{\n      EmptyWidgetView\(\)\n    \}\n  \}/;
++  if (!bodyPattern.test(source)) {
++    throw new Error(
++      `withWorkspaceLauncherNativeWidget: unexpected EntryView body in ${path.basename(swiftPath)}`,
++    );
++  }
++  fs.writeFileSync(swiftPath, source.replace(bodyPattern, replacement));
++}
++
++function stripComments(map) {
++  const out = {};
++  for (const key of Object.keys(map || {})) {
++    if (key.endsWith("_comment")) continue;
++    out[key] = map[key];
++  }
++  return out;
++}
++
++function findTarget(proj, name) {
++  const targets = stripComments(proj.hash.project.objects.PBXNativeTarget);
++  for (const [uuid, value] of Object.entries(targets)) {
++    if (value && (value.name === name || value.name === `"${name}"`)) {
++      return { uuid, value };
++    }
++  }
++  return null;
++}
++
++function findSourcesPhase(proj, targetUuid) {
++  const target = proj.pbxNativeTargetSection()[targetUuid];
++  const phases = proj.hash.project.objects.PBXSourcesBuildPhase || {};
++  for (const phase of target?.buildPhases || []) {
++    if (phases[phase.value]) return phases[phase.value];
++  }
++  return null;
++}
++
++function addFileToTarget(proj, { fileName, fileRef, targetUuid }) {
++  const sourcesPhase = findSourcesPhase(proj, targetUuid);
++  if (!sourcesPhase) return;
++  const buildFiles = proj.pbxBuildFileSection();
++  const already = sourcesPhase.files.some(({ value }) => buildFiles[value]?.fileRef === fileRef);
++  if (already) return;
++  const buildFileUuid = proj.generateUuid();
++  buildFiles[buildFileUuid] = {
++    isa: "PBXBuildFile",
++    fileRef,
++    fileRef_comment: fileName,
++  };
++  buildFiles[`${buildFileUuid}_comment`] = `${fileName} in Sources`;
++  sourcesPhase.files.push({
++    value: buildFileUuid,
++    comment: `${fileName} in Sources`,
++  });
++}
++
++function ensureWidgetFileReference(proj, groupKey, fileName) {
++  const group = proj.getPBXGroupByKey(groupKey);
++  const fileRefs = proj.pbxFileReferenceSection();
++  const existing = (group?.children || []).find(({ comment }) => comment === fileName);
++  if (existing && fileRefs[existing.value]) return existing.value;
++
++  const fileRefUuid = proj.generateUuid();
++  fileRefs[fileRefUuid] = {
++    isa: "PBXFileReference",
++    lastKnownFileType: "sourcecode.swift",
++    path: `"${fileName}"`,
++    sourceTree: '"<group>"',
++  };
++  fileRefs[`${fileRefUuid}_comment`] = fileName;
++  group.children.push({ value: fileRefUuid, comment: fileName });
++  return fileRefUuid;
++}
++
++function withNativeWidgetFiles(config) {
++  return withDangerousMod(config, [
++    "ios",
++    (cfg) => {
++      const targetDir = path.join(cfg.modRequest.platformProjectRoot, TARGET_NAME);
++      fs.mkdirSync(targetDir, { recursive: true });
++      fs.writeFileSync(path.join(targetDir, INTENT_FILE), INTENT_SWIFT);
++      fs.writeFileSync(path.join(targetDir, VIEW_FILE), LAUNCHER_VIEW_SWIFT);
++      patchWidgetEntryView(path.join(targetDir, "WorkspaceLauncher.swift"), 4);
++      patchWidgetEntryView(path.join(targetDir, "WorkspaceLauncherLarge.swift"), 8);
++      return cfg;
++    },
++  ]);
++}
++
++function withNativeWidgetXcodeWiring(config) {
++  return withXcodeProject(config, (cfg) => {
++    const proj = cfg.modResults;
++    const widgetTarget = findTarget(proj, TARGET_NAME);
++    if (!widgetTarget) {
++      throw new Error(
++        `withWorkspaceLauncherNativeWidget: target "${TARGET_NAME}" not found — register before expo-widgets.`,
++      );
++    }
++    const widgetGroupKey = proj.findPBXGroupKey({ name: TARGET_NAME });
++    if (!widgetGroupKey) {
++      throw new Error(`withWorkspaceLauncherNativeWidget: group "${TARGET_NAME}" not found.`);
++    }
++    const mainTargetUuid =
++      (cfg.modRequest.projectName
++        ? IOSConfig?.XcodeUtils?.getApplicationNativeTarget?.({
++            project: proj,
++            projectName: cfg.modRequest.projectName,
++          })?.uuid
++        : undefined) ?? proj.getFirstTarget().uuid;
++
++    const intentRef = ensureWidgetFileReference(proj, widgetGroupKey, INTENT_FILE);
++    const viewRef = ensureWidgetFileReference(proj, widgetGroupKey, VIEW_FILE);
++
++    addFileToTarget(proj, {
++      fileName: INTENT_FILE,
++      fileRef: intentRef,
++      targetUuid: widgetTarget.uuid,
++    });
++    addFileToTarget(proj, {
++      fileName: INTENT_FILE,
++      fileRef: intentRef,
++      targetUuid: mainTargetUuid,
++    });
++    addFileToTarget(proj, { fileName: VIEW_FILE, fileRef: viewRef, targetUuid: widgetTarget.uuid });
++    return cfg;
++  });
++}
++
++module.exports = function withWorkspaceLauncherNativeWidget(config) {
++  return withNativeWidgetXcodeWiring(withNativeWidgetFiles(config));
++};
++module.exports.patchWidgetEntryView = patchWidgetEntryView;
+diff --git a/apps/mobile/plugins/withWorkspaceLauncherNativeWidget.test.ts b/apps/mobile/plugins/withWorkspaceLauncherNativeWidget.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..3f270ee8dae111c6c64411f6a9bd5fee498c676f
+--- /dev/null
++++ b/apps/mobile/plugins/withWorkspaceLauncherNativeWidget.test.ts
+@@ -0,0 +1,44 @@
++import * as NodeFS from "node:fs";
++import * as NodeOS from "node:os";
++import * as NodePath from "node:path";
++import { describe, expect, it } from "vite-plus/test";
++
++const { patchWidgetEntryView } = require("./withWorkspaceLauncherNativeWidget.cjs") as {
++  readonly patchWidgetEntryView: (swiftPath: string, slotCount: number) => void;
++};
++
++describe("withWorkspaceLauncherNativeWidget", () => {
++  it("rewrites EntryView body for 4-slot Small and 8-slot Large widgets", () => {
++    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-widget-plugin-"));
++    try {
++      const sample = [
++        "struct WorkspaceLauncherEntryView: View {",
++        "  public var body: some View {",
++        "    if let layout = WidgetsLayoutRegistry.layout(for: entry.name) {",
++        "      let node = evaluateLayout(layout: layout, props: entry.props, environment: widgetEnvironment)",
++        "      WidgetsDynamicView(name: entry.name, kind: .widget, node: node, entryIndex: entry.entryIndex, environmentString: widgetEnvironmentString)",
++        "    } else {",
++        "      EmptyWidgetView()",
++        "    }",
++        "  }",
++        "}",
++      ].join("\n");
++
++      const smallPath = NodePath.join(dir, "WorkspaceLauncher.swift");
++      NodeFS.writeFileSync(smallPath, sample);
++      patchWidgetEntryView(smallPath, 4);
++      const smallOut = NodeFS.readFileSync(smallPath, "utf8");
++      expect(smallOut).toContain("T3WorkspaceLauncherView(");
++      expect(smallOut).toContain("entry.configuration.slot4");
++      expect(smallOut).not.toContain("entry.configuration.slot5");
++
++      const largePath = NodePath.join(dir, "WorkspaceLauncherLarge.swift");
++      NodeFS.writeFileSync(largePath, sample);
++      patchWidgetEntryView(largePath, 8);
++      const largeOut = NodeFS.readFileSync(largePath, "utf8");
++      expect(largeOut).toContain("entry.configuration.slot8");
++    } finally {
++      NodeFS.rmSync(dir, { recursive: true, force: true });
++    }
++  });
++});
+diff --git a/apps/mobile/src/App.tsx b/apps/mobile/src/App.tsx
+index f8f8864f6bf63f914b71a3f008180135fa1e694f..df34fafb51b3c4e91d4c68ae18a364997a8b376a 100644
+--- a/apps/mobile/src/App.tsx
++++ b/apps/mobile/src/App.tsx
+@@ -60,6 +60,7 @@ import { environmentShell, shellCachesReadAtom } from "./state/shell";
+ import { OverlayPortalHost } from "./components/ui/OverlayPortal";
+ import { consumeInitialAppURL, restoreDraftLinkState, shouldHandleAppLink } from "./lib/appLinking";
+ import { consumeAndroidLaunchIntent } from "./native/androidLaunchIntent";
++import { consumeIosInitialWidgetOpenURL, installIosWidgetOpenURL } from "./native/iosWidgetOpenUrl";
+ import { hasCloudPublicConfig } from "./features/cloud/publicConfig";
+ import { takeScheduledTaskNewLink } from "./features/settings/scheduled-task-editor-state";
+ import { takeWorkspaceFilterLink } from "./features/home/workspacePresetLink";
+@@ -105,7 +106,12 @@ import {
+   recordWorkspaceSelections,
+   settingsLinkPage,
+ } from "./features/layout/workspace/workspace-selection-store";
+-import { workspaceDetailLinkAction } from "./features/layout/workspace/workspace-detail-selection";
++import {
++  homeLinkAction,
++  workspaceDetailLinkAction,
++} from "./features/layout/workspace/workspace-detail-selection";
++import { requestWorkspaceTab } from "./features/layout/workspace/WorkspaceTabsContext";
++import { workspaceTabOf } from "./features/layout/workspace/workspace-tabs-state";
+ import { NativeLayoutMetricsProvider } from "./native/native-layout-metrics";
+ import {
+   attachRootNavigation,
+@@ -143,7 +149,11 @@ function getAppStateFromPath(path: string, options: Parameters<typeof getStateFr
+     withoutPairingTarget,
+     startDevAutoConnect,
+     takeScheduledTaskNewLink,
+-    takeWorkspaceFilterLink,
++    (state) => {
++      const next = takeWorkspaceFilterLink(state);
++      if (next !== state) requestWorkspaceTab("threads");
++      return next;
++    },
+   );
+ }
+ 
+@@ -158,24 +168,35 @@ const appLinking = {
+   config: { initialRouteName: "Home" },
+   filter: (url: string) => shouldHandleAppLink(url, hasCloudPublicConfig()),
+   getInitialURL: async () =>
++    consumeIosInitialWidgetOpenURL() ??
+     (await consumeInitialAppURL({
+       getInitialURL: () => Linking.getInitialURL(),
+       clearInitialURL: () => Linking.clearInitialURL(),
+       consumeNativeLaunchIntent: () => consumeAndroidLaunchIntent("url"),
+       cloudConfigured: hasCloudPublicConfig(),
+       isAndroid: Platform.OS === "android",
+-    })) ?? (await launchWorkspaceURL()),
++    })) ??
++    (await launchWorkspaceURL()),
+   getActionFromState: (
+     state: Parameters<typeof getActionFromState>[0],
+     options: Parameters<typeof getActionFromState>[1],
+   ): ReturnType<typeof getActionFromState> => {
+     const current = rootNavigationRef.isReady() ? rootNavigationRef.getRootState() : undefined;
+     const selection = workspaceDetailLinkAction(state);
+-    // A link to a chat is a choice of that chat, also when the app had reopened that same chat.
+-    if (selection?.payload.detail.name === "Thread") markWorkspaceThreadReopened(undefined);
++    if (selection) {
++      requestWorkspaceTab(workspaceTabOf(selection.payload.detail.name));
++      // A link to a chat is a choice of that chat, also when the app had reopened that same chat.
++      if (selection.payload.detail.name === "Thread") markWorkspaceThreadReopened(undefined);
++    }
++    const home = homeLinkAction(state, current);
++    if (home) {
++      requestWorkspaceTab("threads");
++      markWorkspaceThreadReopened(undefined);
++    }
+     return (
+       // Our router handles the selection; React Navigation's type only lists its own actions.
+       (selection as ReturnType<typeof getActionFromState>) ??
++      home ??
+       pairingFormLinkAction(state, current) ??
+       settingsLinkAction(state, current) ??
+       getActionFromState(state, options)
+@@ -252,6 +273,7 @@ const appServiceDisposers = [
+   startIncomingShareInbox(),
+   installAgentNotificationNavigation(linkToAppPath),
+   installAppShortcuts(linkToAppPath),
++  installIosWidgetOpenURL(linkToAppPath),
+   installAppUpdateChecks(),
+   installShowcaseCapture(rootPathnameFromState),
+ ];
+diff --git a/apps/mobile/src/features/layout/workspace/WorkspaceTabsContext.tsx b/apps/mobile/src/features/layout/workspace/WorkspaceTabsContext.tsx
+index 924eb100c3e652c034d415ff38195036a75f1e0d..99f5727bbcd7da6b8144a82c739f5d0fa5484939 100644
+--- a/apps/mobile/src/features/layout/workspace/WorkspaceTabsContext.tsx
++++ b/apps/mobile/src/features/layout/workspace/WorkspaceTabsContext.tsx
+@@ -1,6 +1,15 @@
+ import { RegistryContext, useAtomMount, useAtomValue } from "@effect/atom-react";
+ import { AsyncResult, Atom } from "effect/reactivity";
+-import { createContext, use, useMemo, useState, type Dispatch, type ReactNode } from "react";
++import {
++  createContext,
++  use,
++  useEffect,
++  useMemo,
++  useState,
++  type Dispatch,
++  type ReactNode,
++} from "react";
++import { appAtomRegistry } from "../../../state/atom-registry";
+ 
+ import { mobilePreferencesAtom, saveMobilePreferences } from "../../../state/preferences";
+ import { useAtomCommand } from "../../../state/use-atom-command";
+@@ -35,6 +44,16 @@ export const WorkspaceTabsContext = createContext<{
+ 
+ const noWorkspaceTabsAtom = Atom.make<WorkspaceTabsState | null>(null);
+ 
++const requestedWorkspaceTabAtom = Atom.make<{
++  readonly tab: WorkspaceTab;
++  readonly seq: number;
++} | null>(null).pipe(Atom.keepAlive, Atom.withLabel("mobile:requested-workspace-tab"));
++
++export function requestWorkspaceTab(tab: WorkspaceTab): void {
++  const current = appAtomRegistry.get(requestedWorkspaceTabAtom);
++  appAtomRegistry.set(requestedWorkspaceTabAtom, { tab, seq: (current?.seq ?? 0) + 1 });
++}
++
+ export function useWorkspaceTabControls() {
+   return use(WorkspaceTabsContext);
+ }
+@@ -115,6 +134,19 @@ export function WorkspaceTabsProvider(props: {
+     if (action.type === "select" && isSharedSlotTab(action.tab))
+       void savePreferences({ sharedSlotTab: action.tab });
+   };
++  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- deep links outside the tab provider request a tab switch via an atom
++  useEffect(() => {
++    return registry.subscribe(
++      requestedWorkspaceTabAtom,
++      (request) => {
++        if (!request) return;
++        registry.set(requestedWorkspaceTabAtom, null);
++        dispatch({ type: "select", tab: request.tab });
++      },
++      { immediate: true },
++    );
++    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- model and registry are stable for this provider's lifetime
++  }, [registry]);
+   const context = {
+     stateAtom: model.resolved,
+     dispatch,
+diff --git a/apps/mobile/src/features/layout/workspace/workspace-detail-selection.test.ts b/apps/mobile/src/features/layout/workspace/workspace-detail-selection.test.ts
+index e57f9725e51f47623e738523c0c838ebfe26f2fb..395a92ce35c4c93ccf5378ab847a31958c3a4727 100644
+--- a/apps/mobile/src/features/layout/workspace/workspace-detail-selection.test.ts
++++ b/apps/mobile/src/features/layout/workspace/workspace-detail-selection.test.ts
+@@ -1,6 +1,7 @@
+ import * as NodeModule from "node:module";
+ import { describe, expect, it } from "vite-plus/test";
+ import {
++  homeLinkAction,
+   selectWorkspaceDetail,
+   workspaceDetailLinkAction,
+   workspaceDetailRouter,
+@@ -124,3 +125,31 @@ describe("workspaceDetailLinkAction", () => {
+     ).toBeUndefined();
+   });
+ });
++
++describe("homeLinkAction", () => {
++  it("resets back to the existing Home route instead of pushing a duplicate Home above Thread", () => {
++    const onThread = select(home(), threadA);
++    const action = homeLinkAction({ routes: [{ name: "Home" }] }, onThread);
++    expect(action).toBeDefined();
++    const next = apply(onThread, action as unknown as RouterAction);
++    expect(page(next)).toEqual({ names: ["Home"], index: 0 });
++    expect(next.routes[0]?.key).toBe(onThread.routes[0]?.key);
++  });
++
++  it("clears nested pages, sheets and Settings when linking Home", () => {
++    const deep = push(push(select(home(), threadA), "ThreadFiles"), "GitOverview");
++    const next = apply(
++      deep,
++      homeLinkAction({ routes: [{ name: "Home" }] }, deep) as unknown as RouterAction,
++    );
++    expect(page(next)).toEqual({ names: ["Home"], index: 0 });
++    expect(next.routes[0]?.key).toBe(deep.routes[0]?.key);
++  });
++
++  it("ignores non-Home links and cold starts without a current state", () => {
++    const onThread = select(home(), threadA);
++    expect(homeLinkAction({ routes: [{ name: "Home" }] }, undefined)).toBeUndefined();
++    expect(homeLinkAction({ routes: [threadA] }, onThread)).toBeUndefined();
++    expect(homeLinkAction({ routes: [{ name: "Home" }, threadA] }, onThread)).toBeUndefined();
++  });
++});
+diff --git a/apps/mobile/src/features/layout/workspace/workspace-detail-selection.ts b/apps/mobile/src/features/layout/workspace/workspace-detail-selection.ts
+index 62ea09debf5d662e0dfff5ae795e0cf7ccfc7e68..f3a06b3a7564d300e4ca94a274ea52265e84c12f 100644
+--- a/apps/mobile/src/features/layout/workspace/workspace-detail-selection.ts
++++ b/apps/mobile/src/features/layout/workspace/workspace-detail-selection.ts
+@@ -115,3 +115,26 @@ export function workspaceDetailLinkAction(
+     return undefined;
+   return selectWorkspaceDetail({ name: page.name, params: page.params } as WorkspaceDetail);
+ }
++
++export function homeLinkAction(
++  link: PartialState<NavigationState>,
++  current: NavigationState | undefined,
++) {
++  if (!current || link.routes.length !== 1) return undefined;
++  const [route] = link.routes;
++  if (!route || route.name !== "Home" || route.state) return undefined;
++  const home: RouteLike = current.routes.find((existing) => existing.name === "Home") ?? {
++    name: "Home",
++  };
++  const nextHome =
++    route.params === undefined
++      ? home.params === undefined
++        ? home
++        : { ...home, params: undefined }
++      : { ...home, params: route.params };
++  return {
++    type: "RESET" as const,
++    payload: { ...current, index: 0, routes: [nextHome] },
++    target: current.key,
++  };
++}
+diff --git a/apps/mobile/src/features/settings/SettingsWorkspacePresetsRouteScreen.tsx b/apps/mobile/src/features/settings/SettingsWorkspacePresetsRouteScreen.tsx
+index bebb0a3a0a5cd641141ea51d6f2c9ad7243ec9fb..1c4c69c850afa22539a06fabad414fa36b78bc18 100644
+--- a/apps/mobile/src/features/settings/SettingsWorkspacePresetsRouteScreen.tsx
++++ b/apps/mobile/src/features/settings/SettingsWorkspacePresetsRouteScreen.tsx
+@@ -61,6 +61,8 @@ const WIDGET_SLOTS: ReadonlyArray<SyncedWorkspacePresetMobileWidgetSlot> = [
+   "4",
+   "5",
+   "6",
++  "7",
++  "8",
+   "hidden",
+ ];
+ 
+diff --git a/apps/mobile/src/i18n/translations/de.json b/apps/mobile/src/i18n/translations/de.json
+index f79e679a937b89deb7b00c6c4e46b17f90d9fe23..4b7ddf45f5610df7d0a95bf4e49efc1b4bc70759 100644
+--- a/apps/mobile/src/i18n/translations/de.json
++++ b/apps/mobile/src/i18n/translations/de.json
+@@ -14079,5 +14079,7 @@
+   "c675566f64be5d3e": "Ausgewählte Projekte bleiben ausgeblendet; alle anderen Projekte auf den gewählten Rechnern sind sichtbar.",
+   "509deae57a366dac": "Home-Bildschirm-Widget",
+   "c4070deaeea6cf49": ["Widget-Kachel: ", ["slot"]],
+-  "e082466cc5345dcf": "Keine Treffer"
++  "e082466cc5345dcf": "Keine Treffer",
++  "414e3f6e0e5b0df9": "Leer",
++  "4b4347a583a51a97": "Braucht dich"
+ }
+diff --git a/apps/mobile/src/i18n/translations/en.json b/apps/mobile/src/i18n/translations/en.json
+index 1aa8b1fffc4a427d62b2e589df4cd5b09af393b7..484bdf693aa018618480f3f3a6cc47f71346371d 100644
+--- a/apps/mobile/src/i18n/translations/en.json
++++ b/apps/mobile/src/i18n/translations/en.json
+@@ -13826,5 +13826,7 @@
+   "c675566f64be5d3e": "Selected projects stay hidden; every other project on the chosen machines shows.",
+   "509deae57a366dac": "Home screen widget",
+   "c4070deaeea6cf49": ["Widget tile: ", ["slot"]],
+-  "e082466cc5345dcf": "No matches"
++  "e082466cc5345dcf": "No matches",
++  "414e3f6e0e5b0df9": "Empty",
++  "4b4347a583a51a97": "Needs you"
+ }
+diff --git a/apps/mobile/src/i18n/translations/es.json b/apps/mobile/src/i18n/translations/es.json
+index ac758834de7adcd4c07bd29be456098e2983af2c..62d9593a7c6b1fd0fde58ace60238206bd01e475 100644
+--- a/apps/mobile/src/i18n/translations/es.json
++++ b/apps/mobile/src/i18n/translations/es.json
+@@ -14041,5 +14041,7 @@
+   "c675566f64be5d3e": "Los proyectos seleccionados siguen ocultos; se muestran todos los demás proyectos de las máquinas elegidas.",
+   "509deae57a366dac": "Widget de la pantalla de inicio",
+   "c4070deaeea6cf49": ["Mosaico del widget: ", ["slot"]],
+-  "e082466cc5345dcf": "Sin coincidencias"
++  "e082466cc5345dcf": "Sin coincidencias",
++  "414e3f6e0e5b0df9": "Vacío",
++  "4b4347a583a51a97": "Te necesita"
+ }
+diff --git a/apps/mobile/src/i18n/translations/fr.json b/apps/mobile/src/i18n/translations/fr.json
+index d0a480913b6119f958364be499087104cac080a6..293abfb230b47e713e56fe6bc892c14f0ef7081c 100644
+--- a/apps/mobile/src/i18n/translations/fr.json
++++ b/apps/mobile/src/i18n/translations/fr.json
+@@ -14086,5 +14086,7 @@
+   "c675566f64be5d3e": "Les projets sélectionnés restent masqués ; tous les autres projets des machines choisies s’affichent.",
+   "509deae57a366dac": "Widget de l’écran d’accueil",
+   "c4070deaeea6cf49": ["Tuile du widget : ", ["slot"]],
+-  "e082466cc5345dcf": "Aucun résultat"
++  "e082466cc5345dcf": "Aucun résultat",
++  "414e3f6e0e5b0df9": "Vide",
++  "4b4347a583a51a97": "Vous attend"
+ }
+diff --git a/apps/mobile/src/i18n/translations/ja.json b/apps/mobile/src/i18n/translations/ja.json
+index 7e7469bbdedf13bdcd966ccb5126a67c75ed2f18..158f970322a1874ffb6f959383639779d770e9e7 100644
+--- a/apps/mobile/src/i18n/translations/ja.json
++++ b/apps/mobile/src/i18n/translations/ja.json
+@@ -13264,5 +13264,7 @@
+   "c675566f64be5d3e": "選択したプロジェクトは非表示のままです。選んだマシン上の他のプロジェクトはすべて表示されます。",
+   "509deae57a366dac": "ホーム画面ウィジェット",
+   "c4070deaeea6cf49": ["ウィジェットのタイル：", ["slot"]],
+-  "e082466cc5345dcf": "一致する項目はありません"
++  "e082466cc5345dcf": "一致する項目はありません",
++  "414e3f6e0e5b0df9": "空",
++  "4b4347a583a51a97": "要対応"
+ }
+diff --git a/apps/mobile/src/i18n/translations/ko.json b/apps/mobile/src/i18n/translations/ko.json
+index 1b46f0634074e4e8b8e0ed5329fc7618d84ba95c..dd5dd12e4dae350218b4ec843cebc726395b7857 100644
+--- a/apps/mobile/src/i18n/translations/ko.json
++++ b/apps/mobile/src/i18n/translations/ko.json
+@@ -13183,5 +13183,7 @@
+   "c675566f64be5d3e": "선택한 프로젝트는 계속 숨겨지고, 선택한 머신의 다른 모든 프로젝트는 표시됩니다.",
+   "509deae57a366dac": "홈 화면 위젯",
+   "c4070deaeea6cf49": ["위젯 타일: ", ["slot"]],
+-  "e082466cc5345dcf": "일치하는 항목 없음"
++  "e082466cc5345dcf": "일치하는 항목 없음",
++  "414e3f6e0e5b0df9": "비어 있음",
++  "4b4347a583a51a97": "확인 필요"
+ }
+diff --git a/apps/mobile/src/i18n/translations/pl.json b/apps/mobile/src/i18n/translations/pl.json
+index f26098d040c92b957e26989a434e9e60d318a203..2ef7640aa34df7f130dddeee12926ba48996ad42 100644
+--- a/apps/mobile/src/i18n/translations/pl.json
++++ b/apps/mobile/src/i18n/translations/pl.json
+@@ -15140,5 +15140,7 @@
+   "c675566f64be5d3e": "Zaznaczone projekty pozostają ukryte; widać każdy inny projekt na wybranych maszynach.",
+   "509deae57a366dac": "Widżet na ekranie głównym",
+   "c4070deaeea6cf49": ["Kafelek widżetu: ", ["slot"]],
+-  "e082466cc5345dcf": "Brak wyników"
++  "e082466cc5345dcf": "Brak wyników",
++  "414e3f6e0e5b0df9": "Puste",
++  "4b4347a583a51a97": "Wymaga uwagi"
+ }
+diff --git a/apps/mobile/src/i18n/translations/pt-BR.json b/apps/mobile/src/i18n/translations/pt-BR.json
+index 2db12e99e9f5e43ee34ba697254ea7d4641c815b..bb89abcaed9a5448e38d16a9bc408a3a44b4bf20 100644
+--- a/apps/mobile/src/i18n/translations/pt-BR.json
++++ b/apps/mobile/src/i18n/translations/pt-BR.json
+@@ -14029,5 +14029,7 @@
+   "c675566f64be5d3e": "Os projetos selecionados continuam ocultos; todos os outros projetos das máquinas escolhidas aparecem.",
+   "509deae57a366dac": "Widget da tela inicial",
+   "c4070deaeea6cf49": ["Bloco do widget: ", ["slot"]],
+-  "e082466cc5345dcf": "Nenhum resultado"
++  "e082466cc5345dcf": "Nenhum resultado",
++  "414e3f6e0e5b0df9": "Vazio",
++  "4b4347a583a51a97": "Precisa de você"
+ }
+diff --git a/apps/mobile/src/i18n/translations/ru.json b/apps/mobile/src/i18n/translations/ru.json
+index 5f4c5b2623d9ebcb1926062e52d9e085b223b5c6..4e9a32985d211c310b08ced5d4f5afb0ede8ded1 100644
+--- a/apps/mobile/src/i18n/translations/ru.json
++++ b/apps/mobile/src/i18n/translations/ru.json
+@@ -14915,5 +14915,7 @@
+   "c675566f64be5d3e": "Выбранные проекты остаются скрытыми; видны все остальные проекты на выбранных машинах.",
+   "509deae57a366dac": "Виджет на экране «Домой»",
+   "c4070deaeea6cf49": ["Плитка виджета: ", ["slot"]],
+-  "e082466cc5345dcf": "Ничего не найдено"
++  "e082466cc5345dcf": "Ничего не найдено",
++  "414e3f6e0e5b0df9": "Пусто",
++  "4b4347a583a51a97": "Требует внимания"
+ }
+diff --git a/apps/mobile/src/i18n/translations/sv.json b/apps/mobile/src/i18n/translations/sv.json
+index 7205fc9c68f7525362ca166f26e1e9c794f825bd..ad357dfdf3f3cc496704a1fe3cc7412b8163bdce 100644
+--- a/apps/mobile/src/i18n/translations/sv.json
++++ b/apps/mobile/src/i18n/translations/sv.json
+@@ -13891,5 +13891,7 @@
+   "c675566f64be5d3e": "Markerade projekt förblir dolda; alla andra projekt på de valda datorerna visas.",
+   "509deae57a366dac": "Widget på hemskärmen",
+   "c4070deaeea6cf49": ["Widgetruta: ", ["slot"]],
+-  "e082466cc5345dcf": "Inga träffar"
++  "e082466cc5345dcf": "Inga träffar",
++  "414e3f6e0e5b0df9": "Tom",
++  "4b4347a583a51a97": "Behöver dig"
+ }
+diff --git a/apps/mobile/src/i18n/translations/zh.json b/apps/mobile/src/i18n/translations/zh.json
+index f8fcfa131f713e3791335a81a47fc9b6bdc35c59..1b803089d6f69b1c2bd37957a3901909600c459d 100644
+--- a/apps/mobile/src/i18n/translations/zh.json
++++ b/apps/mobile/src/i18n/translations/zh.json
+@@ -12875,5 +12875,7 @@
+   "c675566f64be5d3e": "所选项目保持隐藏；所选机器上的其他项目均会显示。",
+   "509deae57a366dac": "主屏幕小组件",
+   "c4070deaeea6cf49": ["小组件磁贴：", ["slot"]],
+-  "e082466cc5345dcf": "无匹配项"
++  "e082466cc5345dcf": "无匹配项",
++  "414e3f6e0e5b0df9": "空",
++  "4b4347a583a51a97": "需要处理"
+ }
+diff --git a/apps/mobile/src/native/iosWidgetOpenUrl.test.ts b/apps/mobile/src/native/iosWidgetOpenUrl.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ffece57edc8c40c02ae27bc6b464bab09f2c1600
+--- /dev/null
++++ b/apps/mobile/src/native/iosWidgetOpenUrl.test.ts
+@@ -0,0 +1,27 @@
++import { describe, expect, it, vi } from "vite-plus/test";
++
++vi.mock("react-native", () => ({ Platform: { OS: "ios" } }));
++vi.mock("expo", () => ({ requireOptionalNativeModule: () => null }));
++
++import { widgetOpenUrlToHref } from "./iosWidgetOpenUrl";
++
++describe("widgetOpenUrlToHref", () => {
++  it("turns custom-scheme widget URLs into root paths", () => {
++    expect(widgetOpenUrlToHref("coderoad-t3code://home?preset=work")).toBe("/home?preset=work");
++    expect(widgetOpenUrlToHref("t3code://threads/env-1/thread-2")).toBe("/threads/env-1/thread-2");
++    expect(widgetOpenUrlToHref("t3code-dev://home?all=1")).toBe("/home?all=1");
++  });
++
++  it("extracts path and query from https universal links", () => {
++    expect(widgetOpenUrlToHref("https://t3.coderoad.pl/home?preset=work")).toBe(
++      "/home?preset=work",
++    );
++    expect(widgetOpenUrlToHref("https://t3.coderoad.pl")).toBe("/");
++  });
++
++  it("preserves root-relative paths and rejects malformed or empty strings", () => {
++    expect(widgetOpenUrlToHref("/home?preset=work")).toBe("/home?preset=work");
++    expect(widgetOpenUrlToHref("")).toBeNull();
++    expect(widgetOpenUrlToHref("not-a-url")).toBeNull();
++  });
++});
+diff --git a/apps/mobile/src/native/iosWidgetOpenUrl.ts b/apps/mobile/src/native/iosWidgetOpenUrl.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..8a48816281697fd62e9fa12b7fc30deab079f112
+--- /dev/null
++++ b/apps/mobile/src/native/iosWidgetOpenUrl.ts
+@@ -0,0 +1,53 @@
++import { requireOptionalNativeModule } from "expo";
++import { Platform } from "react-native";
++
++interface IosWidgetOpenURLControls {
++  consumeInitialWidgetOpenURL?(): string | null;
++  addListener?(
++    eventName: "widgetOpenURL",
++    listener: (payload: { readonly url?: string }) => void,
++  ): { remove(): void };
++}
++
++const native =
++  Platform.OS === "ios"
++    ? requireOptionalNativeModule<IosWidgetOpenURLControls>("T3NativeControls")
++    : null;
++
++export function consumeIosInitialWidgetOpenURL(): string | null {
++  if (Platform.OS !== "ios") return null;
++  if (typeof native?.consumeInitialWidgetOpenURL !== "function") return null;
++  return native.consumeInitialWidgetOpenURL();
++}
++
++export function widgetOpenUrlToHref(url: string): string | null {
++  const trimmed = url.trim();
++  if (trimmed.length === 0) return null;
++  if (trimmed.startsWith("/")) return trimmed;
++  const schemeEnd = trimmed.indexOf("://");
++  if (schemeEnd < 0) return null;
++  const scheme = trimmed.slice(0, schemeEnd).toLowerCase();
++  const rest = trimmed.slice(schemeEnd + 3);
++  if (scheme === "http" || scheme === "https") {
++    const slash = rest.indexOf("/");
++    return slash < 0 ? "/" : rest.slice(slash);
++  }
++  return rest.startsWith("/") ? rest : `/${rest}`;
++}
++
++export function installIosWidgetOpenURL(navigate: (href: string) => void): () => void {
++  if (Platform.OS !== "ios" || typeof native?.addListener !== "function") {
++    return () => {};
++  }
++  const dispatchUrl = (url: string | null | undefined) => {
++    if (!url) return;
++    const href = widgetOpenUrlToHref(url);
++    if (href) navigate(href);
++  };
++  const subscription = native.addListener("widgetOpenURL", (payload) => {
++    dispatchUrl(payload?.url);
++  });
++  return () => {
++    subscription.remove();
++  };
++}
+diff --git a/apps/mobile/src/widgets/WorkspaceLauncherCoordinator.tsx b/apps/mobile/src/widgets/WorkspaceLauncherCoordinator.tsx
+index faa3ebda8b997818298c60afbe646bd5c48052ce..196506df8efe5095ca82127188c511d08091280b 100644
+--- a/apps/mobile/src/widgets/WorkspaceLauncherCoordinator.tsx
++++ b/apps/mobile/src/widgets/WorkspaceLauncherCoordinator.tsx
+@@ -28,16 +28,21 @@ import { createWidgetTheme } from "./widgetTheme";
+ export const WORKSPACE_LAUNCHER_PUBLISH_DEBOUNCE_MS = 1500;
+ 
+ const snapshotAtoms = new Map<string, ReturnType<typeof makeSnapshotAtom>>();
+-let lastDefinition: string | null = null;
++let lastScopeDefinition: string | null = null;
++let lastOptionsDefinition: string | null = null;
+ let lastTimeline: string | null = null;
+ 
+-function presetDefinition(snapshot: WorkspaceLauncherSnapshot): string {
++function scopeDefinition(snapshot: WorkspaceLauncherSnapshot): string {
+   return JSON.stringify([
+-    snapshot.slotOptions,
++    snapshot.slotOptions.filter((option) => !option.value.startsWith("thread:")),
+     snapshot.autoOrder.map((key) => snapshot.itemsByValue[key]?.mobileWidgetSlot ?? null),
+   ]);
+ }
+ 
++function allOptionsDefinition(snapshot: WorkspaceLauncherSnapshot): string {
++  return JSON.stringify(snapshot.slotOptions);
++}
++
+ function makeSnapshotAtom(resolve: MessageResolver) {
+   return Atom.make((get) => {
+     const preferences = get(mobilePreferencesAtom);
+@@ -52,7 +57,13 @@ function makeSnapshotAtom(resolve: MessageResolver) {
+         threads: get(environmentThreadShells.navigationThreadShellsAtom),
+         projectGroupingMode: grouping.sidebarProjectGroupingMode,
+       },
+-      (queryParams) => Linking.createURL("home", { queryParams }),
++      {
++        home: (queryParams) => Linking.createURL("home", { queryParams }),
++        thread: (environmentId, threadId) =>
++          Linking.createURL(
++            `threads/${encodeURIComponent(environmentId)}/${encodeURIComponent(threadId)}`,
++          ),
++      },
+       resolve,
+     );
+   }).pipe(Atom.withEquality((a, b) => JSON.stringify(a) === JSON.stringify(b)));
+@@ -83,22 +94,26 @@ function WorkspaceLauncherPublisher(props: {
+       ...snapshot,
+       theme: createWidgetTheme(themeMode, themeVariablesByAppearance),
+     };
+-    const definition = presetDefinition(payload);
++    const scopeDef = scopeDefinition(payload);
++    const optionsDef = allOptionsDefinition(payload);
+     const timeline = JSON.stringify(payload);
+-    const definitionChanged = definition !== lastDefinition;
+-    if (!definitionChanged && (!installed || timeline === lastTimeline)) return;
++    const scopeChanged = scopeDef !== lastScopeDefinition;
++    const optionsChanged = optionsDef !== lastOptionsDefinition;
++    if (!scopeChanged && !optionsChanged && (!installed || timeline === lastTimeline)) return;
+     const publish = () => {
+-      lastDefinition = definition;
++      lastScopeDefinition = scopeDef;
++      lastOptionsDefinition = optionsDef;
+       if (installed) lastTimeline = timeline;
+       void publishWorkspaceLauncher(payload, { updateTimeline: installed }).catch(
+         (error: unknown) => {
+-          lastDefinition = null;
++          lastScopeDefinition = null;
++          lastOptionsDefinition = null;
+           lastTimeline = null;
+           console.warn("Could not update workspace launcher widget", error);
+         },
+       );
+     };
+-    if (definitionChanged || lastTimeline === null) {
++    if (scopeChanged || (installed && lastTimeline === null)) {
+       publish();
+       return;
+     }
+diff --git a/apps/mobile/src/widgets/WorkspaceLauncherLargeWidget.tsx b/apps/mobile/src/widgets/WorkspaceLauncherLargeWidget.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..01be3528cfe65177ba17fc9505ef3dad29181197
+--- /dev/null
++++ b/apps/mobile/src/widgets/WorkspaceLauncherLargeWidget.tsx
+@@ -0,0 +1,211 @@
++import { HStack, Link, Spacer, Text, VStack } from "@expo/ui/swift-ui";
++import {
++  background,
++  containerBackground,
++  cornerRadius,
++  environment,
++  font,
++  foregroundStyle,
++  frame,
++  lineLimit,
++  padding,
++} from "@expo/ui/swift-ui/modifiers";
++import { createWidget, type WidgetEnvironment } from "expo-widgets";
++
++import type {
++  WorkspaceLauncherConfiguration,
++  WorkspaceLauncherSnapshot,
++  WorkspaceLauncherTile,
++} from "./workspaceLauncherSnapshot";
++
++function renderWorkspaceLauncherLarge(
++  props: Partial<WorkspaceLauncherSnapshot>,
++  widgetEnvironment: WidgetEnvironment<WorkspaceLauncherConfiguration> & {
++    showsContainerBackground?: boolean;
++  },
++) {
++  "widget";
++  const family = widgetEnvironment.widgetFamily;
++  const monochrome =
++    widgetEnvironment.widgetRenderingMode !== "fullColor" || widgetEnvironment.isLuminanceReduced;
++  const mode = props.theme?.mode;
++  const appearance =
++    mode === "light" || mode === "dark"
++      ? mode
++      : widgetEnvironment.colorScheme === "dark"
++        ? "dark"
++        : "light";
++  const palette =
++    !monochrome && widgetEnvironment.showsContainerBackground !== false
++      ? props.theme?.[appearance]
++      : undefined;
++  const primary = palette?.foreground ?? "primary";
++  const secondary = palette?.secondary ?? "secondary";
++  const tileBackground = palette?.track ?? (appearance === "dark" ? "#ffffff1f" : "#0000000f");
++  const attention =
++    palette?.danger ?? (widgetEnvironment.colorScheme === "light" ? "#dc2626" : "#fca5a5");
++  // oxlint-disable-next-line t3code/no-untranslated-copy -- widget fallback until the app publishes translated text
++  const text = props.text ?? { title: "Workspaces", empty: "Open T3 Code to connect a machine." };
++
++  const itemsByValue = props.itemsByValue ?? {};
++  const slots = ["slot1", "slot2", "slot3", "slot4", "slot5", "slot6", "slot7", "slot8"];
++  const chosen = slots.map(
++    (slot) =>
++      widgetEnvironment.configuration?.[slot as keyof WorkspaceLauncherConfiguration] ?? "auto",
++  );
++  const used = new Set(chosen.filter((value) => itemsByValue[value] !== undefined));
++  const free = (props.autoOrder ?? []).filter((value) => !used.has(value));
++  const queue = [
++    ...free.filter((value) => itemsByValue[value]?.mobileWidgetSlot === "auto"),
++    ...free.filter((value) => itemsByValue[value]?.mobileWidgetSlot === undefined),
++  ];
++  const tiles: Array<{ readonly slot: string; readonly tile: WorkspaceLauncherTile }> = [];
++  for (let index = 0; index < chosen.length; index += 1) {
++    const value = chosen[index] ?? "auto";
++    if (value === "none") continue;
++    const slot = slots[index] ?? "slot1";
++    const numbered = free.find(
++      (candidate) => itemsByValue[candidate]?.mobileWidgetSlot === String(index + 1),
++    );
++    const picked = itemsByValue[value] !== undefined ? value : (numbered ?? queue.shift());
++    const tile = picked === undefined ? undefined : itemsByValue[picked];
++    if (tile !== undefined) tiles.push({ slot, tile });
++  }
++
++  const columns = tiles.length <= 2 ? 1 : tiles.length <= 4 ? 2 : family === "systemMedium" ? 4 : 2;
++  const isIconCell = family === "systemMedium" && tiles.length >= 5;
++
++  const renderTile = (tile: WorkspaceLauncherTile) => {
++    if (isIconCell) {
++      return (
++        <VStack
++          alignment="center"
++          spacing={3}
++          modifiers={[
++            frame({ maxWidth: Infinity, maxHeight: Infinity, alignment: "center" }),
++            padding({ all: 6 }),
++            background(tileBackground),
++            cornerRadius(12),
++          ]}
++        >
++          <Text modifiers={[font({ textStyle: "title3" }), lineLimit(1)]}>
++            {tile.glyph ??
++              (tile.kind === "thread" ? "💬" : tile.kind === "environment" ? "🖥️" : "📁")}
++          </Text>
++          <Text
++            modifiers={[
++              font({ textStyle: "caption2", weight: "semibold" }),
++              lineLimit(1),
++              foregroundStyle(tile.attentionCount > 0 && !monochrome ? attention : primary),
++            ]}
++          >
++            {tile.shortTitle || tile.title}
++          </Text>
++        </VStack>
++      );
++    }
++    const statusText =
++      tile.attentionCount > 0 || tile.activeCount > 0 ? tile.status : tile.subtitle;
++    const compact = tiles.length >= 2 && family !== "systemLarge";
++    return (
++      <VStack
++        alignment="leading"
++        spacing={2}
++        modifiers={[
++          frame({ maxWidth: Infinity, maxHeight: Infinity, alignment: "topLeading" }),
++          padding(compact ? { horizontal: 8, vertical: 6 } : { all: 10 }),
++          background(tileBackground),
++          cornerRadius(12),
++        ]}
++      >
++        <Text
++          modifiers={[
++            font({
++              textStyle: tiles.length === 1 ? "headline" : "subheadline",
++              weight: "semibold",
++            }),
++            lineLimit(1),
++            foregroundStyle(primary),
++          ]}
++        >
++          {tile.title}
++        </Text>
++        {compact ? null : (
++          <Text
++            modifiers={[font({ textStyle: "caption2" }), lineLimit(1), foregroundStyle(secondary)]}
++          >
++            {tile.subtitle}
++          </Text>
++        )}
++        <Spacer />
++        <Text
++          modifiers={[
++            font({
++              textStyle: compact ? "caption2" : "caption",
++              weight: tile.attentionCount > 0 ? "semibold" : "regular",
++            }),
++            lineLimit(1),
++            foregroundStyle(tile.attentionCount > 0 && !monochrome ? attention : secondary),
++          ]}
++        >
++          {compact ? statusText : tile.status}
++        </Text>
++      </VStack>
++    );
++  };
++
++  type Cell =
++    | { readonly kind: "tile"; readonly id: string; readonly tile: WorkspaceLauncherTile }
++    | { readonly kind: "empty"; readonly id: string };
++  const rows: Array<{ readonly id: string; readonly cells: Array<Cell> }> = [];
++  for (let index = 0; index < tiles.length; index += columns) {
++    const cells: Array<Cell> = tiles.slice(index, index + columns).map((entry) => ({
++      kind: "tile",
++      id: `${entry.slot}:${entry.tile.key}`,
++      tile: entry.tile,
++    }));
++    if (columns > 1) {
++      while (cells.length < columns) {
++        cells.push({ kind: "empty", id: `empty:${index}:${cells.length}` });
++      }
++    }
++    rows.push({ id: cells.map((cell) => cell.id).join("|"), cells });
++  }
++  const surfaceBackground = palette?.background ?? (appearance === "dark" ? "#1c1c1e" : "#ffffff");
++
++  return (
++    <VStack
++      alignment="leading"
++      spacing={6}
++      modifiers={[
++        containerBackground(surfaceBackground, "widget"),
++        ...(palette ? [environment("colorScheme", appearance)] : []),
++      ]}
++    >
++      {tiles.length === 0 ? (
++        <Text modifiers={[font({ textStyle: "caption" }), foregroundStyle(secondary)]}>
++          {text.empty}
++        </Text>
++      ) : (
++        rows.map((row) => (
++          <HStack key={row.id} spacing={6}>
++            {row.cells.map((cell) =>
++              cell.kind === "tile" ? (
++                <Link key={cell.id} destination={cell.tile.deepLink}>
++                  {renderTile(cell.tile)}
++                </Link>
++              ) : (
++                <Spacer
++                  key={cell.id}
++                  modifiers={[frame({ maxWidth: Infinity, maxHeight: Infinity })]}
++                />
++              ),
++            )}
++          </HStack>
++        ))
++      )}
++    </VStack>
++  );
++}
++
++export default createWidget("WorkspaceLauncherLarge", renderWorkspaceLauncherLarge);
+diff --git a/apps/mobile/src/widgets/WorkspaceLauncherWidget.test.tsx b/apps/mobile/src/widgets/WorkspaceLauncherWidget.test.tsx
+index 66ee89cb3231bd1b2145d20b5e82ecf5f22fcd33..870c0d3d5a7280c044923b8b92d9932289d3b845 100644
+--- a/apps/mobile/src/widgets/WorkspaceLauncherWidget.test.tsx
++++ b/apps/mobile/src/widgets/WorkspaceLauncherWidget.test.tsx
+@@ -1,8 +1,9 @@
+-import { EnvironmentId } from "@t3tools/contracts";
++import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+ import { isValidElement, type ReactNode } from "react";
+ import { describe, expect, it, vi } from "vite-plus/test";
+ 
+ import { makeWorkspacePreset } from "../test-fixtures";
++import WorkspaceLauncherLarge from "./WorkspaceLauncherLargeWidget";
+ import WorkspaceLauncher from "./WorkspaceLauncherWidget";
+ import {
+   buildWorkspaceLauncherSnapshot,
+@@ -46,42 +47,93 @@ function linkDestinations(node: ReactNode): string[] {
+   return [...own, ...linkDestinations(node.props.children)];
+ }
+ 
+-describe("WorkspaceLauncher widget", () => {
++describe("WorkspaceLauncher widgets", () => {
+   const local = EnvironmentId.make("local");
+   const remote = EnvironmentId.make("remote");
+   const snapshot = buildWorkspaceLauncherSnapshot(
+     {
+       presets: [
+-        makeWorkspacePreset({ id: "a", mobileWidgetSlot: "2" }),
+-        makeWorkspacePreset({ id: "b" }),
+-        makeWorkspacePreset({ id: "c", mobileWidgetSlot: "hidden" }),
+-        makeWorkspacePreset({ id: "d" }),
++        makeWorkspacePreset({ id: "a", name: "🖨️ 3D Print", mobileWidgetSlot: "2" }),
++        makeWorkspacePreset({ id: "b", name: "👫 Together" }),
++        makeWorkspacePreset({ id: "c", name: "📖 Bookkeeping", mobileWidgetSlot: "hidden" }),
++        makeWorkspacePreset({ id: "d", name: "📱 Apps" }),
+       ],
+       environments: [
+         { environmentId: local, label: "MacBook" },
+         { environmentId: remote, label: "Server" },
+       ],
+       projects: [],
+-      threads: [],
++      threads: [
++        {
++          id: ThreadId.make("thread-1"),
++          environmentId: local,
++          projectId: ProjectId.make("p1"),
++          title: "Fix widget back loop",
++          pinnedAt: null,
++          createdAt: "2026-12-11T00:00:00.000Z",
++          archivedAt: null,
++          hasPendingApprovals: false,
++          hasPendingUserInput: false,
++          pendingSubagentRequest: null,
++          pendingGuestMessageCount: 0,
++          runtime: null,
++          blockedOnThreadWait: false,
++          connectionPhase: undefined,
++          remoteWorking: false,
++        },
++      ],
+       projectGroupingMode: "repository",
+     },
+-    (queryParams) => `t3code://home?${new URLSearchParams(queryParams).toString()}`,
++    {
++      home: (queryParams) => `t3code://home?${new URLSearchParams(queryParams).toString()}`,
++      thread: (environmentId, threadId) => `t3code://threads/${environmentId}/${threadId}`,
++    },
+   );
+ 
+   it.each<[string, WorkspaceLauncherConfiguration | undefined, number]>([
+-    ["systemMedium", undefined, 4],
+-    ["systemLarge", undefined, 6],
+-    ["systemLarge", { slot1: "preset:c", slot4: "preset:a" }, 6],
+-    ["systemMedium", { slot2: "env:local" }, 4],
+-  ])("places tiles like resolveWidgetSlots (%s, %j)", (widgetFamily, configuration, maxTiles) => {
+-    const tree = (WorkspaceLauncher as unknown as Render)(snapshot, {
+-      widgetFamily,
+-      widgetRenderingMode: "fullColor",
+-      colorScheme: "light",
+-      configuration,
+-    });
+-    expect(linkDestinations(tree)).toEqual(
+-      resolveWidgetSlots(snapshot, configuration, maxTiles).map((tile) => tile.deepLink),
+-    );
+-  });
++    ["systemSmall", undefined, 4],
++    [
++      "systemSmall",
++      { slot1: "preset:a", slot2: "thread:local:thread-1", slot3: "none", slot4: "none" },
++      4,
++    ],
++    ["systemSmall", { slot1: "preset:a", slot2: "preset:b", slot3: "preset:d", slot4: "none" }, 4],
++  ])(
++    "places Small widget tiles like resolveWidgetSlots (%s, %j)",
++    (widgetFamily, configuration, maxTiles) => {
++      const tree = (WorkspaceLauncher as unknown as Render)(snapshot, {
++        widgetFamily,
++        widgetRenderingMode: "fullColor",
++        colorScheme: "light",
++        configuration,
++      });
++      expect(linkDestinations(tree)).toEqual(
++        resolveWidgetSlots(snapshot, configuration, maxTiles).map((tile) => tile.deepLink),
++      );
++    },
++  );
++
++  it.each<[string, WorkspaceLauncherConfiguration | undefined, number]>([
++    ["systemMedium", undefined, 8],
++    ["systemLarge", undefined, 8],
++    [
++      "systemLarge",
++      { slot1: "preset:c", slot4: "thread:local:thread-1", slot7: "none", slot8: "none" },
++      8,
++    ],
++    ["systemMedium", { slot2: "env:local", slot5: "thread:local:thread-1" }, 8],
++  ])(
++    "places Large widget tiles like resolveWidgetSlots (%s, %j)",
++    (widgetFamily, configuration, maxTiles) => {
++      const tree = (WorkspaceLauncherLarge as unknown as Render)(snapshot, {
++        widgetFamily,
++        widgetRenderingMode: "fullColor",
++        colorScheme: "light",
++        configuration,
++      });
++      expect(linkDestinations(tree)).toEqual(
++        resolveWidgetSlots(snapshot, configuration, maxTiles).map((tile) => tile.deepLink),
++      );
++    },
++  );
+ });
+diff --git a/apps/mobile/src/widgets/WorkspaceLauncherWidget.tsx b/apps/mobile/src/widgets/WorkspaceLauncherWidget.tsx
+index 01117f132986183767f362b74922d9d88aca2a92..9b316e0a35c03d1476aa449f84630a4986accffb 100644
+--- a/apps/mobile/src/widgets/WorkspaceLauncherWidget.tsx
++++ b/apps/mobile/src/widgets/WorkspaceLauncherWidget.tsx
+@@ -19,7 +19,7 @@ import type {
+   WorkspaceLauncherTile,
+ } from "./workspaceLauncherSnapshot";
+ 
+-function WorkspaceLauncher(
++function renderWorkspaceLauncher(
+   props: Partial<WorkspaceLauncherSnapshot>,
+   widgetEnvironment: WidgetEnvironment<WorkspaceLauncherConfiguration> & {
+     showsContainerBackground?: boolean;
+@@ -27,7 +27,7 @@ function WorkspaceLauncher(
+ ) {
+   "widget";
+   const family = widgetEnvironment.widgetFamily;
+-  const maxTiles = family === "systemSmall" ? 1 : family === "systemLarge" ? 6 : 4;
++  const maxTiles = family === "systemSmall" ? 4 : 8;
+   const monochrome =
+     widgetEnvironment.widgetRenderingMode !== "fullColor" || widgetEnvironment.isLuminanceReduced;
+   const mode = props.theme?.mode;
+@@ -51,7 +51,10 @@ function WorkspaceLauncher(
+ 
+   // Mirrors resolveWidgetSlots: the extension runs this function without the app's modules.
+   const itemsByValue = props.itemsByValue ?? {};
+-  const slots = ["slot1", "slot2", "slot3", "slot4", "slot5", "slot6"].slice(0, maxTiles);
++  const slots = ["slot1", "slot2", "slot3", "slot4", "slot5", "slot6", "slot7", "slot8"].slice(
++    0,
++    maxTiles,
++  );
+   const chosen = slots.map(
+     (slot) =>
+       widgetEnvironment.configuration?.[slot as keyof WorkspaceLauncherConfiguration] ?? "auto",
+@@ -65,6 +68,7 @@ function WorkspaceLauncher(
+   const tiles: Array<{ readonly slot: string; readonly tile: WorkspaceLauncherTile }> = [];
+   for (let index = 0; index < chosen.length; index += 1) {
+     const value = chosen[index] ?? "auto";
++    if (value === "none") continue;
+     const slot = slots[index] ?? "slot1";
+     const numbered = free.find(
+       (candidate) => itemsByValue[candidate]?.mobileWidgetSlot === String(index + 1),
+@@ -74,17 +78,50 @@ function WorkspaceLauncher(
+     if (tile !== undefined) tiles.push({ slot, tile });
+   }
+ 
+-  const renderTile = (tile: WorkspaceLauncherTile, layout: "small" | "medium" | "large") => {
+-    const compact = layout === "medium";
++  const columns = tiles.length <= 2 ? 1 : tiles.length <= 4 ? 2 : family === "systemMedium" ? 4 : 2;
++  const isIconCell =
++    (family === "systemSmall" && tiles.length >= 3) ||
++    (family === "systemMedium" && tiles.length >= 5);
++
++  const renderTile = (tile: WorkspaceLauncherTile) => {
++    if (isIconCell) {
++      return (
++        <VStack
++          alignment="center"
++          spacing={3}
++          modifiers={[
++            frame({ maxWidth: Infinity, maxHeight: Infinity, alignment: "center" }),
++            padding({ all: 6 }),
++            background(tileBackground),
++            cornerRadius(12),
++          ]}
++        >
++          <Text modifiers={[font({ textStyle: "title3" }), lineLimit(1)]}>
++            {tile.glyph ??
++              (tile.kind === "thread" ? "💬" : tile.kind === "environment" ? "🖥️" : "📁")}
++          </Text>
++          <Text
++            modifiers={[
++              font({ textStyle: "caption2", weight: "semibold" }),
++              lineLimit(1),
++              foregroundStyle(tile.attentionCount > 0 && !monochrome ? attention : primary),
++            ]}
++          >
++            {tile.shortTitle || tile.title}
++          </Text>
++        </VStack>
++      );
++    }
+     const statusText =
+       tile.attentionCount > 0 || tile.activeCount > 0 ? tile.status : tile.subtitle;
++    const compact = tiles.length >= 2 && family !== "systemLarge";
+     return (
+       <VStack
+         alignment="leading"
+         spacing={2}
+         modifiers={[
+           frame({ maxWidth: Infinity, maxHeight: Infinity, alignment: "topLeading" }),
+-          padding(compact ? { horizontal: 8, vertical: 6 } : { all: layout === "small" ? 10 : 8 }),
++          padding(compact ? { horizontal: 8, vertical: 6 } : { all: 10 }),
+           background(tileBackground),
+           cornerRadius(12),
+         ]}
+@@ -92,7 +129,7 @@ function WorkspaceLauncher(
+         <Text
+           modifiers={[
+             font({
+-              textStyle: layout === "small" ? "headline" : "subheadline",
++              textStyle: tiles.length === 1 ? "headline" : "subheadline",
+               weight: "semibold",
+             }),
+             lineLimit(1),
+@@ -125,42 +162,57 @@ function WorkspaceLauncher(
+     );
+   };
+ 
+-  const rows: Array<Array<{ readonly slot: string; readonly tile: WorkspaceLauncherTile }>> = [];
+-  for (let index = 0; index < tiles.length; index += 2) rows.push(tiles.slice(index, index + 2));
+-  const single = family === "systemSmall" ? tiles[0]?.tile : undefined;
++  type Cell =
++    | { readonly kind: "tile"; readonly id: string; readonly tile: WorkspaceLauncherTile }
++    | { readonly kind: "empty"; readonly id: string };
++  const rows: Array<{ readonly id: string; readonly cells: Array<Cell> }> = [];
++  for (let index = 0; index < tiles.length; index += columns) {
++    const cells: Array<Cell> = tiles.slice(index, index + columns).map((entry) => ({
++      kind: "tile",
++      id: `${entry.slot}:${entry.tile.key}`,
++      tile: entry.tile,
++    }));
++    if (columns > 1) {
++      while (cells.length < columns) {
++        cells.push({ kind: "empty", id: `empty:${index}:${cells.length}` });
++      }
++    }
++    rows.push({ id: cells.map((cell) => cell.id).join("|"), cells });
++  }
++  const single = tiles.length === 1 ? tiles[0]?.tile : undefined;
+   const surfaceBackground = palette?.background ?? (appearance === "dark" ? "#1c1c1e" : "#ffffff");
+ 
+   return (
+     <VStack
+       alignment="leading"
+-      spacing={8}
++      spacing={6}
+       modifiers={[
+         containerBackground(surfaceBackground, "widget"),
+-        ...(single ? [widgetURL(single.deepLink)] : []),
++        ...(single && family === "systemSmall" ? [widgetURL(single.deepLink)] : []),
+         ...(palette ? [environment("colorScheme", appearance)] : []),
+       ]}
+     >
+-      {family === "systemLarge" && tiles.length > 0 ? (
+-        <Text
+-          modifiers={[font({ textStyle: "headline", weight: "bold" }), foregroundStyle(primary)]}
+-        >
+-          {text.title}
+-        </Text>
+-      ) : null}
+       {tiles.length === 0 ? (
+         <Text modifiers={[font({ textStyle: "caption" }), foregroundStyle(secondary)]}>
+           {text.empty}
+         </Text>
+-      ) : single ? (
+-        renderTile(single, "small")
++      ) : single && family === "systemSmall" ? (
++        renderTile(single)
+       ) : (
+         rows.map((row) => (
+-          <HStack key={row.map((entry) => entry.slot).join("|")} spacing={8}>
+-            {row.map((entry) => (
+-              <Link key={`${entry.slot}:${entry.tile.key}`} destination={entry.tile.deepLink}>
+-                {renderTile(entry.tile, family === "systemLarge" ? "large" : "medium")}
+-              </Link>
+-            ))}
++          <HStack key={row.id} spacing={6}>
++            {row.cells.map((cell) =>
++              cell.kind === "tile" ? (
++                <Link key={cell.id} destination={cell.tile.deepLink}>
++                  {renderTile(cell.tile)}
++                </Link>
++              ) : (
++                <Spacer
++                  key={cell.id}
++                  modifiers={[frame({ maxWidth: Infinity, maxHeight: Infinity })]}
++                />
++              ),
++            )}
+           </HStack>
+         ))
+       )}
+@@ -168,4 +220,4 @@ function WorkspaceLauncher(
+   );
+ }
+ 
+-export default createWidget("WorkspaceLauncher", WorkspaceLauncher);
++export default createWidget("WorkspaceLauncher", renderWorkspaceLauncher);
+diff --git a/apps/mobile/src/widgets/publishWorkspaceLauncher.ios.ts b/apps/mobile/src/widgets/publishWorkspaceLauncher.ios.ts
+index 239ef27fda0564527326cce5183ac99b49341f2f..25d0f1c0e4e7d0a62ddd59d9b38e1205c022ec93 100644
+--- a/apps/mobile/src/widgets/publishWorkspaceLauncher.ios.ts
++++ b/apps/mobile/src/widgets/publishWorkspaceLauncher.ios.ts
+@@ -1,7 +1,8 @@
+ import { requireOptionalNativeModule } from "expo";
+ 
+ import {
+-  WORKSPACE_LAUNCHER_SLOTS,
++  WORKSPACE_LAUNCHER_LARGE_SLOTS,
++  WORKSPACE_LAUNCHER_SMALL_SLOTS,
+   type WorkspaceLauncherSnapshot,
+ } from "./workspaceLauncherSnapshot";
+ 
+@@ -12,12 +13,18 @@ export async function publishWorkspaceLauncher(
+   options: { readonly updateTimeline: boolean },
+ ) {
+   if (!requireOptionalNativeModule("ExpoWidgets")) return;
+-  const { default: widget } = await import("./WorkspaceLauncherWidget");
++  const [{ default: smallWidget }, { default: largeWidget }] = await Promise.all([
++    import("./WorkspaceLauncherWidget"),
++    import("./WorkspaceLauncherLargeWidget"),
++  ]);
+   const slotOptionsJson = JSON.stringify(snapshot.slotOptions);
+   if (slotOptionsJson !== lastSlotOptionsJson) {
+     try {
+-      for (const slot of WORKSPACE_LAUNCHER_SLOTS) {
+-        widget.setConfigurationParameterEnum(slot, [...snapshot.slotOptions]);
++      for (const slot of WORKSPACE_LAUNCHER_SMALL_SLOTS) {
++        smallWidget.setConfigurationParameterEnum(slot, [...snapshot.slotOptions]);
++      }
++      for (const slot of WORKSPACE_LAUNCHER_LARGE_SLOTS) {
++        largeWidget.setConfigurationParameterEnum(slot, [...snapshot.slotOptions]);
+       }
+       lastSlotOptionsJson = slotOptionsJson;
+     } catch (error) {
+@@ -25,5 +32,9 @@ export async function publishWorkspaceLauncher(
+       throw error;
+     }
+   }
+-  if (options.updateTimeline) widget.updateTimeline([{ date: new Date(), props: snapshot }]);
++  if (options.updateTimeline) {
++    const entry = [{ date: new Date(), props: snapshot }];
++    smallWidget.updateTimeline(entry);
++    largeWidget.updateTimeline(entry);
++  }
+ }
+diff --git a/apps/mobile/src/widgets/workspaceLauncherSnapshot.test.ts b/apps/mobile/src/widgets/workspaceLauncherSnapshot.test.ts
+index ffa833b6f692f577a7d1dba4e4471c80f3cf8ceb..1e231967b54e0d7bd4f96fabbc0be355e2dcb128 100644
+--- a/apps/mobile/src/widgets/workspaceLauncherSnapshot.test.ts
++++ b/apps/mobile/src/widgets/workspaceLauncherSnapshot.test.ts
+@@ -1,12 +1,14 @@
+ import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+-import { EnvironmentId, ProjectId } from "@t3tools/contracts";
++import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+ import { describe, expect, it, vi } from "vite-plus/test";
+ 
+ import { buildHomeProjectScopes } from "../features/home/homeThreadList";
+ import { makeWorkspacePreset } from "../test-fixtures";
+ import {
+   buildWorkspaceLauncherSnapshot,
++  extractTileGlyph,
+   resolveWidgetSlots,
++  workspaceLauncherGrid,
+   type WorkspaceLauncherThread,
+ } from "./workspaceLauncherSnapshot";
+ 
+@@ -29,14 +31,21 @@ function makeProject(environmentId: EnvironmentId, id: string): EnvironmentProje
+   };
+ }
+ 
++let threadSeq = 0;
++
+ function makeThread(
+   environmentId: EnvironmentId,
+   projectId: string,
+   patch: Partial<WorkspaceLauncherThread> = {},
+ ): WorkspaceLauncherThread {
++  threadSeq += 1;
+   return {
++    id: ThreadId.make(`t-${threadSeq}`),
+     environmentId,
+     projectId: ProjectId.make(projectId),
++    title: `Thread ${threadSeq}`,
++    pinnedAt: null,
++    createdAt: `2026-06-0${threadSeq}T00:00:00.000Z`,
+     archivedAt: null,
+     hasPendingApprovals: false,
+     hasPendingUserInput: false,
+@@ -61,7 +70,7 @@ const source = {
+   presets: [
+     makeWorkspacePreset({
+       id: "work",
+-      name: "Work",
++      name: "🖨️ Work",
+       environmentIds: [local],
+       projectKeys: [webKey],
+     }),
+@@ -73,21 +82,97 @@ const source = {
+   ],
+   projects,
+   threads: [
+-    makeThread(local, "web", { hasPendingApprovals: true }),
+-    makeThread(local, "web", { runtime: { status: "running" } as never }),
+-    makeThread(remote, "api"),
+-    makeThread(remote, "api", { archivedAt: "2026-06-02T00:00:00.000Z" }),
++    makeThread(local, "web", {
++      id: ThreadId.make("t-approval"),
++      title: "Fix widget loop",
++      hasPendingApprovals: true,
++      createdAt: "2026-06-02T00:00:00.000Z",
++    }),
++    makeThread(local, "web", {
++      id: ThreadId.make("t-pinned"),
++      title: "📌 Release checklist",
++      pinnedAt: "2026-06-01T00:00:00.000Z",
++      runtime: { status: "running" } as never,
++      createdAt: "2026-06-01T00:00:00.000Z",
++    }),
++    makeThread(remote, "api", {
++      id: ThreadId.make("t-idle"),
++      title: "API cleanup",
++      createdAt: "2026-06-03T00:00:00.000Z",
++    }),
++    makeThread(remote, "api", {
++      id: ThreadId.make("t-archived"),
++      title: "Archived thread",
++      archivedAt: "2026-06-04T00:00:00.000Z",
++    }),
+   ],
+   projectGroupingMode: "repository" as const,
+ };
+ 
+-const createLink = (queryParams: Record<string, string>) =>
+-  `t3code://home?${new URLSearchParams(queryParams).toString()}`;
++const createLink = {
++  home: (queryParams: Record<string, string>) =>
++    `t3code://home?${new URLSearchParams(queryParams).toString()}`,
++  thread: (environmentId: EnvironmentId, threadId: ThreadId) =>
++    `t3code://threads/${encodeURIComponent(environmentId)}/${encodeURIComponent(threadId)}`,
++};
++
++describe("extractTileGlyph", () => {
++  it("splits a leading emoji from the label and leaves plain titles intact", () => {
++    expect(extractTileGlyph("🖨️ 3D Print")).toEqual({ glyph: "🖨️", shortTitle: "3D Print" });
++    expect(extractTileGlyph("👫 Together")).toEqual({ glyph: "👫", shortTitle: "Together" });
++    expect(extractTileGlyph("Bookkeeping")).toEqual({ shortTitle: "Bookkeeping" });
++  });
++});
++
++describe("workspaceLauncherGrid", () => {
++  it("uses 1 big, 2 stacked rows, 3-4 in a 2x2 grid, and 5-8 in a 4x2/2x4 grid", () => {
++    expect(workspaceLauncherGrid("systemSmall", 1)).toEqual({
++      columns: 1,
++      rows: 1,
++      style: "single",
++    });
++    expect(workspaceLauncherGrid("systemSmall", 2)).toEqual({
++      columns: 1,
++      rows: 2,
++      style: "rows",
++    });
++    expect(workspaceLauncherGrid("systemSmall", 3)).toEqual({
++      columns: 2,
++      rows: 2,
++      style: "icon-grid",
++    });
++    expect(workspaceLauncherGrid("systemSmall", 4)).toEqual({
++      columns: 2,
++      rows: 2,
++      style: "icon-grid",
++    });
++    expect(workspaceLauncherGrid("systemMedium", 3)).toEqual({
++      columns: 2,
++      rows: 2,
++      style: "card-grid",
++    });
++    expect(workspaceLauncherGrid("systemMedium", 5)).toEqual({
++      columns: 4,
++      rows: 2,
++      style: "icon-grid",
++    });
++    expect(workspaceLauncherGrid("systemMedium", 8)).toEqual({
++      columns: 4,
++      rows: 2,
++      style: "icon-grid",
++    });
++    expect(workspaceLauncherGrid("systemLarge", 8)).toEqual({
++      columns: 2,
++      rows: 4,
++      style: "card-grid",
++    });
++  });
++});
+ 
+ describe("buildWorkspaceLauncherSnapshot", () => {
+   const snapshot = buildWorkspaceLauncherSnapshot(source, createLink);
+ 
+-  it("offers all, then presets, then machines", () => {
++  it("offers Auto, Empty, scopes, then pinned-first non-archived threads while keeping threads out of autoOrder", () => {
+     expect(snapshot.autoOrder).toEqual([
+       "all",
+       "preset:work",
+@@ -97,16 +182,25 @@ describe("buildWorkspaceLauncherSnapshot", () => {
+     ]);
+     expect(snapshot.slotOptions.map((option) => option.value)).toEqual([
+       "auto",
+-      ...snapshot.autoOrder,
++      "none",
++      "all",
++      "preset:work",
++      "preset:both",
++      "env:local",
++      "env:remote",
++      "thread:local:t-pinned",
++      "thread:remote:t-idle",
++      "thread:local:t-approval",
+     ]);
++    expect(snapshot.itemsByValue["thread:remote:t-archived"]).toBeUndefined();
+   });
+ 
+   it("counts the threads each tile opens, leaving archived threads out", () => {
+     const counts = Object.fromEntries(
+-      Object.values(snapshot.itemsByValue).map((tile) => [
+-        tile.key,
+-        [tile.threadCount, tile.activeCount, tile.attentionCount],
+-      ]),
++      ["all", "preset:work", "preset:both", "env:local", "env:remote"].map((key) => {
++        const tile = snapshot.itemsByValue[key]!;
++        return [key, [tile.threadCount, tile.activeCount, tile.attentionCount]];
++      }),
+     );
+     expect(counts).toEqual({
+       all: [3, 1, 1],
+@@ -117,10 +211,27 @@ describe("buildWorkspaceLauncherSnapshot", () => {
+     });
+   });
+ 
+-  it("links each tile to Home with its filter", () => {
++  it("links scopes to Home and specific threads directly to their thread route", () => {
+     expect(snapshot.itemsByValue.all?.deepLink).toBe("t3code://home?all=1");
+     expect(snapshot.itemsByValue["preset:work"]?.deepLink).toBe("t3code://home?preset=work");
++    expect(snapshot.itemsByValue["preset:work"]?.glyph).toBe("🖨️");
++    expect(snapshot.itemsByValue["preset:work"]?.shortTitle).toBe("Work");
+     expect(snapshot.itemsByValue["env:remote"]?.deepLink).toBe("t3code://home?env=remote");
++    expect(snapshot.itemsByValue["thread:local:t-pinned"]).toMatchObject({
++      kind: "thread",
++      glyph: "📌",
++      shortTitle: "Release checklist",
++      subtitle: "web · MacBook",
++      status: "Working",
++      deepLink: "t3code://threads/local/t-pinned",
++      activeCount: 1,
++      attentionCount: 0,
++    });
++    expect(snapshot.itemsByValue["thread:local:t-approval"]).toMatchObject({
++      kind: "thread",
++      status: "Needs you",
++      attentionCount: 1,
++    });
+   });
+ 
+   it("puts the thread that needs the user ahead of work and totals", () => {
+@@ -129,14 +240,14 @@ describe("buildWorkspaceLauncherSnapshot", () => {
+     expect(snapshot.itemsByValue["preset:work"]?.subtitle).toBe("1 machine · 1 project");
+   });
+ 
+-  it("shows no tiles before a machine or preset exists", () => {
++  it("shows no tiles before a machine, preset or thread exists", () => {
+     const empty = buildWorkspaceLauncherSnapshot(
+       { ...source, presets: [], environments: [], threads: [] },
+       createLink,
+     );
+     expect(empty.itemsByValue).toEqual({});
+     expect(empty.autoOrder).toEqual([]);
+-    expect(empty.slotOptions.map((option) => option.value)).toEqual(["auto"]);
++    expect(empty.slotOptions.map((option) => option.value)).toEqual(["auto", "none"]);
+   });
+ });
+ 
+@@ -149,6 +260,23 @@ describe("resolveWidgetSlots", () => {
+     expect(keys(undefined, 4)).toEqual(["preset:work", "preset:both", "all", "env:local"]);
+   });
+ 
++  it("omits slots explicitly set to none and allows picking specific threads", () => {
++    expect(
++      keys(
++        {
++          slot1: "preset:work",
++          slot2: "thread:local:t-pinned",
++          slot3: "none",
++          slot4: "none",
++        },
++        4,
++      ),
++    ).toEqual(["preset:work", "thread:local:t-pinned"]);
++    expect(
++      keys({ slot1: "thread:local:t-approval", slot2: "none", slot3: "none", slot4: "none" }, 4),
++    ).toEqual(["thread:local:t-approval"]);
++  });
++
+   it("keeps chosen tiles in their slots and skips them when filling auto slots", () => {
+     expect(keys({ slot1: "env:remote", slot3: "all" }, 4)).toEqual([
+       "env:remote",
+@@ -159,7 +287,7 @@ describe("resolveWidgetSlots", () => {
+   });
+ 
+   it("treats a removed choice as auto and stops when nothing is left", () => {
+-    expect(keys({ slot1: "preset:gone" }, 6)).toEqual([
++    expect(keys({ slot1: "preset:gone" }, 8)).toEqual([
+       "preset:work",
+       "preset:both",
+       "all",
+@@ -175,7 +303,7 @@ describe("resolveWidgetSlots", () => {
+         presets: [
+           makeWorkspacePreset({ id: "work", mobileWidgetSlot: "3" }),
+           makeWorkspacePreset({ id: "both", mobileWidgetSlot: "hidden" }),
+-          makeWorkspacePreset({ id: "far", mobileWidgetSlot: "6" }),
++          makeWorkspacePreset({ id: "far", mobileWidgetSlot: "8" }),
+         ],
+       },
+       createLink,
+diff --git a/apps/mobile/src/widgets/workspaceLauncherSnapshot.ts b/apps/mobile/src/widgets/workspaceLauncherSnapshot.ts
+index 63385e51dc475f58353530429f7b1ceb4df41b5d..bf1e6b86c5f2bdd31497f186fd23a04e51e51242 100644
+--- a/apps/mobile/src/widgets/workspaceLauncherSnapshot.ts
++++ b/apps/mobile/src/widgets/workspaceLauncherSnapshot.ts
+@@ -10,6 +10,7 @@ import type {
+   EnvironmentId,
+   SidebarProjectGroupingMode,
+   SyncedWorkspacePresetMobileWidgetSlot,
++  ThreadId,
+ } from "@t3tools/contracts";
+ import { msg, part, plural } from "gt-react-native";
+ 
+@@ -25,28 +26,37 @@ import { ALL_WORKSPACES, type WorkspaceScopeFilter } from "../features/home/work
+ import type { MobileWorkspacePreset } from "../persistence/mobile-preferences";
+ import type { WidgetTheme } from "./widgetTheme";
+ 
+-export const WORKSPACE_LAUNCHER_SLOTS = [
++export const WORKSPACE_LAUNCHER_SMALL_SLOTS = ["slot1", "slot2", "slot3", "slot4"] as const;
++export const WORKSPACE_LAUNCHER_LARGE_SLOTS = [
+   "slot1",
+   "slot2",
+   "slot3",
+   "slot4",
+   "slot5",
+   "slot6",
++  "slot7",
++  "slot8",
+ ] as const;
++export const WORKSPACE_LAUNCHER_SLOTS = WORKSPACE_LAUNCHER_LARGE_SLOTS;
++export const WORKSPACE_LAUNCHER_NONE_VALUE = "none";
+ 
+-export type WorkspaceLauncherSlot = (typeof WORKSPACE_LAUNCHER_SLOTS)[number];
++export type WorkspaceLauncherSlot = (typeof WORKSPACE_LAUNCHER_LARGE_SLOTS)[number];
+ export type WorkspaceLauncherConfiguration = Partial<Record<WorkspaceLauncherSlot, string>>;
++export type WorkspaceLauncherTileKind = "all" | "preset" | "environment" | "thread";
++export type WorkspaceLauncherWidgetFamily = "systemSmall" | "systemMedium" | "systemLarge";
+ 
+ export interface WorkspaceLauncherTile {
+   readonly key: string;
++  readonly kind: WorkspaceLauncherTileKind;
+   readonly title: string;
++  readonly shortTitle: string;
++  readonly glyph?: string;
+   readonly subtitle: string;
+   readonly status: string;
+   readonly deepLink: string;
+   readonly activeCount: number;
+   readonly attentionCount: number;
+   readonly threadCount: number;
+-  /** Set on preset tiles only. */
+   readonly mobileWidgetSlot?: SyncedWorkspacePresetMobileWidgetSlot;
+ }
+ 
+@@ -69,9 +79,14 @@ export interface WorkspaceLauncherSnapshot {
+   readonly theme?: WidgetTheme;
+ }
+ 
++export interface WorkspaceLauncherLinkBuilder {
++  readonly home: (queryParams: Record<string, string>) => string;
++  readonly thread: (environmentId: EnvironmentId, threadId: ThreadId) => string;
++}
++
+ export type WorkspaceLauncherThread = Pick<
+   EnvironmentThreadShell,
+-  "environmentId" | "projectId" | "archivedAt"
++  "id" | "environmentId" | "projectId" | "title" | "archivedAt" | "pinnedAt" | "createdAt"
+ > &
+   ThreadListStatusInput;
+ 
+@@ -86,20 +101,84 @@ export interface WorkspaceLauncherSource {
+   readonly projectGroupingMode: SidebarProjectGroupingMode;
+ }
+ 
++export interface WorkspaceLauncherGridLayout {
++  readonly columns: number;
++  readonly rows: number;
++  readonly style: "empty" | "single" | "rows" | "icon-grid" | "card-grid";
++}
++
+ const ACTIVE_STATUSES = new Set(["working", "preparing"]);
+ const ATTENTION_STATUSES = new Set(["approval", "input", "request"]);
++const MAX_WIDGET_THREADS = 100;
++const LEADING_EMOJI_SEQUENCE =
++  /^(?:[\p{Regional_Indicator}]{2}|[\p{Extended_Pictographic}](?:\uFE0F|\uFE0E|\p{Emoji_Modifier})?(?:\u200D[\p{Extended_Pictographic}](?:\uFE0F|\uFE0E|\p{Emoji_Modifier})?)*)/u;
++
++export function extractTileGlyph(title: string): {
++  readonly glyph?: string;
++  readonly shortTitle: string;
++} {
++  const trimmed = title.trim();
++  if (trimmed.length === 0) return { shortTitle: "" };
++  const match = LEADING_EMOJI_SEQUENCE.exec(trimmed)?.[0];
++  if (!match) return { shortTitle: trimmed };
++  const rest = trimmed.slice(match.length).trim();
++  return rest.length > 0 ? { glyph: match, shortTitle: rest } : { glyph: match, shortTitle: match };
++}
++
++export function workspaceLauncherGrid(
++  family: WorkspaceLauncherWidgetFamily,
++  tileCount: number,
++): WorkspaceLauncherGridLayout {
++  if (tileCount <= 0) return { columns: 1, rows: 1, style: "empty" };
++  if (tileCount === 1) return { columns: 1, rows: 1, style: "single" };
++  if (tileCount === 2) return { columns: 1, rows: 2, style: "rows" };
++  if (tileCount <= 4) {
++    return {
++      columns: 2,
++      rows: 2,
++      style: family === "systemSmall" ? "icon-grid" : "card-grid",
++    };
++  }
++  if (family === "systemMedium") return { columns: 4, rows: 2, style: "icon-grid" };
++  return { columns: 2, rows: 4, style: "card-grid" };
++}
++
++function normalizeLinkBuilder(
++  createLink: WorkspaceLauncherLinkBuilder | ((queryParams: Record<string, string>) => string),
++): WorkspaceLauncherLinkBuilder {
++  if (typeof createLink === "function") {
++    return {
++      home: createLink,
++      thread: (environmentId, threadId) =>
++        `t3code://threads/${encodeURIComponent(environmentId)}/${encodeURIComponent(threadId)}`,
++    };
++  }
++  return createLink;
++}
+ 
+ export function buildWorkspaceLauncherSnapshot(
+   source: WorkspaceLauncherSource,
+-  createLink: (queryParams: Record<string, string>) => string,
++  createLink: WorkspaceLauncherLinkBuilder | ((queryParams: Record<string, string>) => string),
+   resolve: MessageResolver = m,
+ ): WorkspaceLauncherSnapshot {
++  const links = normalizeLinkBuilder(createLink);
+   const threads = source.threads
+     .filter((thread) => thread.archivedAt === null)
+     .map((thread) => ({ thread, status: resolveThreadListStatus(thread) }));
+ 
+-  const tile = (input: {
++  const environmentLabels = new Map(
++    source.environments.map((environment) => [environment.environmentId, environment.label]),
++  );
++  const projectTitles = new Map(
++    source.projects.map((project) => [
++      scopedProjectKey(project.environmentId, project.id),
++      project.title,
++    ]),
++  );
++
++  const scopeTile = (input: {
+     readonly key: string;
++    readonly kind: Exclude<WorkspaceLauncherTileKind, "thread">;
+     readonly title: string;
+     readonly subtitle: string;
+     readonly queryParams: Record<string, string>;
+@@ -116,12 +195,16 @@ export function buildWorkspaceLauncherSnapshot(
+     );
+     const activeCount = matching.filter(({ status }) => ACTIVE_STATUSES.has(status)).length;
+     const attentionCount = matching.filter(({ status }) => ATTENTION_STATUSES.has(status)).length;
++    const parsed = extractTileGlyph(input.title);
+     return {
+       key: input.key,
++      kind: input.kind,
+       title: input.title,
++      shortTitle: parsed.shortTitle,
++      ...(parsed.glyph === undefined ? {} : { glyph: parsed.glyph }),
+       subtitle: input.subtitle,
+       status: tileStatus(activeCount, attentionCount, matching.length, resolve),
+-      deepLink: createLink(input.queryParams),
++      deepLink: links.home(input.queryParams),
+       activeCount,
+       attentionCount,
+       threadCount: matching.length,
+@@ -131,47 +214,112 @@ export function buildWorkspaceLauncherSnapshot(
+ 
+   const allTitle = resolve(msg("All workspaces"));
+   const machineLabel = resolve(msg({ context: "a computer running T3 Code" })`Machine`);
+-  const hasSource = source.environments.length > 0 || source.presets.length > 0;
+-  const tiles = hasSource
+-    ? [
+-        tile({
+-          key: "all",
+-          title: allTitle,
+-          subtitle: workspacePresetSummary(ALL_WORKSPACES, resolve),
+-          queryParams: { all: "1" },
+-          scope: ALL_WORKSPACES,
+-        }),
+-        ...source.presets.map((preset) =>
+-          tile({
+-            key: `preset:${preset.id}`,
+-            title: preset.name,
+-            subtitle: workspacePresetSummary(preset, resolve),
+-            queryParams: { preset: preset.id },
+-            scope: preset,
+-            mobileWidgetSlot: preset.mobileWidgetSlot,
++  const threadLabel = resolve(msg("Thread"));
++  const untitledThreadLabel = resolve(msg("Untitled thread"));
++  const hasSource =
++    source.environments.length > 0 || source.presets.length > 0 || threads.length > 0;
++  const scopeTiles: WorkspaceLauncherTile[] =
++    source.environments.length > 0 || source.presets.length > 0
++      ? [
++          scopeTile({
++            key: "all",
++            kind: "all",
++            title: allTitle,
++            subtitle: workspacePresetSummary(ALL_WORKSPACES, resolve),
++            queryParams: { all: "1" },
++            scope: ALL_WORKSPACES,
+           }),
+-        ),
+-        ...source.environments.map((environment) =>
+-          tile({
+-            key: `env:${environment.environmentId}`,
+-            title: environment.label,
+-            subtitle: machineLabel,
+-            queryParams: { env: environment.environmentId },
+-            scope: { ...ALL_WORKSPACES, environmentIds: [environment.environmentId] },
+-          }),
+-        ),
+-      ]
++          ...source.presets.map((preset) =>
++            scopeTile({
++              key: `preset:${preset.id}`,
++              kind: "preset",
++              title: preset.name,
++              subtitle: workspacePresetSummary(preset, resolve),
++              queryParams: { preset: preset.id },
++              scope: preset,
++              mobileWidgetSlot: preset.mobileWidgetSlot,
++            }),
++          ),
++          ...source.environments.map((environment) =>
++            scopeTile({
++              key: `env:${environment.environmentId}`,
++              kind: "environment",
++              title: environment.label,
++              subtitle: machineLabel,
++              queryParams: { env: environment.environmentId },
++              scope: { ...ALL_WORKSPACES, environmentIds: [environment.environmentId] },
++            }),
++          ),
++        ]
++      : [];
++
++  const threadTiles: WorkspaceLauncherTile[] = hasSource
++    ? [...threads]
++        .sort((left, right) => {
++          const leftPinned = left.thread.pinnedAt !== null;
++          const rightPinned = right.thread.pinnedAt !== null;
++          if (leftPinned !== rightPinned) return leftPinned ? -1 : 1;
++          const byCreated = (right.thread.createdAt ?? "").localeCompare(
++            left.thread.createdAt ?? "",
++          );
++          return byCreated !== 0 ? byCreated : left.thread.id.localeCompare(right.thread.id);
++        })
++        .slice(0, MAX_WIDGET_THREADS)
++        .map(({ thread, status }) => {
++          const title = thread.title.trim() || untitledThreadLabel;
++          const parsed = extractTileGlyph(title);
++          const projectTitle = projectTitles.get(
++            scopedProjectKey(thread.environmentId, thread.projectId),
++          );
++          const envLabel = environmentLabels.get(thread.environmentId);
++          const subtitleParts = [
++            projectTitle,
++            source.environments.length > 1 ? envLabel : undefined,
++          ].filter((partValue): partValue is string => Boolean(partValue));
++          const subtitle = subtitleParts.length > 0 ? subtitleParts.join(" · ") : threadLabel;
++          const activeCount = ACTIVE_STATUSES.has(status) ? 1 : 0;
++          const attentionCount = ATTENTION_STATUSES.has(status) ? 1 : 0;
++          return {
++            key: `thread:${thread.environmentId}:${thread.id}`,
++            kind: "thread",
++            title,
++            shortTitle: parsed.shortTitle,
++            ...(parsed.glyph === undefined ? {} : { glyph: parsed.glyph }),
++            subtitle,
++            status: threadTileStatus(activeCount, attentionCount, resolve),
++            deepLink: links.thread(thread.environmentId, thread.id),
++            activeCount,
++            attentionCount,
++            threadCount: 1,
++          };
++        })
+     : [];
+ 
++  const allTiles = [...scopeTiles, ...threadTiles];
++
+   return {
+-    itemsByValue: Object.fromEntries(tiles.map((entry) => [entry.key, entry])),
+-    autoOrder: tiles.map((entry) => entry.key),
++    itemsByValue: Object.fromEntries(allTiles.map((entry) => [entry.key, entry])),
++    autoOrder: scopeTiles.map((entry) => entry.key),
+     slotOptions: [
+       {
+         name: resolve(msg({ context: "widget tile picks its content itself" })`Auto`),
+         value: "auto",
+       },
+-      ...tiles.map((entry) => ({ name: entry.title, value: entry.key, subtitle: entry.subtitle })),
++      {
++        name: resolve(msg("Empty")),
++        value: WORKSPACE_LAUNCHER_NONE_VALUE,
++      },
++      ...scopeTiles.map((entry) => ({
++        name: entry.title,
++        value: entry.key,
++        subtitle: entry.subtitle,
++      })),
++      ...threadTiles.map((entry) => ({
++        name: entry.title,
++        value: entry.key,
++        subtitle:
++          entry.subtitle === threadLabel ? threadLabel : `${threadLabel} · ${entry.subtitle}`,
++      })),
+     ],
+     text: {
+       title: resolve(msg({ context: "widget title" })`Workspaces`),
+@@ -209,6 +357,16 @@ function selectedProjectRefs(
+   );
+ }
+ 
++function threadTileStatus(
++  activeCount: number,
++  attentionCount: number,
++  resolve: MessageResolver,
++): string {
++  if (attentionCount > 0) return resolve(msg("Needs you"));
++  if (activeCount > 0) return resolve(msg("Working"));
++  return resolve(msg("Idle"));
++}
++
+ function tileStatus(
+   activeCount: number,
+   attentionCount: number,
+@@ -249,16 +407,12 @@ function tileStatus(
+   );
+ }
+ 
+-/**
+- * A chosen tile keeps its slot. An auto slot takes the preset numbered for it, then presets left
+- * on auto, then the remaining tiles in order; presets numbered or hidden never fill other slots.
+- */
+ export function resolveWidgetSlots(
+   props: Pick<WorkspaceLauncherSnapshot, "itemsByValue" | "autoOrder">,
+   configuration: WorkspaceLauncherConfiguration | undefined,
+   maxTiles: number,
+ ): ReadonlyArray<WorkspaceLauncherTile> {
+-  const chosen = WORKSPACE_LAUNCHER_SLOTS.slice(0, maxTiles).map(
++  const chosen = WORKSPACE_LAUNCHER_LARGE_SLOTS.slice(0, maxTiles).map(
+     (slot) => configuration?.[slot] ?? "auto",
+   );
+   const used = new Set(chosen.filter((value) => props.itemsByValue[value] !== undefined));
+@@ -271,6 +425,7 @@ export function resolveWidgetSlots(
+   const tiles: WorkspaceLauncherTile[] = [];
+   for (let index = 0; index < chosen.length; index += 1) {
+     const value = chosen[index] ?? "auto";
++    if (value === WORKSPACE_LAUNCHER_NONE_VALUE) continue;
+     const numbered = free.find((candidate) => slotOf(candidate) === String(index + 1));
+     const picked = props.itemsByValue[value] !== undefined ? value : (numbered ?? queue.shift());
+     const tile = picked === undefined ? undefined : props.itemsByValue[picked];
+diff --git a/apps/mobile/src/widgets/workspaceLauncherWidgetPresence.ts b/apps/mobile/src/widgets/workspaceLauncherWidgetPresence.ts
+index ba6972e6ebb261d8752772233b2d7fcd74b72dd3..f416f6948845adf071763a8599df1973f7723d5d 100644
+--- a/apps/mobile/src/widgets/workspaceLauncherWidgetPresence.ts
++++ b/apps/mobile/src/widgets/workspaceLauncherWidgetPresence.ts
+@@ -4,9 +4,13 @@ import { subscribeAppActive } from "../lib/appState";
+ import { createWidgetPresenceTracker } from "./subscriptionUsageWidgetGate";
+ import { checkWidgetInstalled } from "./subscriptionUsageWidgetPresence";
+ 
+-const workspaceLauncherWidgetPresence = createWidgetPresenceTracker(() =>
+-  checkWidgetInstalled("WorkspaceLauncher"),
+-);
++const workspaceLauncherWidgetPresence = createWidgetPresenceTracker(async () => {
++  const [small, large] = await Promise.all([
++    checkWidgetInstalled("WorkspaceLauncher"),
++    checkWidgetInstalled("WorkspaceLauncherLarge"),
++  ]);
++  return small || large;
++});
+ 
+ function refreshPresence() {
+   void workspaceLauncherWidgetPresence.refresh();
+diff --git a/apps/web/src/components/WorkspacePresetDialog.tsx b/apps/web/src/components/WorkspacePresetDialog.tsx
+index 1bcb8c0ebfe8288f617b021c4a5771f545defb04..98489af697c852319cdb1ca9052ff3d5b44e99d8 100644
+--- a/apps/web/src/components/WorkspacePresetDialog.tsx
++++ b/apps/web/src/components/WorkspacePresetDialog.tsx
+@@ -38,7 +38,7 @@ type WorkspacePresetDialogRequest =
+   | { readonly kind: "edit"; readonly preset: EditablePreset };
+ 
+ const isMobileWidgetSlot = Schema.is(SyncedWorkspacePresetMobileWidgetSlot);
+-const NUMBERED_WIDGET_SLOTS = ["1", "2", "3", "4", "5", "6"] as const;
++const NUMBERED_WIDGET_SLOTS = ["1", "2", "3", "4", "5", "6", "7", "8"] as const;
+ 
+ const usePresetDialogStore = create<{
+   readonly request: WorkspacePresetDialogRequest | null;
+@@ -120,6 +120,8 @@ function WorkspacePresetDialog({ request }: { readonly request: WorkspacePresetD
+     "4": tile("4"),
+     "5": tile("5"),
+     "6": tile("6"),
++    "7": tile("7"),
++    "8": tile("8"),
+     hidden: gt`Hidden`,
+   };
+ 
+diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
+index a24825513a62372061dbcad87c046daf8be1ffd1..74b1fec66b84ef9bd9a2648ea08b7a4a06644805 100644
+--- a/packages/contracts/src/settings.ts
++++ b/packages/contracts/src/settings.ts
+@@ -1458,6 +1458,8 @@ export const SyncedWorkspacePresetMobileWidgetSlot = Schema.Literals([
+   "4",
+   "5",
+   "6",
++  "7",
++  "8",
+ ]);
+ export type SyncedWorkspacePresetMobileWidgetSlot =
+   typeof SyncedWorkspacePresetMobileWidgetSlot.Type;
