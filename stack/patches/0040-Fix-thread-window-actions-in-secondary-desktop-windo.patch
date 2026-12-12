@@ -1,0 +1,1002 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mateusz Choma <chomamateusz@gmail.com>
+Date: Sat, 12 Dec 2026 20:58:58 +0100
+Subject: =?UTF-8?q?=F0=9F=AA=9F=20Fix=20thread=20window=20actions=20in=20s?=
+ =?UTF-8?q?econdary=20desktop=20windows?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- Attach native context menus and folder, favicon, and theme file dialogs to the IPC sender, or to its focused, registered Labs pop-out while it is live.
+- Exclude the sender from thread-window reuse while restoring and focusing another matching window.
+- Use the tracked route for loading and error pages, honor live app routes (including home and settings), and recognize thread-link redirects.
+- Center and cascade new windows on the sender's display, even without the main window, preserving saved dimensions up to the display's work area.
+- Document when the desktop action focuses another window or opens a new copy.
+
+Files:
+- apps/desktop: electron/ElectronWindow, ipc/methods/{threadWindow,window}, window/{DesktopWindow,ThreadWindows}, and desktop tests and fixtures.
+- docs/user: thread-sidebar.md.
+
+Tests:
+- Focused desktop tests: 144 passed across eight files.
+- Desktop unit project: 778 passed, 21 skipped across 129 files.
+- check:changed da4613a144: format, lint, typecheck, and changed-file tests passed. Knip and i18n still report the known baseline failures.
+---
+ apps/desktop/src/app/DesktopLifecycle.test.ts |   4 +
+ .../src/electron/ElectronWindow.test.ts       |  23 ++
+ apps/desktop/src/electron/ElectronWindow.ts   |  35 +++
+ apps/desktop/src/ipc/methods/threadWindow.ts  |   4 +-
+ apps/desktop/src/ipc/methods/window.test.ts   | 116 +++++++-
+ apps/desktop/src/ipc/methods/window.ts        |  31 ++-
+ .../src/ssh/DesktopSshPasswordPrompts.test.ts |   2 +
+ .../desktop/src/updates/updatesTestHarness.ts |   2 +
+ apps/desktop/src/window/DesktopWindow.test.ts | 256 +++++++++++++++++-
+ apps/desktop/src/window/DesktopWindow.ts      |  34 ++-
+ apps/desktop/src/window/ThreadWindows.test.ts |  13 +
+ apps/desktop/src/window/ThreadWindows.ts      |  28 +-
+ docs/user/thread-sidebar.md                   |   2 +-
+ 13 files changed, 506 insertions(+), 44 deletions(-)
+
+diff --git a/apps/desktop/src/app/DesktopLifecycle.test.ts b/apps/desktop/src/app/DesktopLifecycle.test.ts
+index e3ae46596acc3126a49d364f283959c448684154..5a6ecae3dbbba9e334c169889f374d24b3ac904c 100644
+--- a/apps/desktop/src/app/DesktopLifecycle.test.ts
++++ b/apps/desktop/src/app/DesktopLifecycle.test.ts
+@@ -75,6 +75,8 @@ function layerElectronWindow(destroyAll: Effect.Effect<void> = Effect.void) {
+     currentMainOrFirst: Effect.die("unexpected current window read"),
+     focusedMainOrFirst: Effect.die("unexpected focused window read"),
+     registerAppWindow: () => Effect.void,
++    registerChildWindow: () => Effect.void,
++    focusedOwnedChild: () => Effect.succeedNone,
+     isAppWebContentsSync: () => false,
+     appWindowForSender: () => Effect.succeedNone,
+     focusedAppWindowOrMain: Effect.succeedNone,
+@@ -160,6 +162,8 @@ describe("DesktopLifecycle", () => {
+                 currentMainOrFirst: Effect.die("unexpected current window read"),
+                 focusedMainOrFirst: Effect.die("unexpected focused window read"),
+                 registerAppWindow: () => Effect.void,
++                registerChildWindow: () => Effect.void,
++                focusedOwnedChild: () => Effect.succeedNone,
+                 isAppWebContentsSync: () => false,
+                 appWindowForSender: () => Effect.succeedNone,
+                 focusedAppWindowOrMain: Effect.succeedNone,
+diff --git a/apps/desktop/src/electron/ElectronWindow.test.ts b/apps/desktop/src/electron/ElectronWindow.test.ts
+index 75d31b1a1d21b6f1629df4b2ac6295f2c2845e81..23e305550c0730b34e5fa2d496c81514e647703f 100644
+--- a/apps/desktop/src/electron/ElectronWindow.test.ts
++++ b/apps/desktop/src/electron/ElectronWindow.test.ts
+@@ -3,6 +3,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
+ import * as Effect from "effect/Effect";
+ import * as Layer from "effect/Layer";
+ import type * as Electron from "electron";
++import * as NodeEvents from "node:events";
+ import { beforeEach, vi } from "vite-plus/test";
+ 
+ const {
+@@ -91,6 +92,28 @@ describe("ElectronWindow", () => {
+     windowsForegroundCloseMock.mockReset();
+   });
+ 
++  it.effect.each(["child", "owner"] as const)(
++    "no longer resolves the focused child after the %s closes",
++    (closed) =>
++      Effect.gen(function* () {
++        const electronWindow = yield* ElectronWindow.ElectronWindow;
++        const makeWindow = () =>
++          Object.assign(new NodeEvents.EventEmitter(), { isDestroyed: () => false });
++        const owner = makeWindow();
++        const child = makeWindow();
++        const ownerWindow = owner as unknown as Electron.BrowserWindow;
++        yield* electronWindow.registerChildWindow(
++          ownerWindow,
++          child as unknown as Electron.BrowserWindow,
++        );
++        getFocusedWindowMock.mockReturnValue(child);
++        const focused = yield* electronWindow.focusedOwnedChild(ownerWindow);
++        assert.isTrue(focused._tag === "Some" && focused.value === child);
++        (closed === "child" ? child : owner).emit("closed");
++        assert.isTrue((yield* electronWindow.focusedOwnedChild(ownerWindow))._tag === "None");
++      }).pipe(Effect.provide(layerTest)),
++  );
++
+   it.effect("never falls back to an auxiliary window as the main window", () =>
+     Effect.gen(function* () {
+       const electronWindow = yield* ElectronWindow.ElectronWindow;
+diff --git a/apps/desktop/src/electron/ElectronWindow.ts b/apps/desktop/src/electron/ElectronWindow.ts
+index f958439374dd60695240a1d362d04ac675f945f5..4cf6b617a5aca88f9d477a9ec5e3652e9f1eea43 100644
+--- a/apps/desktop/src/electron/ElectronWindow.ts
++++ b/apps/desktop/src/electron/ElectronWindow.ts
+@@ -119,6 +119,13 @@ export class ElectronWindow extends Context.Service<
+     readonly currentMainOrFirst: Effect.Effect<Option.Option<Electron.BrowserWindow>>;
+     readonly focusedMainOrFirst: Effect.Effect<Option.Option<Electron.BrowserWindow>>;
+     readonly registerAppWindow: (window: Electron.BrowserWindow) => Effect.Effect<void>;
++    readonly registerChildWindow: (
++      owner: Electron.BrowserWindow,
++      child: Electron.BrowserWindow,
++    ) => Effect.Effect<void>;
++    readonly focusedOwnedChild: (
++      owner: Electron.BrowserWindow,
++    ) => Effect.Effect<Option.Option<Electron.BrowserWindow>>;
+     readonly isAppWebContentsSync: (id: number) => boolean;
+     readonly appWindowForSender: (
+       id: number,
+@@ -154,6 +161,10 @@ export const make = Effect.gen(function* () {
+   yield* Effect.addFinalizer(() => Effect.sync(() => windowsForegroundFocus?.close()));
+   const mainWindowRef = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+   const appWindows = new Set<Electron.BrowserWindow>();
++  const childWindowsByOwner = new WeakMap<
++    Electron.BrowserWindow,
++    WeakSet<Electron.BrowserWindow>
++  >();
+   const auxiliaryWindows = new WeakSet<Electron.BrowserWindow>();
+   const titleBarOverlayWindows = new WeakSet<Electron.BrowserWindow>();
+ 
+@@ -281,6 +292,30 @@ export const make = Effect.gen(function* () {
+     currentMainOrFirst,
+     focusedMainOrFirst,
+     registerAppWindow,
++    registerChildWindow: Effect.fn("ElectronWindow.registerChildWindow")((owner, child) =>
++      Effect.sync(() => {
++        let children = childWindowsByOwner.get(owner);
++        if (children === undefined) {
++          children = new WeakSet<Electron.BrowserWindow>();
++          childWindowsByOwner.set(owner, children);
++          owner.once("closed", () => childWindowsByOwner.delete(owner));
++        }
++        if (children.has(child)) return;
++        children.add(child);
++        child.once("closed", () => children.delete(child));
++      }),
++    ),
++    focusedOwnedChild: Effect.fn("ElectronWindow.focusedOwnedChild")(function* (owner) {
++      const focused = yield* focusedWindow;
++      if (
++        Option.isSome(focused) &&
++        childWindowsByOwner.get(owner)?.has(focused.value) &&
++        !focused.value.isDestroyed()
++      ) {
++        return focused;
++      }
++      return Option.none();
++    }),
+     isAppWebContentsSync: (id) => Option.isSome(appWindowForSender(id)),
+     appWindowForSender: Effect.fn("ElectronWindow.appWindowForSender")((id) =>
+       Effect.sync(() => appWindowForSender(id)),
+diff --git a/apps/desktop/src/ipc/methods/threadWindow.ts b/apps/desktop/src/ipc/methods/threadWindow.ts
+index 2c868257f19a8ae2867e249cd351b8fe6d4ba105..90933af71aef5b93a39fdc6a1ed03397c39253b2 100644
+--- a/apps/desktop/src/ipc/methods/threadWindow.ts
++++ b/apps/desktop/src/ipc/methods/threadWindow.ts
+@@ -9,8 +9,8 @@ export const openThreadWindow = makeIpcMethod({
+   channel: OPEN_THREAD_WINDOW_CHANNEL,
+   payload: Schema.Struct({ environmentId: Schema.NonEmptyString, threadId: Schema.NonEmptyString }),
+   result: Schema.Void,
+-  handler: Effect.fn("desktop.ipc.threadWindow.open")(function* (input) {
++  handler: Effect.fn("desktop.ipc.threadWindow.open")(function* (input, event) {
+     const desktopWindow = yield* DesktopWindow.DesktopWindow;
+-    yield* desktopWindow.openThreadWindow(input);
++    yield* desktopWindow.openThreadWindow(input, event?.sender.id);
+   }),
+ });
+diff --git a/apps/desktop/src/ipc/methods/window.test.ts b/apps/desktop/src/ipc/methods/window.test.ts
+index 2eee87527858e36b90fc5d1647bccb755c7740ae..001019aa0dc5fdfe668be14b3ad8764856c88162 100644
+--- a/apps/desktop/src/ipc/methods/window.test.ts
++++ b/apps/desktop/src/ipc/methods/window.test.ts
+@@ -11,14 +11,16 @@ import * as Option from "effect/Option";
+ import * as Stream from "effect/Stream";
+ import { vi } from "vite-plus/test";
+ import type * as Electron from "electron";
++import * as NodeEvents from "node:events";
+ 
+-const { focusedWebContents, ownerWindow } = vi.hoisted(() => ({
++const { focusedWebContents, focusedWindow, ownerWindow } = vi.hoisted(() => ({
+   focusedWebContents: vi.fn(),
++  focusedWindow: vi.fn(),
+   ownerWindow: vi.fn(),
+ }));
+ vi.mock("electron", () => ({
+   webContents: { getFocusedWebContents: focusedWebContents },
+-  BrowserWindow: { fromWebContents: ownerWindow },
++  BrowserWindow: { fromWebContents: ownerWindow, getFocusedWindow: focusedWindow },
+ }));
+ 
+ import * as DesktopEnvironment from "../../app/DesktopEnvironment.ts";
+@@ -30,6 +32,7 @@ import * as DesktopShellEnvironment from "../../shell/DesktopShellEnvironment.ts
+ import * as DesktopManagedPolicy from "../../app/DesktopManagedPolicy.ts";
+ import * as DesktopWslEnvironment from "../../wsl/DesktopWslEnvironment.ts";
+ import * as ElectronDialog from "../../electron/ElectronDialog.ts";
++import * as ElectronMenu from "../../electron/ElectronMenu.ts";
+ import * as ElectronWindow from "../../electron/ElectronWindow.ts";
+ import * as IpcChannels from "../channels.ts";
+ import * as DesktopIpc from "../DesktopIpc.ts";
+@@ -38,9 +41,12 @@ import {
+   getWindowFullscreenState,
+   installRelayTelemetryEnabled,
+   pickFolder,
++  pickProjectFavicon,
++  pickThemeFiles,
+   probeRemoteEditors,
+   readMedia,
+   revealWindow,
++  showContextMenu,
+   syncHtmlFullscreen,
+   toLocalBackendPath,
+ } from "./window.ts";
+@@ -251,7 +257,7 @@ describe("pickFolder", () => {
+             pickFolder: () => Effect.succeedSome(selectedFolder),
+           }),
+           Layer.mock(ElectronWindow.ElectronWindow)({
+-            focusedMainOrFirst: Effect.succeedNone,
++            focusedAppWindowOrMain: Effect.succeedNone,
+             isAppWebContentsSync: () => false,
+           }),
+           DesktopBackendPool.layerTest(instances),
+@@ -489,6 +495,110 @@ it.effect("reads fullscreen and reveals the sender's app window instead of main"
+   }).pipe(Effect.provide(layer));
+ });
+ 
++it.effect.each([
++  { sender: "secondary", focused: "main", expected: "secondary" },
++  { sender: "main", focused: "secondary", expected: "main" },
++  { sender: "main", focused: "popout", expected: "popout" },
++  { sender: "secondary", focused: "popout", expected: "secondary" },
++] as const)(
++  "parents the native context menu to $expected (sender=$sender, focused=$focused)",
++  ({ sender, focused, expected }) => {
++    const makeWindow = (id: number) =>
++      Object.assign(new NodeEvents.EventEmitter(), {
++        webContents: { id },
++        isDestroyed: () => false,
++      }) as unknown as Electron.BrowserWindow;
++    const windows = {
++      main: makeWindow(1),
++      secondary: makeWindow(2),
++      popout: makeWindow(3),
++    };
++    const items = [{ id: "open-in-window", label: "Open in new window" }];
++    const position = { x: 120, y: 180 };
++    const showMenu = vi.fn((_input: ElectronMenu.ElectronMenuContextInput) =>
++      Effect.succeedSome("open-in-window"),
++    );
++    return Effect.gen(function* () {
++      const electronWindow = yield* ElectronWindow.ElectronWindow;
++      yield* electronWindow.setMain(windows.main);
++      yield* electronWindow.registerAppWindow(windows.secondary);
++      yield* electronWindow.registerChildWindow(windows.main, windows.popout);
++      focusedWindow.mockReturnValue(windows[focused]);
++      const result = yield* showContextMenu.handler(
++        { items, position, source: "mouse" },
++        { sender: { id: windows[sender].webContents.id } },
++      );
++      assert.equal(result, "open-in-window");
++      assert.deepEqual(showMenu.mock.calls, [
++        [
++          {
++            window: windows[expected],
++            items,
++            position: Option.some(position),
++            source: Option.some("mouse" as const),
++          },
++        ],
++      ]);
++    }).pipe(
++      Effect.ensuring(Effect.sync(() => focusedWindow.mockReset())),
++      Effect.provide(
++        Layer.merge(
++          Layer.mock(ElectronMenu.ElectronMenu)({ showContextMenu: showMenu }),
++          ElectronWindow.layer.pipe(Layer.provide(Layer.succeed(HostProcess.Platform, "linux"))),
++        ),
++      ),
++    );
++  },
++);
++
++it.effect("parents folder, favicon, and theme file dialogs to the sender window", () => {
++  const focused = {} as Electron.BrowserWindow;
++  const sender = { id: 2 } as Electron.BrowserWindow;
++  const event = { sender: { id: 2 } };
++  const owners: Option.Option<Electron.BrowserWindow>[] = [];
++  return Effect.gen(function* () {
++    yield* pickFolder.handler(undefined, event);
++    yield* pickProjectFavicon.handler(undefined, event);
++    yield* pickThemeFiles.handler(undefined, event);
++    assert.deepEqual(owners, [Option.some(sender), Option.some(sender), Option.some(sender)]);
++  }).pipe(
++    Effect.provide(
++      Layer.mergeAll(
++        Layer.mock(ElectronDialog.ElectronDialog)({
++          pickFolder: ({ owner }) =>
++            Effect.sync(() => {
++              owners.push(owner);
++              return Option.none();
++            }),
++          pickFiles: ({ owner }) =>
++            Effect.sync(() => {
++              owners.push(owner);
++              return [];
++            }),
++        }),
++        Layer.mock(ElectronWindow.ElectronWindow)({
++          focusedMainOrFirst: Effect.succeedSome(focused),
++          focusedAppWindowOrMain: Effect.succeedSome(focused),
++          focusedOwnedChild: () => Effect.succeedNone,
++          isAppWebContentsSync: () => false,
++          appWindowForSender: (id) => (id === 2 ? Effect.succeedSome(sender) : Effect.succeedNone),
++        }),
++        Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
++          resolvePickFolderDefaultPath: () => Option.none(),
++        } as unknown as DesktopEnvironment.DesktopEnvironment["Service"]),
++        DesktopBackendPool.layerTest([defaultWslInstance]),
++        DesktopAppSettings.layerTest({
++          ...DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS,
++          localEnvironmentEnabled: true,
++        }),
++        DesktopWslEnvironment.layerTest({ isAvailable: false }),
++        FileSystem.layerNoop({ exists: () => Effect.succeed(false) }),
++        Path.layer,
++      ),
++    ),
++  );
++});
++
+ describe("syncHtmlFullscreen", () => {
+   const fullscreenWindow = (fullscreen: boolean, { animatedExit = false } = {}) => {
+     let current = fullscreen;
+diff --git a/apps/desktop/src/ipc/methods/window.ts b/apps/desktop/src/ipc/methods/window.ts
+index c80364976bcce6199acee6e8baace1d868207a3a..b07f1b5f83170cc0655a1dfc747241d37a3b5387 100644
+--- a/apps/desktop/src/ipc/methods/window.ts
++++ b/apps/desktop/src/ipc/methods/window.ts
+@@ -284,13 +284,23 @@ const targetRunningDistro = Effect.fn("desktop.ipc.window.targetRunningDistro")(
+   return config.value.runningDistro;
+ });
+ 
++const resolveIpcOwnerWindow = Effect.fn("desktop.ipc.window.resolveOwner")(function* (
++  event: DesktopIpc.DesktopIpcInvokeEvent | undefined,
++) {
++  const electronWindow = yield* ElectronWindow.ElectronWindow;
++  const sender =
++    event === undefined ? Option.none() : yield* electronWindow.appWindowForSender(event.sender.id);
++  if (Option.isNone(sender)) return yield* electronWindow.focusedAppWindowOrMain;
++  const child = yield* electronWindow.focusedOwnedChild(sender.value);
++  return Option.orElse(child, () => sender);
++});
++
+ export const pickFolder = DesktopIpc.makeIpcMethod({
+   channel: IpcChannels.PICK_FOLDER_CHANNEL,
+   payload: Schema.UndefinedOr(PickFolderOptionsSchema),
+   result: Schema.NullOr(Schema.String),
+-  handler: Effect.fn("desktop.ipc.window.pickFolder")(function* (options) {
++  handler: Effect.fn("desktop.ipc.window.pickFolder")(function* (options, event) {
+     const dialog = yield* ElectronDialog.ElectronDialog;
+-    const electronWindow = yield* ElectronWindow.ElectronWindow;
+     const environment = yield* DesktopEnvironment.DesktopEnvironment;
+     const appSettings = yield* DesktopAppSettings.DesktopAppSettings;
+     const wslEnvironment = yield* DesktopWslEnvironment.DesktopWslEnvironment;
+@@ -321,7 +331,7 @@ export const pickFolder = DesktopIpc.makeIpcMethod({
+         )
+       : environment.resolvePickFolderDefaultPath(options);
+     const selectedPath = yield* dialog.pickFolder({
+-      owner: yield* electronWindow.focusedMainOrFirst,
++      owner: yield* resolveIpcOwnerWindow(event),
+       defaultPath,
+     });
+     if (Option.isNone(selectedPath)) {
+@@ -364,15 +374,14 @@ export const pickProjectFavicon = DesktopIpc.makeIpcMethod({
+   channel: IpcChannels.PICK_PROJECT_FAVICON_CHANNEL,
+   payload: Schema.UndefinedOr(Schema.String),
+   result: Schema.NullOr(Schema.String),
+-  handler: Effect.fn("desktop.ipc.window.pickProjectFavicon")(function* (initialPath) {
++  handler: Effect.fn("desktop.ipc.window.pickProjectFavicon")(function* (initialPath, event) {
+     const dialog = yield* ElectronDialog.ElectronDialog;
+-    const electronWindow = yield* ElectronWindow.ElectronWindow;
+     const appSettings = yield* DesktopAppSettings.DesktopAppSettings;
+     if (!(yield* appSettings.get).localEnvironmentEnabled) {
+       return null;
+     }
+     const paths = yield* dialog.pickFiles({
+-      owner: yield* electronWindow.focusedMainOrFirst,
++      owner: yield* resolveIpcOwnerWindow(event),
+       defaultPath: Option.fromNullishOr(initialPath),
+       multiple: false,
+       filters: [
+@@ -400,10 +409,9 @@ export const showContextMenu = DesktopIpc.makeIpcMethod({
+   channel: IpcChannels.CONTEXT_MENU_CHANNEL,
+   payload: ContextMenuInput,
+   result: Schema.NullOr(Schema.String),
+-  handler: Effect.fn("desktop.ipc.window.showContextMenu")(function* (input) {
++  handler: Effect.fn("desktop.ipc.window.showContextMenu")(function* (input, event) {
+     const electronMenu = yield* ElectronMenu.ElectronMenu;
+-    const electronWindow = yield* ElectronWindow.ElectronWindow;
+-    const window = yield* electronWindow.focusedMainOrFirst;
++    const window = yield* resolveIpcOwnerWindow(event);
+     if (Option.isNone(window)) {
+       return null;
+     }
+@@ -631,9 +639,8 @@ export const pickThemeFiles = DesktopIpc.makeIpcMethod({
+   channel: IpcChannels.PICK_THEME_FILES_CHANNEL,
+   payload: Schema.Undefined,
+   result: Schema.NullOr(Schema.Array(PickedThemeFileSchema)),
+-  handler: Effect.fn("desktop.ipc.window.pickThemeFiles")(function* () {
++  handler: Effect.fn("desktop.ipc.window.pickThemeFiles")(function* (_input, event) {
+     const dialog = yield* ElectronDialog.ElectronDialog;
+-    const electronWindow = yield* ElectronWindow.ElectronWindow;
+     const fileSystem = yield* FileSystem.FileSystem;
+     const path = yield* Path.Path;
+     const extensionsDir = path.join(yield* HostProcess.HomeDirectory, ".vscode", "extensions");
+@@ -641,7 +648,7 @@ export const pickThemeFiles = DesktopIpc.makeIpcMethod({
+       .exists(extensionsDir)
+       .pipe(Effect.orElseSucceed(() => false));
+     const paths = yield* dialog.pickFiles({
+-      owner: yield* electronWindow.focusedMainOrFirst,
++      owner: yield* resolveIpcOwnerWindow(event),
+       defaultPath: defaultPath ? Option.some(extensionsDir) : Option.none(),
+       filters: [{ name: "JSON", extensions: ["json"] }],
+       multiple: true,
+diff --git a/apps/desktop/src/ssh/DesktopSshPasswordPrompts.test.ts b/apps/desktop/src/ssh/DesktopSshPasswordPrompts.test.ts
+index d9565c902cb4e56ce9bda1408dca746225cc6573..14da9d3a279c5a7e14266023f9c0741991b4e065 100644
+--- a/apps/desktop/src/ssh/DesktopSshPasswordPrompts.test.ts
++++ b/apps/desktop/src/ssh/DesktopSshPasswordPrompts.test.ts
+@@ -98,6 +98,8 @@ function layerElectronWindow(window: ReturnType<typeof makeTestWindow>["window"]
+       currentMainOrFirst: Effect.succeedSome(window as Electron.BrowserWindow),
+       focusedMainOrFirst: Effect.succeedSome(window as Electron.BrowserWindow),
+       registerAppWindow: () => Effect.void,
++      registerChildWindow: () => Effect.void,
++      focusedOwnedChild: () => Effect.succeedNone,
+       isAppWebContentsSync: () => false,
+       appWindowForSender: () => Effect.succeedNone,
+       focusedAppWindowOrMain: Effect.succeedNone,
+diff --git a/apps/desktop/src/updates/updatesTestHarness.ts b/apps/desktop/src/updates/updatesTestHarness.ts
+index 18ecb03cc0318081737c59cf68041cadd0aee507..f0b7144b0a7e5e7761e79cf056b35457aa1deda2 100644
+--- a/apps/desktop/src/updates/updatesTestHarness.ts
++++ b/apps/desktop/src/updates/updatesTestHarness.ts
+@@ -145,6 +145,8 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
+     currentMainOrFirst: Effect.succeedNone,
+     focusedMainOrFirst: Effect.succeedNone,
+     registerAppWindow: () => Effect.void,
++    registerChildWindow: () => Effect.void,
++    focusedOwnedChild: () => Effect.succeedNone,
+     isAppWebContentsSync: () => false,
+     appWindowForSender: () => Effect.succeedNone,
+     focusedAppWindowOrMain: Effect.succeedNone,
+diff --git a/apps/desktop/src/window/DesktopWindow.test.ts b/apps/desktop/src/window/DesktopWindow.test.ts
+index f6f4520f09e9142475d264d4d52ab9915c43bfc3..71c8dcb3bf383bfa4df0883444f4d3b1a8e8ab4f 100644
+--- a/apps/desktop/src/window/DesktopWindow.test.ts
++++ b/apps/desktop/src/window/DesktopWindow.test.ts
+@@ -59,6 +59,7 @@ import * as ElectronShell from "../electron/ElectronShell.ts";
+ import * as ElectronTheme from "../electron/ElectronTheme.ts";
+ import * as ElectronWindow from "../electron/ElectronWindow.ts";
+ import { SNAP_SHOT_EVENT_CHANNEL } from "../ipc/channels.ts";
++import { openThreadWindow } from "../ipc/methods/threadWindow.ts";
+ import * as DesktopServerExposure from "../backend/DesktopServerExposure.ts";
+ import * as DesktopWindow from "./DesktopWindow.ts";
+ import {
+@@ -80,7 +81,7 @@ const environmentInput = {
+   runningUnderArm64Translation: false,
+ } satisfies DesktopEnvironment.MakeDesktopEnvironmentInput;
+ 
+-function makeFakeBrowserWindow() {
++function makeFakeBrowserWindow(senderId = 1) {
+   const windowListenerLists = new Map<string, Array<(...args: readonly unknown[]) => unknown>>();
+   const windowListeners = {
+     get(eventName: string) {
+@@ -109,7 +110,7 @@ function makeFakeBrowserWindow() {
+   };
+   let zoomLevel = 0;
+   const webContents = {
+-    id: 1,
++    id: senderId,
+     session: {
+       setPermissionRequestHandler: vi.fn(),
+       availableSpellCheckerLanguages: ["en-GB", "en-US"],
+@@ -122,7 +123,7 @@ function makeFakeBrowserWindow() {
+     copyImageAt: vi.fn(),
+     focus: vi.fn(),
+     isDestroyed: vi.fn(() => false),
+-    getURL: vi.fn(() => "t3code-dev://app/"),
++    getURL: vi.fn(() => ""),
+     getZoomLevel: vi.fn(() => zoomLevel),
+     getZoomFactor: vi.fn(() => 1.2 ** zoomLevel),
+     setZoomLevel: vi.fn((level: number) => {
+@@ -425,6 +426,13 @@ function layerTest(input: {
+     }),
+   );
+ 
++  const appWindows = new Set<Electron.BrowserWindow>();
++  const registerAppWindow = (window: Electron.BrowserWindow) =>
++    Effect.sync(() => {
++      if (appWindows.has(window)) return;
++      appWindows.add(window);
++      window.once("closed", () => appWindows.delete(window));
++    });
+   const layerElectronWindow = Layer.succeed(ElectronWindow.ElectronWindow, {
+     create: (options) =>
+       Effect.gen(function* () {
+@@ -443,14 +451,24 @@ function layerTest(input: {
+       input.focusedWindow === undefined
+         ? Ref.get(input.mainWindow)
+         : Effect.succeedSome(input.focusedWindow),
+-    registerAppWindow: () => Effect.void,
++    registerAppWindow,
++    registerChildWindow: () => Effect.void,
++    focusedOwnedChild: () => Effect.succeedNone,
+     isAppWebContentsSync: () => false,
+-    appWindowForSender: () => Effect.succeedNone,
++    appWindowForSender: (id) =>
++      Effect.sync(() =>
++        Option.fromNullishOr(
++          [...appWindows].find((window) => !window.isDestroyed() && window.webContents.id === id),
++        ),
++      ),
+     focusedAppWindowOrMain:
+       input.focusedAppWindow === undefined
+         ? Ref.get(input.mainWindow)
+         : Effect.succeedSome(input.focusedAppWindow),
+-    setMain: (window) => Ref.set(input.mainWindow, Option.some(window)),
++    setMain: (window) =>
++      registerAppWindow(window).pipe(
++        Effect.andThen(Ref.set(input.mainWindow, Option.some(window))),
++      ),
+     clearMain: () => Ref.set(input.mainWindow, Option.none()),
+     prepareReveal: () => Effect.succeed(false),
+     reveal: (window) => Effect.sync(() => input.onReveal?.(window)),
+@@ -586,6 +604,8 @@ const makeSplashScenario = (createOutcomes: readonly (Electron.BrowserWindow | n
+       currentMainOrFirst,
+       focusedMainOrFirst: currentMainOrFirst,
+       registerAppWindow: () => Effect.void,
++      registerChildWindow: () => Effect.void,
++      focusedOwnedChild: () => Effect.succeedNone,
+       isAppWebContentsSync: () => false,
+       appWindowForSender: () => Effect.succeedNone,
+       focusedAppWindowOrMain: Effect.succeedNone,
+@@ -2126,6 +2146,230 @@ describe("DesktopWindow", () => {
+     }),
+   );
+ 
++  it.effect("opens a second copy of the thread from its restored secondary window", () =>
++    Effect.gen(function* () {
++      const main = makeFakeBrowserWindow(1);
++      const sender = makeFakeBrowserWindow(2);
++      const duplicate = makeFakeBrowserWindow(3);
++      sender.window.webContents.getURL = vi.fn(() => "t3code-dev://app/#/local/thread-a");
++      const layer = layerTest({
++        window: main.window,
++        windows: [main.window, sender.window, duplicate.window],
++        createCount: yield* Ref.make(0),
++        mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
++        desktopSettings: {
++          ...DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS,
++          threadWindows: [
++            {
++              route: "/local/thread-a",
++              bounds: { x: 90, y: 80, width: 900, height: 700 },
++              isMaximized: false,
++            },
++          ],
++        },
++      });
++
++      yield* Effect.gen(function* () {
++        const desktopWindow = yield* DesktopWindow.DesktopWindow;
++        yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
++        yield* openThreadWindow.handler(
++          { environmentId: "local", threadId: "thread-a" },
++          {
++            sender: { id: 2 },
++          },
++        );
++        assert.deepEqual(duplicate.loadURL.mock.calls, [["t3code-dev://app/#/local/thread-a"]]);
++        assert.lengthOf(vi.mocked(sender.window.focus).mock.calls, 0);
++      }).pipe(Effect.provide(layer));
++    }),
++  );
++
++  it.effect.each([
++    "t3code-dev://app/#/threads/local/thread-a",
++    "about:blank",
++    "chrome-error://chromewebdata/",
++  ])(
++    "restores and focuses a different secondary window showing the requested thread (%s)",
++    (targetUrl) =>
++      Effect.gen(function* () {
++        const sender = makeFakeBrowserWindow(2);
++        const target = makeFakeBrowserWindow(3);
++        const thread = { environmentId: "local", threadId: "thread-a" };
++        const createCount = yield* Ref.make(0);
++        const layer = layerTest({
++          window: sender.window,
++          windows: [sender.window, target.window],
++          createCount,
++          mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
++        });
++
++        yield* Effect.gen(function* () {
++          const desktopWindow = yield* DesktopWindow.DesktopWindow;
++          yield* desktopWindow.openThreadWindow(thread);
++          yield* desktopWindow.openThreadWindow({ environmentId: "local", threadId: "thread-b" });
++          sender.window.webContents.getURL = vi.fn(() => "t3code-dev://app/#/local/thread-a");
++          target.isMinimized.mockReturnValue(true);
++          target.webContentsListeners.get("did-navigate")?.(
++            {},
++            "t3code-dev://app/#/local/thread-a",
++          );
++          target.window.webContents.getURL = vi.fn(() => targetUrl);
++
++          yield* desktopWindow.openThreadWindow(thread, 2);
++
++          assert.equal(yield* Ref.get(createCount), 2);
++          assert.lengthOf(vi.mocked(target.window.restore).mock.calls, 1);
++          assert.lengthOf(vi.mocked(target.window.focus).mock.calls, 1);
++          assert.lengthOf(vi.mocked(sender.window.focus).mock.calls, 0);
++        }).pipe(Effect.provide(layer));
++      }),
++  );
++
++  it.effect.each([
++    { liveUrl: "t3code-dev://app/", persistedRoute: "/" },
++    { liveUrl: "t3code-dev://app/#/settings", persistedRoute: "/local/thread-a" },
++  ])(
++    "does not reuse a secondary window that navigated away from the thread ($liveUrl)",
++    ({ liveUrl, persistedRoute }) =>
++      Effect.gen(function* () {
++        const previous = makeFakeBrowserWindow(2);
++        const target = makeFakeBrowserWindow(3);
++        const thread = { environmentId: "local", threadId: "thread-a" };
++        const threadWindowsUpdates: (readonly DesktopAppSettings.PersistedThreadWindow[])[] = [];
++        const layer = layerTest({
++          window: previous.window,
++          windows: [previous.window, target.window],
++          createCount: yield* Ref.make(0),
++          mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
++          threadWindowsUpdates,
++        });
++
++        yield* Effect.gen(function* () {
++          const desktopWindow = yield* DesktopWindow.DesktopWindow;
++          yield* desktopWindow.openThreadWindow(thread);
++          previous.window.webContents.getURL = vi.fn(() => liveUrl);
++          yield* desktopWindow.openThreadWindow(thread);
++
++          assert.deepEqual(target.loadURL.mock.calls, [["t3code-dev://app/#/local/thread-a"]]);
++          assert.deepEqual(
++            threadWindowsUpdates.at(-1)?.map(({ route }) => route),
++            [persistedRoute, "/local/thread-a"],
++          );
++        }).pipe(Effect.provide(layer));
++      }),
++  );
++
++  it.effect.each([
++    {
++      mainClosed: false,
++      saved: null,
++      expected: { x: 2194, y: 149, width: 1100, height: 780 },
++    },
++    {
++      mainClosed: false,
++      saved: { x: 190, y: 80, width: 900, height: 700 },
++      expected: { x: 2270, y: 165, width: 900, height: 700 },
++    },
++    {
++      mainClosed: true,
++      saved: { x: 90, y: 30, width: 1700, height: 1000 },
++      expected: { x: 1920, y: 30, width: 1600, height: 970 },
++    },
++  ])(
++    "uses the preset window's display (mainClosed=$mainClosed, saved=$saved)",
++    ({ mainClosed, saved, expected }) =>
++      Effect.gen(function* () {
++        const main = makeFakeBrowserWindow(1);
++        const sender = makeFakeBrowserWindow(2);
++        const target = makeFakeBrowserWindow(3);
++        const primary = {
++          bounds: { x: 0, y: 0, width: 1920, height: 1080 },
++          workArea: { x: 0, y: 30, width: 1920, height: 1050 },
++        } as Electron.Display;
++        const external = {
++          bounds: { x: 1920, y: 0, width: 1600, height: 1000 },
++          workArea: { x: 1920, y: 30, width: 1600, height: 970 },
++        } as Electron.Display;
++        const getAllDisplays = vi.mocked(Electron.screen.getAllDisplays);
++        const getDisplayMatching = vi.mocked(Electron.screen.getDisplayMatching);
++        getAllDisplays.mockReturnValue([primary, external]);
++        getDisplayMatching.mockImplementation(({ x }) => (x >= 1920 ? external : primary));
++        const senderBounds = { x: 2170, y: 125, width: 1100, height: 780 };
++        sender.getBounds.mockReturnValue(senderBounds);
++        sender.getNormalBounds.mockReturnValue(senderBounds);
++        const filter = {
++          environmentScopeKeys: [],
++          projectFilterMode: "include" as const,
++          projectScopeKeys: [],
++          projectExcludeKeys: [],
++        };
++        const presetId = "external-display";
++        const createdWindowOptions: Electron.BrowserWindowConstructorOptions[] = [];
++        const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
++        const layer = layerTest({
++          window: main.window,
++          windows: [main.window, sender.window, target.window],
++          createCount: yield* Ref.make(0),
++          mainWindow,
++          createdWindowOptions,
++          desktopSettings: {
++            ...DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS,
++            threadWindowBounds: saved,
++            workspacePresets: [
++              {
++                id: presetId,
++                name: "External display",
++                updatedAt: "2026-12-06T10:00:00.000Z",
++                includeWindowLayout: true,
++                mainWindow: {
++                  route: null,
++                  bounds: null,
++                  isMaximized: false,
++                  sidebarOpen: true,
++                  filter,
++                },
++                secondaryWindows: [
++                  {
++                    route: "/local/thread-a",
++                    bounds: senderBounds,
++                    isMaximized: false,
++                    sidebarOpen: true,
++                    filter,
++                  },
++                ],
++              },
++            ],
++          },
++        });
++
++        yield* Effect.gen(function* () {
++          const desktopWindow = yield* DesktopWindow.DesktopWindow;
++          yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
++          yield* desktopWindow.applyWorkspacePreset(null, { id: presetId });
++          if (mainClosed) {
++            main.isDestroyed.mockReturnValue(true);
++            main.windowListeners.get("closed")?.();
++            yield* Ref.set(mainWindow, Option.none());
++            assert.lengthOf(sender.close.mock.calls, 0);
++          }
++          yield* desktopWindow.openThreadWindow(
++            { environmentId: "local", threadId: "thread-b" },
++            2,
++          );
++          assert.deepEqual(target.loadURL.mock.calls, [["t3code-dev://app/#/local/thread-b"]]);
++          assert.include(createdWindowOptions[2], expected);
++        }).pipe(
++          Effect.provide(layer),
++          Effect.ensuring(
++            Effect.sync(() => {
++              getAllDisplays.mockReset();
++              getDisplayMatching.mockReset();
++            }),
++          ),
++        );
++      }),
++  );
++
+   it.effect("persists secondary windows across navigation, resize, maximize, close, and quit", () =>
+     Effect.gen(function* () {
+       const main = makeFakeBrowserWindow();
+diff --git a/apps/desktop/src/window/DesktopWindow.ts b/apps/desktop/src/window/DesktopWindow.ts
+index c6f38e41bfca3e630cb1c20c7631000c56250800..9144253ce4d00d1b974e7313ca54376617ee8b83 100644
+--- a/apps/desktop/src/window/DesktopWindow.ts
++++ b/apps/desktop/src/window/DesktopWindow.ts
+@@ -173,7 +173,10 @@ export type MainWindowContentsCommand = "reload" | "forceReload" | "toggleDevToo
+ export class DesktopWindow extends Context.Service<
+   DesktopWindow,
+   {
+-    readonly openThreadWindow: (ref: ThreadWindowRef) => Effect.Effect<void, DesktopWindowError>;
++    readonly openThreadWindow: (
++      ref: ThreadWindowRef,
++      senderId?: number,
++    ) => Effect.Effect<void, DesktopWindowError>;
+     readonly getInitialWindowViewState: (
+       senderId: number,
+     ) => Effect.Effect<DesktopWindowViewState | null>;
+@@ -355,12 +358,12 @@ function readAllDisplaysOrEmpty(): readonly Electron.Display[] {
+ }
+ 
+ function resolveAnchorWorkArea(
+-  main: Option.Option<Electron.BrowserWindow>,
++  anchorWindow: Option.Option<Electron.BrowserWindow>,
+   displays: readonly Electron.Display[],
+ ): DesktopAppSettings.DesktopWindowBounds {
+-  const mainBounds = Option.map(main, (window) => window.getBounds());
++  const anchorBounds = Option.map(anchorWindow, (window) => window.getBounds());
+   try {
+-    const anchor = Option.match(mainBounds, {
++    const anchor = Option.match(anchorBounds, {
+       onNone: () => Electron.screen.getPrimaryDisplay(),
+       onSome: (bounds) => Electron.screen.getDisplayMatching(bounds),
+     });
+@@ -550,6 +553,7 @@ export const make = Effect.gen(function* () {
+   const splashWindowRef = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+   const context = yield* Effect.context<DesktopWindowRuntimeServices>();
+   const runFork = Effect.runForkWith(context);
++  const runSync = Effect.runSyncWith(context);
+   const runPromise = Effect.runPromiseWith(context);
+   const mainWindowMutex = yield* Semaphore.make(1);
+   const pendingMainReveals = new WeakMap<Electron.BrowserWindow, Effect.Effect<void>>();
+@@ -873,6 +877,7 @@ export const make = Effect.gen(function* () {
+     });
+     window.webContents.on("did-create-window", (popout, { frameName }) => {
+       threadPopouts.set(frameName, popout);
++      runSync(electronWindow.registerChildWindow(window, popout));
+       // The app runs in this window's page. A covered or minimized page stops its frames,
+       // timers and resize observers, which would freeze every pop-out it draws.
+       holdBackgroundThrottlingOff(window.webContents, "thread-popouts", true);
+@@ -1436,6 +1441,7 @@ export const make = Effect.gen(function* () {
+       if (window.isDestroyed()) continue;
+       const liveRoute = extractRestorableWindowRoute(window.webContents.getURL(), baseUrl, {
+         allowRoot: true,
++        allowHashlessRoot: true,
+       });
+       if (liveRoute !== null) entry.route = liveRoute;
+       if (entry.revealed && entry.boundsPersistenceEnabled) {
+@@ -1661,7 +1667,10 @@ export const make = Effect.gen(function* () {
+       yield* electronWindow.registerAppWindow(window);
+ 
+       const updateSecondaryRoute = (rawUrl: string) => {
+-        const nextRoute = extractRestorableWindowRoute(rawUrl, baseUrl, { allowRoot: true });
++        const nextRoute = extractRestorableWindowRoute(rawUrl, baseUrl, {
++          allowRoot: true,
++          allowHashlessRoot: true,
++        });
+         if (nextRoute === null || nextRoute === entry.route) return;
+         entry.route = nextRoute;
+         if (!restoringThreadWindows) runFork(threadWindowsPersistence.flush);
+@@ -1805,6 +1814,7 @@ export const make = Effect.gen(function* () {
+ 
+   const openThreadWindow = Effect.fn("DesktopWindow.openThreadWindow")(function* (
+     ref: ThreadWindowRef,
++    senderId?: number,
+   ) {
+     if (yield* Ref.get(desktopState.quitting)) return;
+     const baseUrl = getDesktopUrl(environment.isDevelopment);
+@@ -1814,9 +1824,9 @@ export const make = Effect.gen(function* () {
+       window.focus();
+     };
+     const existing = [...secondaryWindows].find(([window, entry]) => {
+-      if (window.isDestroyed()) return false;
++      if (window.isDestroyed() || window.webContents.id === senderId) return false;
+       const liveUrl = window.webContents.getURL();
+-      const effectiveUrl = liveUrl.includes("#")
++      const effectiveUrl = liveUrl.startsWith(baseUrl)
+         ? liveUrl
+         : buildAppWindowUrl(baseUrl, entry.route);
+       return windowShowsThread(effectiveUrl, ref);
+@@ -1826,11 +1836,18 @@ export const make = Effect.gen(function* () {
+       return;
+     }
+     const main = yield* electronWindow.main;
++    const sender =
++      senderId === undefined ? Option.none() : yield* electronWindow.appWindowForSender(senderId);
+     const { threadWindowBounds: saved } = yield* desktopSettings.get;
+     const displays = readAllDisplaysOrEmpty();
+-    const anchorWorkArea = resolveAnchorWorkArea(main, displays);
++    const anchorWorkArea = resolveAnchorWorkArea(
++      Option.orElse(sender, () => main),
++      displays,
++    );
++    const openedFromSecondary = Option.isSome(sender) && secondaryWindows.has(sender.value);
+     const bounds = resolveThreadWindowBounds({
+       saved,
++      preferAnchorDisplay: openedFromSecondary,
+       displays: displays.map((display) => ({ workArea: display.workArea ?? display.bounds })),
+       anchorWorkArea,
+       occupiedOrigins: liveSecondaryWindows().map((window) => window.getNormalBounds()),
+@@ -2145,6 +2162,7 @@ export const make = Effect.gen(function* () {
+             if (win.isDestroyed()) continue;
+             const liveRoute = extractRestorableWindowRoute(win.webContents.getURL(), baseUrl, {
+               allowRoot: true,
++              allowHashlessRoot: true,
+             });
+             if (liveRoute !== null) entry.route = liveRoute;
+             existingEntries.push({ id: win, route: entry.route });
+diff --git a/apps/desktop/src/window/ThreadWindows.test.ts b/apps/desktop/src/window/ThreadWindows.test.ts
+index 5374df00183204248b92b1629be268452589e531..342fcaa29f4878d90771cb825ddb9622cd28a199 100644
+--- a/apps/desktop/src/window/ThreadWindows.test.ts
++++ b/apps/desktop/src/window/ThreadWindows.test.ts
+@@ -15,6 +15,8 @@ const baseUrl = "t3code://app/";
+ 
+ it.each([
+   [baseUrl + "#/local/thread", ref, true],
++  [baseUrl + "#/threads/local/thread", ref, true],
++  [baseUrl + "#/threads/local/thread/extra", ref, false],
+   [buildAppWindowUrl(baseUrl, buildThreadRoutePath(escapedRef)), escapedRef, true],
+   [baseUrl + "#/local/thread?panel=diff", ref, true],
+   [baseUrl + "#/local/thread#citation-1", ref, true],
+@@ -113,6 +115,17 @@ it.each([
+   assert.equal(extractRestorableWindowRoute(url, baseUrl, { allowRoot: true }), expected);
+ });
+ 
++it.each([
++  ["t3code://app/", "/"],
++  ["t3code://app/index.html", null],
++  ["t3code://app/#/local/thread-1", "/local/thread-1"],
++] as const)("accepts only the app path as a hashless root for %s", (url, expected) => {
++  assert.equal(
++    extractRestorableWindowRoute(url, baseUrl, { allowRoot: true, allowHashlessRoot: true }),
++    expected,
++  );
++});
++
+ it("builds app window URLs with and without a restored route", () => {
+   assert.equal(buildAppWindowUrl(baseUrl, null), baseUrl);
+   assert.equal(buildAppWindowUrl(baseUrl, "/"), baseUrl);
+diff --git a/apps/desktop/src/window/ThreadWindows.ts b/apps/desktop/src/window/ThreadWindows.ts
+index 8cddd1b9054dddbda43cf016f3305ea3e7af83a0..2806ea6f7233ad0acbdf2039b6065620253dae80 100644
+--- a/apps/desktop/src/window/ThreadWindows.ts
++++ b/apps/desktop/src/window/ThreadWindows.ts
+@@ -29,18 +29,20 @@ export function windowFitsWithinDisplay(
+ 
+ export function resolveThreadWindowBounds(input: {
+   readonly saved: DesktopWindowBounds | null;
++  readonly preferAnchorDisplay?: boolean;
+   readonly displays: readonly { readonly workArea: DesktopWindowBounds }[];
+   readonly anchorWorkArea: DesktopWindowBounds;
+   readonly occupiedOrigins: readonly { readonly x: number; readonly y: number }[];
+ }): DesktopWindowBounds {
+-  const { saved, displays, anchorWorkArea, occupiedOrigins } = input;
+-  const savedArea =
+-    saved && displays.find(({ workArea }) => windowFitsWithinDisplay(saved, workArea));
+-  const area = savedArea ? savedArea.workArea : anchorWorkArea;
+-  const width =
+-    savedArea && saved ? saved.width : Math.min(DEFAULT_MAIN_WINDOW_SIZE.width, area.width);
+-  const height =
+-    savedArea && saved ? saved.height : Math.min(DEFAULT_MAIN_WINDOW_SIZE.height, area.height);
++  const { saved, preferAnchorDisplay, displays, anchorWorkArea, occupiedOrigins } = input;
++  const workAreas = preferAnchorDisplay
++    ? [anchorWorkArea]
++    : displays.map(({ workArea }) => workArea);
++  const savedArea = saved && workAreas.find((workArea) => windowFitsWithinDisplay(saved, workArea));
++  const area = savedArea ?? anchorWorkArea;
++  const size = (savedArea || preferAnchorDisplay ? saved : null) ?? DEFAULT_MAIN_WINDOW_SIZE;
++  const width = savedArea ? size.width : Math.min(size.width, area.width);
++  const height = savedArea ? size.height : Math.min(size.height, area.height);
+   const initial =
+     savedArea && saved
+       ? saved
+@@ -104,7 +106,7 @@ export function buildAppWindowUrl(baseUrl: string, route: string | null): string
+ export function extractRestorableWindowRoute(
+   rawUrl: string,
+   applicationBaseUrl: string,
+-  options?: { readonly allowRoot?: boolean },
++  options?: { readonly allowRoot?: boolean; readonly allowHashlessRoot?: boolean },
+ ): string | null {
+   try {
+     const base = new URL(applicationBaseUrl);
+@@ -112,8 +114,8 @@ export function extractRestorableWindowRoute(
+     if (base.host === "" || parsed.protocol !== base.protocol || parsed.host !== base.host) {
+       return null;
+     }
+-    if (parsed.hash === "") return null;
+-    return normalizeRestorableWindowRoute(parsed.hash, options);
++    const hashlessRoot = options?.allowHashlessRoot === true && parsed.pathname === base.pathname;
++    return normalizeRestorableWindowRoute(parsed.hash || (hashlessRoot ? "/" : ""), options);
+   } catch {
+     return null;
+   }
+@@ -122,7 +124,9 @@ export function extractRestorableWindowRoute(
+ export function windowShowsThread(url: string, ref: ThreadWindowRef): boolean {
+   try {
+     const path = (new URL(url).hash.slice(1).split("?", 1)[0] ?? "").split("#", 1)[0] ?? "";
+-    const [environmentId, threadId, ...rest] = path.split("/").filter((segment) => segment !== "");
++    const segments = path.split("/").filter((segment) => segment !== "");
++    const [environmentId, threadId, ...rest] =
++      segments.length === 3 && segments[0] === "threads" ? segments.slice(1) : segments;
+     return (
+       rest.length === 0 &&
+       environmentId !== undefined &&
+diff --git a/docs/user/thread-sidebar.md b/docs/user/thread-sidebar.md
+index 84a6c96534f2182f46ac543875f1e53e49b09562..43e10e6e72fa106523d1eb1be8c88f025a5e3f09 100644
+--- a/docs/user/thread-sidebar.md
++++ b/docs/user/thread-sidebar.md
+@@ -146,7 +146,7 @@ On web and desktop, subagents, side chats, and [threads on linked machines](./re
+ 
+ ## Open a thread in its own window
+ 
+-Choose **Open in new window** from a thread's menu in the sidebar, thread header, or command palette, or press `Cmd`/`Ctrl`+`Alt`+`O` in the active thread. In the desktop app this opens another full window, with its own sidebar and panels, that starts on that thread. Opening a thread that a secondary window already shows focuses that window. Each desktop window is named after the project it shows, so you can tell windows apart in the Window menu and the window switcher. The Browser panel stays in the main window. The desktop app remembers where you last placed a window. In a web browser the thread opens in a new tab; allow pop-ups for the site if nothing opens.
++Choose **Open in new window** from a thread's menu in the sidebar, thread header, or command palette, or press `Cmd`/`Ctrl`+`Alt`+`O` in the active thread. In the desktop app this opens another full window, with its own sidebar and panels, that starts on that thread. If another secondary window already shows the thread, the action focuses that window. If only the current window shows the thread, the action opens a new copy. Each desktop window is named after the project it shows, so you can tell windows apart in the Window menu and the window switcher. The Browser panel stays in the main window. The desktop app remembers where you last placed a window. In a web browser the thread opens in a new tab; allow pop-ups for the site if nothing opens.
+ 
+ ## Pop a thread out into its own window (beta)
+ 
