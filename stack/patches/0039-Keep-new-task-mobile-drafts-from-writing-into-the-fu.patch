@@ -1,0 +1,212 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mateusz Choma <chomamateusz@gmail.com>
+Date: Sat, 12 Dec 2026 12:48:41 +0100
+Subject: =?UTF-8?q?=F0=9F=90=9B=20Keep=20new-task=20mobile=20drafts=20from?=
+ =?UTF-8?q?=20writing=20into=20the=20future=20thread=20composer?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A new-task draft screen can show a project before its flow has created a
+draft, for example after a share's project picker is cancelled. The thread
+composer then fell back to the composer key of the thread the draft will
+create, so dictation, pasted context, citations, and restored attachments
+landed in that thread's slot instead of the draft, and switching machines or
+projects carried an empty draft.
+
+A draft composer now has no draft key until the flow supplies one; live
+threads keep their thread-key fallback. Without a key the composer reads an
+empty draft, the mic buttons and recent transcriptions are disabled (an entry
+picked from an open history sheet is copied instead), and send, queued send,
+and paste-to-attachment checks skip instead of touching the thread's slot.
+The existing-thread settings sheet keeps its thread-key fallback.
+
+Files:
+- apps/mobile/src/state/new-task-draft-key.ts (threadComposerDraftKey)
+- apps/mobile/src/features/threads/ThreadComposer.tsx
+- apps/mobile/src/features/threads/useSubmitAfterNativeImages.ts (nullable
+  draftKey)
+
+Tests:
+- apps/mobile/src/state/new-task-draft-key.test.ts
+---
+ .../src/features/threads/ThreadComposer.tsx   | 29 +++++++++++++------
+ .../threads/useSubmitAfterNativeImages.ts     |  4 +--
+ .../src/state/new-task-draft-key.test.ts      | 14 +++++++++
+ apps/mobile/src/state/new-task-draft-key.ts   |  8 +++++
+ 4 files changed, 44 insertions(+), 11 deletions(-)
+ create mode 100644 apps/mobile/src/state/new-task-draft-key.test.ts
+
+diff --git a/apps/mobile/src/features/threads/ThreadComposer.tsx b/apps/mobile/src/features/threads/ThreadComposer.tsx
+index 5101e89138cb310ed9c7d64a5656ecdb6ae66b95..0031de238162215a374ce164bcd4e54cc18e325d 100644
+--- a/apps/mobile/src/features/threads/ThreadComposer.tsx
++++ b/apps/mobile/src/features/threads/ThreadComposer.tsx
+@@ -53,6 +53,7 @@ import {
+   useComposerDraftResetGeneration,
+ } from "../../state/use-composer-drafts";
+ import { keptQueuedEditAttachments, type QueuedRunEdit } from "../../state/queued-run-edit";
++import { threadComposerDraftKey } from "../../state/new-task-draft-key";
+ import type { ComposerDocumentAttachment } from "../../lib/composerContext";
+ import { useProject, useProjects, useVisibleThreadShells } from "../../state/entities";
+ import { useMentionableEnvironments } from "../../state/environments";
+@@ -293,7 +294,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
+           : StackActions.push("ThreadSettingsSheet", {
+               environmentId: props.environmentId,
+               threadId: props.selectedThread.id,
+-              draftKey: composerDraftKey,
++              draftKey: props.draftKey ?? composerOwnerKey,
+             } satisfies ExistingThreadSettingsRouteParams),
+       );
+     },
+@@ -305,7 +306,11 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
+   const [previewFile, setPreviewFile] = useState<FilePreviewSource | null>(null);
+   const [previewVideo, setPreviewVideo] = useState<VideoPreviewSource | null>(null);
+   const composerOwnerKey = scopedThreadKey(props.environmentId, props.selectedThread.id);
+-  const composerDraftKey = props.draftKey ?? composerOwnerKey;
++  const composerDraftKey = threadComposerDraftKey({
++    isDraft: props.isDraft === true,
++    draftKey: props.draftKey,
++    threadKey: composerOwnerKey,
++  });
+   const readResetGeneration = useComposerDraftResetGeneration(composerDraftKey);
+   const {
+     text: draftMessage,
+@@ -373,7 +378,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
+       name: attachment.name,
+       mimeType: attachment.mimeType,
+       sizeBytes: String(attachment.sizeBytes),
+-      draftKey: composerDraftKey,
++      draftKey: composerDraftKey ?? undefined,
+     });
+   };
+   const { onSendMessage, onChangeDraftMessage, onShowUsageLimits } = props;
+@@ -468,14 +473,18 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
+   const voiceInput = useVoiceInputController({
+     ownerKey: composerDraftKey,
+     label: props.selectedThread.title || gt`Untitled thread`,
+-    readDraftMessage: () => getComposerDraftSnapshot(composerDraftKey).text,
++    readDraftMessage: () =>
++      composerDraftKey === null ? null : getComposerDraftSnapshot(composerDraftKey).text,
+     selection: composerMenu.selection,
+     hidden: props.hidden,
+-    onChangeDraftMessage: (text) => setComposerDraftText(composerDraftKey, text),
++    onChangeDraftMessage: (text) => {
++      if (composerDraftKey !== null) setComposerDraftText(composerDraftKey, text);
++    },
+     onChangeSelection: composerMenu.onSelectionChange,
+   });
+   const isSubmissionLocked =
+     props.interactionLocked === true || queuedEdit?.saving === true || voiceInput.blocksSubmission;
++  const voiceInputDisabled = isSubmissionLocked || composerDraftKey === null;
+   const [voiceHistoryOpen, setVoiceHistoryOpen] = useState(false);
+   const openVoiceHistory = () => {
+     Keyboard.dismiss();
+@@ -526,6 +535,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
+   const canSend =
+     (props.canOperateThread || props.connectionState !== "connected") &&
+     hasContent &&
++    composerDraftKey !== null &&
+     !contextImports[composerDraftKey] &&
+     !isSubmissionLocked &&
+     sendBlockedReason === null &&
+@@ -576,7 +586,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
+     onEditorFocusChange?.(false);
+   };
+   const handleSend = async (followUp?: ActiveTurnComposerAction) => {
+-    if (isSubmissionLocked || sendBlockedReason !== null) return;
++    if (composerDraftKey === null || isSubmissionLocked || sendBlockedReason !== null) return;
+     // Sending now would leave a still-converting pasted image out of the turn, so wait for it.
+     if (nativeImageSubmit.deferSend(followUp)) return;
+     if (pendingPastedTextAttachmentCountRef.current > 0) return;
+@@ -977,6 +987,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
+                       PROVIDER_SEND_TURN_MAX_INPUT_CHARS;
+                     const canAttach =
+                       maxBytes !== null &&
++                      composerDraftKey !== null &&
+                       countComposerDraftAttachmentsAfterSelection(composerDraftKey, {
+                         text: paste.value,
+                         ...paste.selection,
+@@ -1083,7 +1094,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
+                   size={usesLargeControls ? "large" : "regular"}
+                   state={voiceInput.state}
+                   isAvailable={voiceInput.isAvailable}
+-                  disabled={isSubmissionLocked}
++                  disabled={voiceInputDisabled}
+                   onStart={voiceInput.start}
+                   onCancel={voiceInput.cancel}
+                   onOpenHistory={openVoiceHistory}
+@@ -1154,7 +1165,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
+                     state={voiceInput.state}
+                     presentation={voicePresentation}
+                     isAvailable={voiceInput.isAvailable}
+-                    disabled={isSubmissionLocked}
++                    disabled={voiceInputDisabled}
+                     onStart={voiceInput.start}
+                     onConfirm={voiceInput.stop}
+                     onCancel={voiceInput.cancel}
+@@ -1204,7 +1215,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
+       {voiceHistoryOpen ? (
+         <VoiceTranscriptHistorySheet
+           onClose={() => setVoiceHistoryOpen(false)}
+-          onInsertTranscript={(text) => !isSubmissionLocked && voiceInput.insertTranscript(text)}
++          onInsertTranscript={(text) => !voiceInputDisabled && voiceInput.insertTranscript(text)}
+         />
+       ) : null}
+     </Animated.View>
+diff --git a/apps/mobile/src/features/threads/useSubmitAfterNativeImages.ts b/apps/mobile/src/features/threads/useSubmitAfterNativeImages.ts
+index 8b8209562719fbe59d8ec5ee6a7dd23f207fc93f..53370d09f4876a1da279fc029b15d08f12d90f23 100644
+--- a/apps/mobile/src/features/threads/useSubmitAfterNativeImages.ts
++++ b/apps/mobile/src/features/threads/useSubmitAfterNativeImages.ts
+@@ -2,14 +2,14 @@ import { useEffect, useEffectEvent, useRef, useState } from "react";
+ import type { ActiveTurnComposerAction } from "@t3tools/client-runtime/state/composer-dispatch";
+ 
+ export function useSubmitAfterNativeImages(props: {
+-  readonly draftKey: string;
++  readonly draftKey: string | null;
+   readonly readResetGeneration: () => number;
+   readonly blocked: boolean;
+   readonly onPasteImages: (uris: ReadonlyArray<string>) => Promise<boolean>;
+   readonly onSubmit: (followUp?: ActiveTurnComposerAction) => void;
+ }) {
+   type HeldSend = {
+-    readonly draftKey: string;
++    readonly draftKey: string | null;
+     readonly generation: number;
+     readonly followUp?: ActiveTurnComposerAction;
+   };
+diff --git a/apps/mobile/src/state/new-task-draft-key.test.ts b/apps/mobile/src/state/new-task-draft-key.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1ba46d8d39cba5565767fb8af7705a4e55273931
+--- /dev/null
++++ b/apps/mobile/src/state/new-task-draft-key.test.ts
+@@ -0,0 +1,14 @@
++import { expect, it } from "vite-plus/test";
++
++import { newTaskDraftKey, threadComposerDraftKey } from "./new-task-draft-key";
++
++it("keeps a new-task composer off the thread it will create until its draft exists", () => {
++  const threadKey = "environment:thread";
++  const draftKey = newTaskDraftKey("draft");
++
++  expect(threadComposerDraftKey({ isDraft: true, draftKey: undefined, threadKey })).toBeNull();
++  expect(threadComposerDraftKey({ isDraft: true, draftKey, threadKey })).toBe(draftKey);
++  expect(threadComposerDraftKey({ isDraft: false, draftKey: undefined, threadKey })).toBe(
++    threadKey,
++  );
++});
+diff --git a/apps/mobile/src/state/new-task-draft-key.ts b/apps/mobile/src/state/new-task-draft-key.ts
+index f11843de7e55a9bfdb50dab2af2370651e1a3ea6..ce69b493c1fc4cf1f76c5f8a4369a9ee03e5e68c 100644
+--- a/apps/mobile/src/state/new-task-draft-key.ts
++++ b/apps/mobile/src/state/new-task-draft-key.ts
+@@ -25,3 +25,11 @@ export function parseLegacyNewTaskDraftKey(
+   }
+   return { environmentId: scope.slice(0, separator), projectId: scope.slice(separator + 1) };
+ }
++
++export function threadComposerDraftKey(input: {
++  readonly isDraft: boolean;
++  readonly draftKey: string | undefined;
++  readonly threadKey: string;
++}): string | null {
++  return input.draftKey ?? (input.isDraft ? null : input.threadKey);
++}
