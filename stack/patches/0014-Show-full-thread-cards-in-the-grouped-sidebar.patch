@@ -95,10 +95,12 @@ Tests:
 - One integrated pass in the development client on demo data: full cards under headers, Alt-click collapse and expand, badges on collapsed headers, headers following the Manual order. No installed-client pass.
 
 Model/harness: Claude Opus 5.5 / Claude Code (implementation and fix waves); reviews by Claude Opus 5.5 and gpt-6.1-sol; orchestration and judging by Claude Fable 5.2.
+
+Port to cbbafdc59cb: Keep the user-action to needs-input badge mapping when extracting the shared project badge state helper.
 ---
  .../src/components/Sidebar.browser.test.tsx   |  69 ++++++++++
  apps/web/src/components/Sidebar.logic.test.ts | 110 ++++++++++++++++
- apps/web/src/components/Sidebar.logic.ts      |  97 +++++++++++---
+ apps/web/src/components/Sidebar.logic.ts      | 107 +++++++++++----
  apps/web/src/components/Sidebar.tsx           |  99 +++++++++-----
  .../components/settings/LabsSettingsPanel.tsx |  34 +----
  .../src/components/settings/settingsSearch.ts |  10 +-
@@ -112,7 +114,7 @@ Model/harness: Claude Opus 5.5 / Claude Code (implementation and fix waves); rev
  apps/web/src/index.css                        |   3 +
  docs/user/thread-sidebar.md                   |   4 +-
  ...boring-sidebar-read-only-in-project.e2e.ts |   4 +-
- 16 files changed, 465 insertions(+), 218 deletions(-)
+ 16 files changed, 469 insertions(+), 224 deletions(-)
  create mode 100644 apps/web/src/components/sidebar/SidebarThreadBadge.css
  create mode 100644 apps/web/src/components/sidebar/SidebarThreadBadge.tsx
 
@@ -201,7 +203,7 @@ index 5bf432c0f026ae25e7f28e7295c5a615fa811749..520cb3b71d7b7e53981f38530d170edd
 +  });
 +});
 diff --git a/apps/web/src/components/Sidebar.logic.test.ts b/apps/web/src/components/Sidebar.logic.test.ts
-index 83d3c65dbef677c9d79c3918b7f3b2d64ef97206..3c1818cada1b002e8ce90ec09352d0aa78e5d19d 100644
+index b66a0b6fec4568cafcc429926fad372af37a7533..ea6085abf33463c9c30ea9c16f76a98175004895 100644
 --- a/apps/web/src/components/Sidebar.logic.test.ts
 +++ b/apps/web/src/components/Sidebar.logic.test.ts
 @@ -21,6 +21,8 @@ import {
@@ -350,7 +352,7 @@ index 83d3c65dbef677c9d79c3918b7f3b2d64ef97206..3c1818cada1b002e8ce90ec09352d0aa
    it("excludes settled, archived, deleted and still-snoozed threads but counts early wakes", () => {
      const thread = baseThread();
      const badges = buildSidebarProjectBadges(
-@@ -1528,6 +1631,13 @@ describe("sidebar project thread badges", () => {
+@@ -1551,6 +1654,13 @@ describe("sidebar project thread badges", () => {
        buildSidebarProjectBadges(groups, [legacyThread], { ...defaults, localLastVisitedAtById })[0]!
          .counts.woke,
      ).toBe(0);
@@ -365,7 +367,7 @@ index 83d3c65dbef677c9d79c3918b7f3b2d64ef97206..3c1818cada1b002e8ce90ec09352d0aa
  
    it.each([
 diff --git a/apps/web/src/components/Sidebar.logic.ts b/apps/web/src/components/Sidebar.logic.ts
-index 4829fd681fe41e4adf897a6f40a79f0d94d28dc3..d78d3eb34be5ac1a12aa3fc621d05a0e01fd3e60 100644
+index f7691b3eea8cbd800ce18a48d9818957ec5c0d0b..254e0ca29fce7e3c5f016c6ca3b926cb955b53c1 100644
 --- a/apps/web/src/components/Sidebar.logic.ts
 +++ b/apps/web/src/components/Sidebar.logic.ts
 @@ -58,7 +58,7 @@ import { THREAD_STATUS_TEXT } from "@t3tools/client-runtime/state/thread-activit
@@ -377,7 +379,7 @@ index 4829fd681fe41e4adf897a6f40a79f0d94d28dc3..d78d3eb34be5ac1a12aa3fc621d05a0e
  import { isElectron } from "../env";
  import { shouldShowThreadJumpHintsForModifiers } from "../keybindings";
  import { isTerminalFocused, subscribeToTerminalFocusChanges } from "../lib/terminalFocus";
-@@ -1431,24 +1431,8 @@ export function buildSidebarProjectBadges(
+@@ -1438,30 +1438,8 @@ export function buildSidebarProjectBadges(
      const key = groupKeyByMember.get(`${thread.environmentId}:${thread.projectId}`);
      const counts = key === undefined ? undefined : countsByGroup.get(key);
      if (counts === undefined) continue;
@@ -398,13 +400,19 @@ index 4829fd681fe41e4adf897a6f40a79f0d94d28dc3..d78d3eb34be5ac1a12aa3fc621d05a0e
 -    ) {
 -      continue;
 -    }
--    counts[topStatus.kind === "preparing" ? "working" : topStatus.kind]++;
+-    const state =
+-      topStatus.kind === "preparing"
+-        ? "working"
+-        : topStatus.kind === "action"
+-          ? "input"
+-          : topStatus.kind;
+-    counts[state]++;
 +    const state = sidebarProjectBadgeState(thread, input);
 +    if (state !== null) counts[state]++;
    }
    return groups.map((group) => ({
      projectKey: group.projectKey,
-@@ -1456,6 +1440,66 @@ export function buildSidebarProjectBadges(
+@@ -1469,6 +1447,70 @@ export function buildSidebarProjectBadges(
    }));
  }
  
@@ -432,7 +440,11 @@ index 4829fd681fe41e4adf897a6f40a79f0d94d28dc3..d78d3eb34be5ac1a12aa3fc621d05a0e
 +  ) {
 +    return null;
 +  }
-+  return topStatus.kind === "preparing" ? "working" : topStatus.kind;
++  return topStatus.kind === "preparing"
++    ? "working"
++    : topStatus.kind === "action"
++      ? "input"
++      : topStatus.kind;
 +}
 +
 +/** Unlike `buildSidebarProjectBadges`, does not filter: callers pass rows the sidebar already lists. */
@@ -471,7 +483,7 @@ index 4829fd681fe41e4adf897a6f40a79f0d94d28dc3..d78d3eb34be5ac1a12aa3fc621d05a0e
  export function sameSidebarProjectBadgeThreads(
    left: readonly SidebarThreadSummary[],
    right: readonly SidebarThreadSummary[],
-@@ -1535,6 +1579,21 @@ export function sidebarFolderExpansionKeys(group: {
+@@ -1548,6 +1590,21 @@ export function sidebarFolderExpansionKeys(group: {
    ];
  }
  
@@ -785,7 +797,7 @@ index c97b0df51f3ccc61e663ce0a6cda0cd44758a88a..6106a646cf1e255d45519837ea1d8cce
    const searchableSetting = useSearchableSetting();
    const settings = useScopedSettings();
 diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/components/settings/settingsSearch.ts
-index bfe3af2e4a206711765ede3fca962e30504ce244..cf420bfd245152b94be1d7c003d449698ac91236 100644
+index c4a2b032934dd39e17235ba7a06469f42b54ab40..96f1aaf2b150e3eb97ade5673359350f85139cff 100644
 --- a/apps/web/src/components/settings/settingsSearch.ts
 +++ b/apps/web/src/components/settings/settingsSearch.ts
 @@ -570,14 +570,6 @@ const SETTINGS_SEARCH_ITEMS = [
@@ -803,7 +815,7 @@ index bfe3af2e4a206711765ede3fca962e30504ce244..cf420bfd245152b94be1d7c003d44969
    {
      id: "thread-popout-windows",
      title: msg("Thread pop-out windows"),
-@@ -592,7 +584,7 @@ const SETTINGS_SEARCH_ITEMS = [
+@@ -598,7 +590,7 @@ const SETTINGS_SEARCH_ITEMS = [
      to: "/settings/labs",
      searchTerms: [
        msg(

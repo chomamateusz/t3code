@@ -159,11 +159,17 @@ Port to a86306b39d: Sidebar.tsx conflicted only in imports: upstream ccecc0ab89 
 Port to cba2f06bc7: upstream bce7294f7b (#48707) moved the row status helpers to client-runtime's thread status, so resolveSidebarThreadTopStatus takes ThreadListStatusInput and resolveThreadListRowStatus and the row recedes through shouldRecedeThreadListRow. Project badges filter through filterVisibleThreadListThreads with scopedEnvironmentIds. The row partition now comes from upstream's partitionThreadList, whose snooze and settlement environment lookup equals resolveSidebarThreadShelfState (kept for the badges), so the manual partition loop goes. The combobox helper imports go and the test imports follow. SidebarThreadHeader.tsx imports FolderPlusIcon beside upstream's HistoryIcon.
 
 Port to e8a36e838a: LabsSettingsPanel.tsx and docs/user/thread-sidebar.md conflicted only in context: upstream adds the Thread groups row (#51169 and earlier thread-group commits) and the Thread pop-out windows row (194c0fba61, #49694) to Labs, and a Thread groups (beta) section to the docs; the Project icon order row follows both rows and the Filter projects section follows upstream's section. The change itself is unchanged.
+
+Port to cbbafdc59cb: Keep the upstream last-message search entry before the project icon order entry.
+
+Port to cbbafdc59cb: Preserve upstream Needs you label, action icon and color in the shared sidebar status lookup; cover user-action waits in the existing row-status test.
+
+Port to cbbafdc59cb: Count upstream user-action waits in the existing needs-input project badge category.
 ---
  .../web/src/components/ProjectComboboxRow.tsx |  18 -
  .../src/components/Sidebar.browser.test.tsx   |  61 +-
- apps/web/src/components/Sidebar.logic.test.ts | 408 ++++++++-
- apps/web/src/components/Sidebar.logic.ts      | 374 +++++++-
+ apps/web/src/components/Sidebar.logic.test.ts | 431 +++++++++-
+ apps/web/src/components/Sidebar.logic.ts      | 387 ++++++++-
  apps/web/src/components/Sidebar.tsx           | 386 ++++++---
  .../components/settings/LabsSettingsPanel.tsx |  59 +-
  .../ProjectManualOrderList.browser.test.tsx   |  67 ++
@@ -187,7 +193,7 @@ Port to e8a36e838a: LabsSettingsPanel.tsx and docs/user/thread-sidebar.md confli
  apps/web/src/uiStateStore.ts                  | 274 +++++-
  docs/user/thread-sidebar.md                   |  13 +
  .../add-project-tab-reaches-submit.e2e.ts     |   3 +-
- 27 files changed, 5075 insertions(+), 731 deletions(-)
+ 27 files changed, 5111 insertions(+), 731 deletions(-)
  delete mode 100644 apps/web/src/components/ProjectComboboxRow.tsx
  create mode 100644 apps/web/src/components/settings/ProjectManualOrderList.browser.test.tsx
  create mode 100644 apps/web/src/components/settings/ProjectManualOrderList.tsx
@@ -359,7 +365,7 @@ index 3843f0bcd78d8d51d52bb6ab30ad41a9c4ef136a..ea990119162adfaf05149f5d75eaa7bc
  
    it("only re-renders affected thread rows when switching threads", async () => {
 diff --git a/apps/web/src/components/Sidebar.logic.test.ts b/apps/web/src/components/Sidebar.logic.test.ts
-index 2f08f8dd864d172d42a43b07e56b17d10daa9eaf..83d3c65dbef677c9d79c3918b7f3b2d64ef97206 100644
+index 2f08f8dd864d172d42a43b07e56b17d10daa9eaf..b66a0b6fec4568cafcc429926fad372af37a7533 100644
 --- a/apps/web/src/components/Sidebar.logic.test.ts
 +++ b/apps/web/src/components/Sidebar.logic.test.ts
 @@ -5,8 +5,8 @@ import {
@@ -402,7 +408,7 @@ index 2f08f8dd864d172d42a43b07e56b17d10daa9eaf..83d3c65dbef677c9d79c3918b7f3b2d6
  
  import { DEFAULT_INTERACTION_MODE, DEFAULT_RUNTIME_MODE, type Thread } from "../types";
  import { makeThreadFixture, type ThreadFixtureOverrides } from "../test-fixtures";
-@@ -1226,4 +1239,393 @@ describe("resolveScopedNewThreadProjectRef", () => {
+@@ -1226,4 +1239,416 @@ describe("resolveScopedNewThreadProjectRef", () => {
        }),
      ).toBe(remote);
    });
@@ -666,6 +672,29 @@ index 2f08f8dd864d172d42a43b07e56b17d10daa9eaf..83d3c65dbef677c9d79c3918b7f3b2d6
 +  it("shares unread and wake precedence with rows and respects server visits over local fallback", () => {
 +    const thread = { ...baseThread(), snoozedUntil: "2026-03-09T10:06:00.000Z" };
 +    expect(
++      resolveSidebarThreadTopStatus(
++        {
++          ...thread,
++          hasPendingUserInput: true,
++          pendingBackgroundTasks: [{ taskId: "login", kind: "command", needsUserAction: true }],
++        },
++        { lastVisitedAt: visited, wokeAt: null },
++      ).topStatus,
++    ).toMatchObject({ kind: "action", label: "Needs you", icon: "action" });
++    expect(
++      buildSidebarProjectBadges(
++        groups,
++        [
++          {
++            ...thread,
++            hasPendingUserInput: true,
++            pendingBackgroundTasks: [{ taskId: "login", kind: "command", needsUserAction: true }],
++          },
++        ],
++        defaults,
++      )[0]!.counts.input,
++    ).toBe(1);
++    expect(
 +      resolveSidebarThreadTopStatus(thread, {
 +        lastVisitedAt: visited,
 +        wokeAt: thread.snoozedUntil,
@@ -797,7 +826,7 @@ index 2f08f8dd864d172d42a43b07e56b17d10daa9eaf..83d3c65dbef677c9d79c3918b7f3b2d6
 +  });
  });
 diff --git a/apps/web/src/components/Sidebar.logic.ts b/apps/web/src/components/Sidebar.logic.ts
-index b2f4f82602ea96ebd0982ae8126d59ba921699cf..4829fd681fe41e4adf897a6f40a79f0d94d28dc3 100644
+index b2f4f82602ea96ebd0982ae8126d59ba921699cf..f7691b3eea8cbd800ce18a48d9818957ec5c0d0b 100644
 --- a/apps/web/src/components/Sidebar.logic.ts
 +++ b/apps/web/src/components/Sidebar.logic.ts
 @@ -11,6 +11,7 @@ import {
@@ -846,7 +875,7 @@ index b2f4f82602ea96ebd0982ae8126d59ba921699cf..4829fd681fe41e4adf897a6f40a79f0d
  }
  
  export function buildBulkTitleRegenerationContextMenuItem(input: {
-@@ -1176,6 +1177,343 @@ export function resolveWindowTitleThreadStatus(
+@@ -1176,6 +1177,356 @@ export function resolveWindowTitleThreadStatus(
    }
  }
  
@@ -877,6 +906,13 @@ index b2f4f82602ea96ebd0982ae8126d59ba921699cf..4829fd681fe41e4adf897a6f40a79f0d
 +  input: {
 +    label: msg({ context: "thread status: needs user input" })`Input`,
 +    icon: "input",
++    className: "text-indigo-600 dark:text-indigo-300",
++  },
++  action: {
++    label: msg({
++      context: "thread status: the agent waits until the user does something outside the thread",
++    })`Needs you`,
++    icon: "action",
 +    className: "text-indigo-600 dark:text-indigo-300",
 +  },
 +  request: {
@@ -1121,7 +1157,13 @@ index b2f4f82602ea96ebd0982ae8126d59ba921699cf..4829fd681fe41e4adf897a6f40a79f0d
 +    ) {
 +      continue;
 +    }
-+    counts[topStatus.kind === "preparing" ? "working" : topStatus.kind]++;
++    const state =
++      topStatus.kind === "preparing"
++        ? "working"
++        : topStatus.kind === "action"
++          ? "input"
++          : topStatus.kind;
++    counts[state]++;
 +  }
 +  return groups.map((group) => ({
 +    projectKey: group.projectKey,
@@ -1190,7 +1232,7 @@ index b2f4f82602ea96ebd0982ae8126d59ba921699cf..4829fd681fe41e4adf897a6f40a79f0d
  export { resolveProjectFolderDot as resolveSidebarFolderDot } from "@t3tools/client-runtime/state/thread-list";
  
  /**
-@@ -1252,32 +1590,6 @@ export function pullRequestMatchesSearchQuery(
+@@ -1252,32 +1603,6 @@ export function pullRequestMatchesSearchQuery(
    return normalizedQuery.split(" ").every((token) => haystack.includes(token));
  }
  
@@ -2080,13 +2122,13 @@ index 0000000000000000000000000000000000000000..5b16cfef901bed66d52cc74c6bf13dba
 +  );
 +}
 diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/components/settings/settingsSearch.ts
-index 1b865ef292780f6733b772ba56fc53aa63a2c30c..e894fe17b445716add9f35a0a06307189b479d62 100644
+index 14a2d037da78225d7c796621c794f06f59a56558..94e7d15ec66ebc0ec06fed9ceddbad39d50958bf 100644
 --- a/apps/web/src/components/settings/settingsSearch.ts
 +++ b/apps/web/src/components/settings/settingsSearch.ts
-@@ -586,6 +586,16 @@ const SETTINGS_SEARCH_ITEMS = [
-     desktopOnly: true,
+@@ -592,6 +592,16 @@ const SETTINGS_SEARCH_ITEMS = [
+     to: "/settings/chat",
+     searchTerms: [msg("scroll position anchor jump bottom end last message reply start reading")],
    },
- 
 +  {
 +    id: "project-icon-order",
 +    title: msg("Project icon order"),
