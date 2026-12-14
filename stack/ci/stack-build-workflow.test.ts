@@ -38,6 +38,13 @@ const workflow = YAML.parse(readFileSync(join(import.meta.dir, "../workflow/stac
 const jobs = workflow.jobs;
 const needsOf = (job: string) => [jobs[job]!.needs ?? []].flat();
 
+it("runs upstream's combined lint and typecheck script while retaining Electron setup", () => {
+  expect(jobs.quality!.steps.filter((step) => step.run !== undefined).map((step) => step.run)).toEqual([
+    "vp run --filter @t3tools/desktop ensure:electron",
+    "vpr check",
+  ]);
+});
+
 function secretReferences(node: unknown, path: string, key: string): string[] {
   if (typeof node === "string") {
     const expressions = key === "if" ? [node] : [...node.matchAll(/\$\{\{(.*?)\}\}/gs)].map((match) => match[1]!);
