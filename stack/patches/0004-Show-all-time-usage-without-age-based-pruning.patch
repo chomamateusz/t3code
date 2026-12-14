@@ -118,6 +118,8 @@ Model/harness: GPT-6 / Codex; port to 965ddc1d6c: Claude Opus 5.5 / Claude Code;
 Lint: Use Effect concurrency for filesystem assertions and remove the obsolete date diagnostic suppression.
 
 Port to ed917ee4b86d: Preserve all-time usage aggregation and age-independent retention assertions.
+
+Port to 852d5c9dd8: Keep upstream responsive Usage header, metric validation, access wording and Limits filtering after the quota UI revert; parse all-time ranges in both period controls and retain indefinite history.
 ---
  apps/server/src/serverSettings.test.ts        |   2 +
  apps/server/src/usage/UsageService.test.ts    | 280 ++++++++++++++++--
@@ -125,7 +127,7 @@ Port to ed917ee4b86d: Preserve all-time usage aggregation and age-independent re
  apps/server/src/usage/usageScanCache.test.ts  |  36 ++-
  apps/server/src/usage/usageScanCache.ts       |  42 ++-
  .../settings/KeybindingsSettings.logic.ts     |   8 +-
- apps/web/src/components/usage/UsagePage.tsx   |  47 +--
+ apps/web/src/components/usage/UsagePage.tsx   |  50 ++--
  .../usage/usagePagePreferences.test.ts        |  52 ++++
  .../components/usage/usagePagePreferences.ts  |   2 +-
  .../src/components/usage/usageRange.test.ts   |  43 +++
@@ -135,7 +137,7 @@ Port to ed917ee4b86d: Preserve all-time usage aggregation and age-independent re
  packages/contracts/src/settings.ts            |   2 +-
  .../src/server/CursorUsageAccounts.ts         |   3 +-
  .../src/server/accountCache.ts                |   3 +
- 16 files changed, 655 insertions(+), 128 deletions(-)
+ 16 files changed, 658 insertions(+), 128 deletions(-)
  create mode 100644 apps/web/src/components/usage/usagePagePreferences.test.ts
  create mode 100644 apps/web/src/components/usage/usageRange.test.ts
  create mode 100644 apps/web/src/components/usage/usageRange.ts
@@ -1054,7 +1056,7 @@ index 1f390a465de62158bd8a6a8f77da19962005c946..c0d05e6a92ded1d47353b1aed0257557
  > = {
    "usage.cost": msg("Usage: Cost"),
 diff --git a/apps/web/src/components/usage/UsagePage.tsx b/apps/web/src/components/usage/UsagePage.tsx
-index 297c0d8b89cb9cbf907b3beec6b9aa48812e780c..8170e7efc0b2c0e4e7968eed4b34c4e851892578 100644
+index 385f24a2067f686746e10b7ebff2b7f984f8f9df..36ed55e7444b920785a9abc80b70cc1d1928b649 100644
 --- a/apps/web/src/components/usage/UsagePage.tsx
 +++ b/apps/web/src/components/usage/UsagePage.tsx
 @@ -49,7 +49,6 @@ import { shortcutLabelForCommand } from "../../keybindings";
@@ -1073,12 +1075,10 @@ index 297c0d8b89cb9cbf907b3beec6b9aa48812e780c..8170e7efc0b2c0e4e7968eed4b34c4e8
  } from "@t3tools/shared/usageFormat";
  import { formatUsageContractMismatch, usageSourceMessages } from "@t3tools/shared/usageFormatCopy";
  import { Button, InlineButton } from "../ui/button";
-@@ -116,8 +114,16 @@ import {
+@@ -116,12 +114,20 @@ import {
    type UsagePagePreferences,
  } from "./usagePagePreferences";
  
--function isUsageWindowDays(value: number): value is UsagePagePreferences["windowDays"] {
--  return WINDOW_OPTIONS.some((option) => option.days === value);
 +import {
 +  ALL_USAGE_SINCE_DAY,
 +  makeUsageWindow,
@@ -1086,13 +1086,19 @@ index 297c0d8b89cb9cbf907b3beec6b9aa48812e780c..8170e7efc0b2c0e4e7968eed4b34c4e8
 +  type UsageRange,
 +} from "./usageRange";
 +
+ function isUsageMetric(value: string | null | undefined): value is UsageMetric {
+   return METRIC_OPTIONS.some((option) => option.value === value);
+ }
+ 
+-function isUsageWindowDays(value: number): value is UsagePagePreferences["windowDays"] {
+-  return WINDOW_OPTIONS.some((option) => option.days === value);
 +function parseUsageWindow(value: string | null | undefined): UsageRange | null {
 +  const range = value === "all" ? value : Number(value);
 +  return WINDOW_OPTIONS.find((option) => option.days === range)?.days ?? null;
  }
  
  const providerLabel = (provider: UsageProviderKind) => PROVIDER_PRESENTATION[provider].label;
-@@ -189,6 +195,7 @@ export function UsagePage() {
+@@ -193,6 +199,7 @@ export function UsagePage() {
    const shortcutTitle = (
      option: (typeof METRIC_OPTIONS)[number] | (typeof WINDOW_OPTIONS)[number],
    ) => {
@@ -1100,7 +1106,7 @@ index 297c0d8b89cb9cbf907b3beec6b9aa48812e780c..8170e7efc0b2c0e4e7968eed4b34c4e8
      const shortcut = shortcutLabelForCommand(keybindings, option.command, {
        context: { usagePageOpen: true },
      });
-@@ -196,11 +203,7 @@ export function UsagePage() {
+@@ -200,11 +207,7 @@ export function UsagePage() {
    };
    const [windowSelection, setWindowSelection] = useState(() => ({
      days: preferences.windowDays,
@@ -1113,15 +1119,15 @@ index 297c0d8b89cb9cbf907b3beec6b9aa48812e780c..8170e7efc0b2c0e4e7968eed4b34c4e8
    }));
    const metric = preferences.metric;
    const showingLimits = metric === "limits";
-@@ -215,7 +218,6 @@ export function UsagePage() {
-   const selectedEnvironmentIds = showingLimits ? null : environmentFilter;
-   const hiddenProviders = new Set(showingLimits ? [] : preferences.hiddenProviders);
+@@ -217,7 +220,6 @@ export function UsagePage() {
+     useState<ReadonlySet<EnvironmentId> | null>(null);
+   const hiddenProviders = new Set(preferences.hiddenProviders);
    const { days: windowDays, window } = windowSelection;
 -  const isPast24Hours = windowDays === 1;
    const {
      merged: answeredUsage,
      environments,
-@@ -255,12 +257,11 @@ export function UsagePage() {
+@@ -257,12 +259,11 @@ export function UsagePage() {
      setPreferences(nextPreferences);
      saveUsagePagePreferences(nextPreferences);
    };
@@ -1136,7 +1142,7 @@ index 297c0d8b89cb9cbf907b3beec6b9aa48812e780c..8170e7efc0b2c0e4e7968eed4b34c4e8
      });
    };
    const selectMetric = (nextMetric: UsageMetric) => {
-@@ -334,7 +335,7 @@ export function UsagePage() {
+@@ -337,7 +338,7 @@ export function UsagePage() {
        });
        return;
      }
@@ -1145,7 +1151,7 @@ index 297c0d8b89cb9cbf907b3beec6b9aa48812e780c..8170e7efc0b2c0e4e7968eed4b34c4e8
      if (
        nextWindow.sinceDay !== window.sinceDay ||
        nextWindow.untilDay !== window.untilDay ||
-@@ -366,7 +367,7 @@ export function UsagePage() {
+@@ -371,7 +372,7 @@ export function UsagePage() {
      if (showingLimits && connectedLimitsEnvironments) autoRefreshLimits();
    }, [showingLimits, connectedLimitsEnvironments]);
  
@@ -1154,7 +1160,7 @@ index 297c0d8b89cb9cbf907b3beec6b9aa48812e780c..8170e7efc0b2c0e4e7968eed4b34c4e8
    const hours =
      shownWindow.sinceTime === undefined || shownWindow.untilTime === undefined
        ? []
-@@ -380,9 +381,11 @@ export function UsagePage() {
+@@ -385,9 +386,11 @@ export function UsagePage() {
      );
  
    const windowLabel =
@@ -1167,30 +1173,33 @@ index 297c0d8b89cb9cbf907b3beec6b9aa48812e780c..8170e7efc0b2c0e4e7968eed4b34c4e8
 +        ? gt`${{ start: formatDateTimeShort(shownWindow.sinceTime, shownWindow.timeZone, hour12, locale) }} to ${{ end: formatDateTimeShort(shownWindow.untilTime, shownWindow.timeZone, hour12, locale) }}`
 +        : gt`${{ start: formatDayShort(shownWindow.sinceDay, locale) }} to ${{ end: formatDayShort(shownWindow.untilDay, locale) }}`;
    const windowOptionLabel = WINDOW_OPTIONS.find((option) => option.days === windowDays)?.label;
+   const metricOptionLabel = METRIC_OPTIONS.find((option) => option.value === metric)?.label;
    const topbarContent = (
-     <>
-@@ -424,7 +427,8 @@ export function UsagePage() {
-               value={[String(windowDays)]}
-               onValueChange={(next) => {
-                 const value = next[0];
--                if (value) selectWindow(Number(value));
-+                const range = parseUsageWindow(value);
-+                if (range !== null) selectWindow(range);
-               }}
-             >
-               {WINDOW_OPTIONS.map((option) => (
-@@ -437,7 +441,10 @@ export function UsagePage() {
-           <div className="ms-auto shrink-0 @4xl/usage-header:hidden">
-             <Select
-               value={String(windowDays)}
--              onValueChange={(value) => selectWindow(Number(value))}
-+              onValueChange={(value) => {
-+                const range = parseUsageWindow(value);
-+                if (range !== null) selectWindow(range);
-+              }}
-             >
-               <SelectTrigger aria-label={gt`Usage period`} size="compact" variant="ghost">
-                 <SelectValue>{windowOptionLabel && m(windowOptionLabel)}</SelectValue>
+@@ -436,7 +439,8 @@ export function UsagePage() {
+             value={[String(windowDays)]}
+             onValueChange={(next) => {
+               const value = next[0];
+-              if (value) selectWindow(Number(value));
++              const range = parseUsageWindow(value);
++              if (range !== null) selectWindow(range);
+             }}
+           >
+             {WINDOW_OPTIONS.map((option) => (
+@@ -474,7 +478,13 @@ export function UsagePage() {
+       </div>
+       <div className="ms-auto flex shrink-0 items-center justify-end gap-1 @4xl/usage-header:hidden">
+         {showingLimits ? null : (
+-          <Select value={String(windowDays)} onValueChange={(value) => selectWindow(Number(value))}>
++          <Select
++            value={String(windowDays)}
++            onValueChange={(value) => {
++              const range = parseUsageWindow(value);
++              if (range !== null) selectWindow(range);
++            }}
++          >
+             <SelectTrigger
+               aria-label={gt`Usage period`}
+               size="compact"
 diff --git a/apps/web/src/components/usage/usagePagePreferences.test.ts b/apps/web/src/components/usage/usagePagePreferences.test.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..220a71fdb440d37b4e3bf72e0675bd6cc1084913
@@ -1370,7 +1379,7 @@ index 64a81e20a53e4c097382dcb3e75b948cf038f61c..0348b19cf5a64eedb542b361ea15c571
  export function resolveUsageShortcut(
    event: ShortcutEventLike & { target: EventTarget | null },
 diff --git a/docs/user/usage.md b/docs/user/usage.md
-index 6e422ec55ebf8bf65f97459190efb9106b614f16..328233306f4c325ff8b61bb1957542c8e530a0f9 100644
+index 000cf47bafb6f941e70a6f371476c4cba2dcb307..2e8619587ab937e14534ab949cd3474f5e0e4865 100644
 --- a/docs/user/usage.md
 +++ b/docs/user/usage.md
 @@ -3,14 +3,14 @@
@@ -1384,17 +1393,17 @@ index 6e422ec55ebf8bf65f97459190efb9106b614f16..328233306f4c325ff8b61bb1957542c8
  
  Usage aggregates history across Codex, Claude Code, Grok Build, OpenCode, Antigravity, Pi, and Muse Code from your selected environments. Estimates reflect API-equivalent rates (not your subscription bill); **Premium** shows Fast/Ultrafast surcharge, and **Other** shows unsplit provider-reported costs.
  
- - **Usage access** lets T3 Code read local history for the agents you allow. On desktop and web, **Limits** shows available balances even if another agent still needs permission. Open **Cost** or **Tokens** to answer pending requests. You can change your answer in **Settings → Providers → Usage access**. Grok Build, OpenCode Go, and Antigravity limits, Claude reset credits, and matching Claude limits to your account read the agent's sign-in, so they also wait for this permission.
+ - **Usage access**: T3 Code reads an agent's local history only for agents you have turned on and allowed. The first time you open Usage, it asks which agents to include; change your answer per agent in **Settings → Providers → Usage access** (web/desktop). Grok Build, OpenCode Go, and Antigravity limits, Claude reset credits, and matching Claude limits to your account read the agent's sign-in, so they also wait for this permission.
 -- **Retention**: Servers keep scanned usage history for **92 days** by default (preserving Claude history after Claude's 30-day cleanup). Change `usageHistoryRetentionDays` in `<t3-home>/userdata/settings.json` (e.g. `365` or `"unlimited"`; views show up to 90 days).
 +- **Retention**: Servers keep scanned usage history **indefinitely** by default, even after the original transcripts are deleted (preserving Claude history after Claude's 30-day cleanup). To limit it, set `usageHistoryRetentionDays` in `<t3-home>/userdata/settings.json` to a number of days (e.g. `365`; `"unlimited"` restores the default). Lowering it prunes older history on the next refresh.
  - **Legacy Grok Build ACP**: Usage history stays visible for instances previously granted usage access.
  - **Custom data directories**: Honors `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `GROK_HOME`, `PI_CODING_AGENT_DIR` / `PI_CODING_AGENT_SESSION_DIR`, `OPENCODE_DATA_DIR`, `ANTIGRAVITY_DATA_DIR`, and `XDG_DATA_HOME` (Muse). Use absolute or `~/` paths. Set `T3CODE_HOST_ID` to pin a container's host identity.
  - **Exclusions**: Codex and Claude Code 2.0.63+ text-generation runs (titles, commits, PR text, review guides) are not included.
 diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
-index 1f6e82fdf70387d39c38961747a25f536e4e823d..9d5979a968d687ec01463865087bcc3994dbd1ac 100644
+index f58b0cee4fc406c429aa1bd0d4fd2365622094d6..2585ced176a96aec05fa3842855a1cb0773b4c8d 100644
 --- a/packages/contracts/src/settings.ts
 +++ b/packages/contracts/src/settings.ts
-@@ -1718,7 +1718,7 @@ export const ServerSettings = Schema.Struct({
+@@ -1727,7 +1727,7 @@ export const ServerSettings = Schema.Struct({
    ),
  
    usageHistoryRetentionDays: UsageHistoryRetentionDays.pipe(
