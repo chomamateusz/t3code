@@ -39,15 +39,18 @@ Tests:
 - apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.test.ts
 - apps/server/src/orchestration-v2/runtimeLayer.test.ts
 - apps/web/src/components/chat/QueuedRunsControl.browser.test.tsx
+
+Fix: Assert that restart-held follow-ups wait for recovery, then run after its clean completion, matching the auto-release promise.
 ---
  .../src/orchestration-v2/Orchestrator.ts      | 122 ++++-
  .../ProviderRuntimeRecoveryService.ts         |  83 +++-
  .../src/orchestration-v2/runtimeLayer.test.ts | 429 ++++++++++++++++++
+ .../stories/RestartAndRecovery.story.ts       |  10 +-
  apps/web/src/components/ChatView.tsx          |   7 +
  .../chat/QueuedRunsControl.browser.test.tsx   | 126 +++++
  .../src/components/chat/QueuedRunsControl.tsx |  93 +++-
  packages/contracts/src/orchestrationV2.ts     |   1 +
- 7 files changed, 837 insertions(+), 24 deletions(-)
+ 8 files changed, 843 insertions(+), 28 deletions(-)
 
 diff --git a/apps/server/src/orchestration-v2/Orchestrator.ts b/apps/server/src/orchestration-v2/Orchestrator.ts
 index 78319fe40a28ba23a109d929bab361a1310e2735..f0ecb85c92e1a2c03e531b75e1d199822beb07f9 100644
@@ -825,6 +828,41 @@ index 2784bf25ab0529232083298b230ab8f79fa80cbf..28de9ea8fe1cafd2624b9a7ae7702c8f
    it.effect("keeps held agent messages while the thread's worktree setup is unresolved", () =>
      Effect.gen(function* () {
        const orchestrator = yield* Orchestrator.OrchestratorV2;
+diff --git a/apps/server/stories/RestartAndRecovery.story.ts b/apps/server/stories/RestartAndRecovery.story.ts
+index 903cc8f0714ed2de1f856810df7787530487dcdb..f6f7d2e24db8fd11156f80ced87fec38a870655b 100644
+--- a/apps/server/stories/RestartAndRecovery.story.ts
++++ b/apps/server/stories/RestartAndRecovery.story.ts
+@@ -85,7 +85,7 @@ describe("Spec: Server Restart Continuation & Recovery", () => {
+   );
+ 
+   it.effect(
+-    "continues a cut run ahead of queued follow-ups, leaving queued follow-ups held",
++    "continues a cut run ahead of queued follow-ups and releases them after recovery",
+     () => {
+       const t1 = Thread.ref("restart-queued");
+       return autoContinueStory(
+@@ -93,16 +93,18 @@ describe("Spec: Server Restart Continuation & Recovery", () => {
+         Story.when(Thread.queue(t1, "queued follow-up")),
+         Story.runs(t1, ["running", "queued"]),
+ 
+-        // Restart cancels run 1 and runs continuation FIRST while keeping the queued follow-up held.
+         Story.reconcile("startup"),
+         Story.turnStarts(t1),
+-        Story.emit(Provider.turnCompleted(t1)),
+-
+         Story.projection(t1, (p) => {
+           const queued = p.runs.find((r) => r.status === "queued");
+           assert.isDefined(queued);
+           assert.isTrue(queued.queueHeld);
++          assert.equal(queued.heldForRecoveryOfRunId, p.runs[0]?.id);
+         }),
++        Story.emit(Provider.turnCompleted(t1)),
++        Story.turnStarts(t1, "queued follow-up"),
++        Story.emit(Provider.turnCompleted(t1)),
++        Story.runs(t1, ["cancelled", "completed", "completed"]),
+       );
+     },
+   );
 diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
 index f29db161d483d7fa79be166977369a90b1b77330..686f2e42cbcfa15311eea27ebd0eab25a8ebee27 100644
 --- a/apps/web/src/components/ChatView.tsx

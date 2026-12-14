@@ -121,6 +121,8 @@ Tests:
 - apps/web/src/hooks/useRightPanelSurfaceClose.browser.test.tsx
 - apps/web/src/reopenClosedView.test.ts
 - apps/web/src/rightPanelStore.test.ts
+
+Fix: Dispatch system resume to every live registered thread window, including loading windows and when main is closed, without revealing windows; cover destroyed windows and shutdown.
 ---
  apps/desktop/src/app/DesktopApp.test.ts       |   2 +-
  apps/desktop/src/app/DesktopLifecycle.test.ts |  10 +-
@@ -147,8 +149,8 @@ Tests:
  apps/desktop/src/window/AppWindowRole.ts      |   1 +
  .../src/window/DesktopApplicationMenu.test.ts |   8 +-
  .../src/window/DesktopApplicationMenu.ts      |  35 +-
- apps/desktop/src/window/DesktopWindow.test.ts |  51 +-
- apps/desktop/src/window/DesktopWindow.ts      | 934 ++++++++++--------
+ apps/desktop/src/window/DesktopWindow.test.ts | 124 ++-
+ apps/desktop/src/window/DesktopWindow.ts      | 992 ++++++++++--------
  .../src/window/RemoteRequestHeaders.test.ts   |  54 +-
  .../src/window/RemoteRequestHeaders.ts        |  28 +-
  apps/desktop/src/window/ThreadWindows.test.ts |  76 ++
@@ -180,14 +182,14 @@ Tests:
  apps/web/src/localApi.ts                      |  20 +-
  apps/web/src/reopenClosedView.test.ts         |  42 +-
  apps/web/src/reopenClosedView.ts              |   4 +
- apps/web/src/rightPanelStore.test.ts          |  58 ++
+ apps/web/src/rightPanelStore.test.ts          |  58 +
  apps/web/src/rightPanelStore.ts               |  26 +
  apps/web/src/routes/__root.tsx                |  23 +-
  docs/user/thread-sidebar.md                   |   5 +
  packages/contracts/src/ipc.ts                 |   9 +-
  packages/contracts/src/keybindings.ts         |   1 +
  packages/shared/src/keybindings.ts            |   1 +
- 65 files changed, 1839 insertions(+), 667 deletions(-)
+ 65 files changed, 1949 insertions(+), 688 deletions(-)
  create mode 100644 apps/desktop/src/ipc/methods/threadWindow.ts
  create mode 100644 apps/desktop/src/window/AppWindowRole.ts
  create mode 100644 apps/desktop/src/window/ThreadWindows.test.ts
@@ -1318,18 +1320,29 @@ index 9fef2e0adb18b1187eebfa4a3ed31225b53c7ecf..c99c8ff1486c5534ce0e845c8ee7b212
            {
              label: m(msg("Use Custom Frontend…")),
 diff --git a/apps/desktop/src/window/DesktopWindow.test.ts b/apps/desktop/src/window/DesktopWindow.test.ts
-index 03bf61a7cb0a8d638d6a97661652d8e7166a3dd6..38f82d688b63f16de00589ca01c20aa0c9b3a533 100644
+index aa13dbd7486c2439ef7cfbcd10553f6679402c1a..6049574e4627d3e7e6d456c77f0b8426ee7ce1a3 100644
 --- a/apps/desktop/src/window/DesktopWindow.test.ts
 +++ b/apps/desktop/src/window/DesktopWindow.test.ts
-@@ -263,6 +263,7 @@ function layerTest(input: {
+@@ -49,7 +49,7 @@ import * as ElectronPowerMonitor from "../electron/ElectronPowerMonitor.ts";
+ import * as ElectronShell from "../electron/ElectronShell.ts";
+ import * as ElectronTheme from "../electron/ElectronTheme.ts";
+ import * as ElectronWindow from "../electron/ElectronWindow.ts";
+-import { SNAP_SHOT_EVENT_CHANNEL } from "../ipc/channels.ts";
++import { SNAP_SHOT_EVENT_CHANNEL, SYSTEM_RESUME_CHANNEL } from "../ipc/channels.ts";
+ import * as DesktopServerExposure from "../backend/DesktopServerExposure.ts";
+ import * as DesktopWindow from "./DesktopWindow.ts";
+ import {
+@@ -262,7 +262,9 @@ function layerTest(input: {
+   readonly onPopupTemplate?: (input: ElectronMenu.ElectronMenuTemplateInput) => Effect.Effect<void>;
    readonly previewZoomReapplies?: number[];
    readonly onReveal?: (window: Electron.BrowserWindow) => void;
++  readonly onPowerMonitorEvent?: ElectronPowerMonitor.ElectronPowerMonitor["Service"]["onSimpleEvent"];
    readonly focusedWindow?: Electron.BrowserWindow;
 +  readonly focusedAppWindow?: Electron.BrowserWindow;
    readonly fallbackWindow?: Electron.BrowserWindow;
    readonly platform?: NodeJS.Platform;
    readonly appearanceWindows?: ReadonlyArray<{
-@@ -277,6 +278,7 @@ function layerTest(input: {
+@@ -277,6 +279,7 @@ function layerTest(input: {
      get: Effect.sync(() => desktopSettings),
      load: Effect.sync(() => desktopSettings),
      setRendererCacheVersion: () => Effect.die("unexpected renderer cache version update"),
@@ -1337,7 +1350,7 @@ index 03bf61a7cb0a8d638d6a97661652d8e7166a3dd6..38f82d688b63f16de00589ca01c20aa0
      setMainWindowBounds: (bounds, isMaximized) =>
        Effect.gen(function* () {
          if (input.beforeMainWindowBoundsUpdate) {
-@@ -326,6 +328,13 @@ function layerTest(input: {
+@@ -326,6 +329,13 @@ function layerTest(input: {
        input.focusedWindow === undefined
          ? Ref.get(input.mainWindow)
          : Effect.succeedSome(input.focusedWindow),
@@ -1351,7 +1364,18 @@ index 03bf61a7cb0a8d638d6a97661652d8e7166a3dd6..38f82d688b63f16de00589ca01c20aa0
      setMain: (window) => Ref.set(input.mainWindow, Option.some(window)),
      clearMain: () => Ref.set(input.mainWindow, Option.none()),
      prepareReveal: () => Effect.succeed(false),
-@@ -461,6 +470,10 @@ const makeSplashScenario = (createOutcomes: readonly (Electron.BrowserWindow | n
+@@ -361,7 +371,9 @@ function layerTest(input: {
+         layerDesktopServerExposure,
+         DesktopState.layer,
+         layerElectronApp,
+-        Layer.mock(ElectronPowerMonitor.ElectronPowerMonitor)({ onSimpleEvent: () => Effect.void }),
++        Layer.mock(ElectronPowerMonitor.ElectronPowerMonitor)({
++          onSimpleEvent: input.onPowerMonitorEvent ?? (() => Effect.void),
++        }),
+         Layer.succeed(ElectronMenu.ElectronMenu, {
+           pasteAndMatchStyle: Effect.void,
+           setApplicationMenu: () => Effect.void,
+@@ -461,6 +473,10 @@ const makeSplashScenario = (createOutcomes: readonly (Electron.BrowserWindow | n
        main: Ref.get(mainWindow),
        currentMainOrFirst,
        focusedMainOrFirst: currentMainOrFirst,
@@ -1362,7 +1386,7 @@ index 03bf61a7cb0a8d638d6a97661652d8e7166a3dd6..38f82d688b63f16de00589ca01c20aa0
        setMain: (window) => Ref.set(mainWindow, Option.some(window)),
        clearMain: () => Ref.set(mainWindow, Option.none()),
        prepareReveal: () => Effect.succeed(false),
-@@ -829,10 +842,10 @@ describe("DesktopWindow", () => {
+@@ -829,10 +845,10 @@ describe("DesktopWindow", () => {
          const desktopWindow = yield* DesktopWindow.DesktopWindow;
          yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
  
@@ -1377,7 +1401,7 @@ index 03bf61a7cb0a8d638d6a97661652d8e7166a3dd6..38f82d688b63f16de00589ca01c20aa0
  
          assert.deepEqual(
            fakeWindow.setZoomLevel.mock.calls.map(([level]) => level),
-@@ -876,36 +889,42 @@ describe("DesktopWindow", () => {
+@@ -876,36 +892,42 @@ describe("DesktopWindow", () => {
      }),
    );
  
@@ -1432,8 +1456,79 @@ index 03bf61a7cb0a8d638d6a97661652d8e7166a3dd6..38f82d688b63f16de00589ca01c20aa0
        }).pipe(Effect.provide(layer));
      }),
    );
+@@ -2001,4 +2023,70 @@ describe("DesktopWindow", () => {
+       }).pipe(Effect.provide(layer));
+     }),
+   );
++
++  it.effect.each([true, false])(
++    "notifies all live thread windows on resume without revealing or reopening main (main open: %s)",
++    (mainOpen) =>
++      Effect.gen(function* () {
++        const main = makeFakeBrowserWindow(1);
++        const secondary = makeFakeBrowserWindow(2);
++        const loading = makeFakeBrowserWindow(3);
++        const destroyed = makeFakeBrowserWindow(4);
++        const resume = yield* Deferred.make<() => void>();
++        const createCount = yield* Ref.make(0);
++        const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
++        const onReveal = vi.fn();
++        const layer = layerTest({
++          window: main.window,
++          windows: [main.window, secondary.window, loading.window, destroyed.window],
++          createCount,
++          mainWindow,
++          onReveal,
++          onPowerMonitorEvent: (event, listener) =>
++            event === "resume"
++              ? Deferred.succeed(resume, listener).pipe(Effect.asVoid)
++              : Effect.void,
++        });
++
++        yield* Effect.gen(function* () {
++          const desktopWindow = yield* DesktopWindow.DesktopWindow;
++          const state = yield* DesktopState.DesktopState;
++          yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
++          for (const threadId of ["thread-a", "thread-b", "thread-c"]) {
++            yield* desktopWindow.openThreadWindow({ environmentId: "local", threadId });
++          }
++          destroyed.isDestroyed.mockReturnValue(true);
++          loading.window.webContents.isLoadingMainFrame = vi.fn(() => true);
++          if (!mainOpen) {
++            main.isDestroyed.mockReturnValue(true);
++            yield* Ref.set(mainWindow, Option.none());
++          }
++          onReveal.mockClear();
++          const notifyResume = yield* Deferred.await(resume);
++          notifyResume();
++          yield* Effect.yieldNow;
++          assert.deepEqual(
++            main.send.mock.calls,
++            mainOpen ? [[SYSTEM_RESUME_CHANNEL, undefined]] : [],
++          );
++          assert.deepEqual(secondary.send.mock.calls, [[SYSTEM_RESUME_CHANNEL, undefined]]);
++          assert.isEmpty(destroyed.send.mock.calls);
++          assert.isEmpty(loading.send.mock.calls);
++          const finishLoading = loading.webContentsOnce.mock.calls.find(
++            ([event]) => event === "did-finish-load",
++          )?.[1];
++          assert.isDefined(finishLoading);
++          finishLoading?.();
++          yield* Effect.yieldNow;
++          assert.deepEqual(loading.send.mock.calls, [[SYSTEM_RESUME_CHANNEL, undefined]]);
++          assert.isEmpty(onReveal.mock.calls);
++          assert.equal(yield* Ref.get(createCount), 4);
++
++          yield* Ref.set(state.quitting, true);
++          notifyResume();
++          yield* Effect.yieldNow;
++          assert.lengthOf(secondary.send.mock.calls, 1);
++        }).pipe(Effect.provide(layer));
++      }),
++  );
+ });
 diff --git a/apps/desktop/src/window/DesktopWindow.ts b/apps/desktop/src/window/DesktopWindow.ts
-index 0339aa1774d06c4e1727e2a69358487baaf0c0c3..5f941a2317d419cbcbc9eb2ff0940b25ad33c76e 100644
+index 9adcafc7432fdfbf4a14c63a43e2adfd46f052bd..1d98e7a29f2528b4df27dba87ee2df94306e6bfb 100644
 --- a/apps/desktop/src/window/DesktopWindow.ts
 +++ b/apps/desktop/src/window/DesktopWindow.ts
 @@ -53,7 +53,15 @@ import * as DesktopRendererHistory from "../telemetry/DesktopRendererHistory.ts"
@@ -1562,7 +1657,7 @@ index 0339aa1774d06c4e1727e2a69358487baaf0c0c3..5f941a2317d419cbcbc9eb2ff0940b25
      for (const popout of threadPopouts.values()) {
        popout.webContents.setZoomLevel(webContents.getZoomLevel());
        if (environment.platform === "darwin") syncMacosWindowButtons(popout);
-@@ -477,340 +484,156 @@ export const make = Effect.gen(function* () {
+@@ -477,351 +484,172 @@ export const make = Effect.gen(function* () {
      yield* previewManager.reapplyZoom();
    });
  
@@ -1996,12 +2091,22 @@ index 0339aa1774d06c4e1727e2a69358487baaf0c0c3..5f941a2317d419cbcbc9eb2ff0940b25
 +          source: Option.some(params.menuSourceType),
 +        }),
 +      );
-     });
++    });
 +    contents.on("did-create-window", (popup) => {
 +      installContextMenu(popup, popup.webContents, isBrowserContents);
-+    });
+     });
 +  };
-+
+ 
+-    // Popups from every frame in this window arrive here without a caller, so only web links
+-    // pass. The app opens editors and other applications over IPC.
+-    const openWebLink = ({ url }: { readonly url: string }) => {
+-      if (Option.isSome(ElectronShell.parseWebExternalUrl(url))) {
+-        void runPromise(electronShell.openExternal(url));
+-      }
+-      return { action: "deny" } as const;
+-    };
+-    window.webContents.setWindowOpenHandler((details) => {
+-      if (details.url !== "about:blank" || !allowedThreadPopoutNames.delete(details.frameName)) {
 +  const installAppWindowWiring = Effect.fn("desktop.window.installAppWindowWiring")(function* (
 +    window: Electron.BrowserWindow,
 +    {
@@ -2032,16 +2137,17 @@ index 0339aa1774d06c4e1727e2a69358487baaf0c0c3..5f941a2317d419cbcbc9eb2ff0940b25
 +      });
 +      headerPolicySessions.add(session);
 +    }
- 
-     // Popups from every frame in this window arrive here without a caller, so only web links
-     // pass. The app opens editors and other applications over IPC.
-@@ -820,8 +643,13 @@ export const make = Effect.gen(function* () {
-       }
-       return { action: "deny" } as const;
-     };
++
++    // Popups from every frame in this window arrive here without a caller, so only web links
++    // pass. The app opens editors and other applications over IPC.
++    const openWebLink = ({ url }: { readonly url: string }) => {
++      if (Option.isSome(ElectronShell.parseWebExternalUrl(url))) {
++        void runPromise(electronShell.openExternal(url));
++      }
++      return { action: "deny" } as const;
++    };
 +    const iconOption = getIconOption(yield* assets.iconPaths, environment.platform);
-     window.webContents.setWindowOpenHandler((details) => {
--      if (details.url !== "about:blank" || !allowedThreadPopoutNames.delete(details.frameName)) {
++    window.webContents.setWindowOpenHandler((details) => {
 +      if (
 +        surface !== "main" ||
 +        details.url !== "about:blank" ||
@@ -2495,18 +2601,66 @@ index 0339aa1774d06c4e1727e2a69358487baaf0c0c3..5f941a2317d419cbcbc9eb2ff0940b25
    const createMain = Effect.gen(function* () {
      const window = yield* createWindow();
      if (Option.isSome(window)) {
-@@ -1365,7 +1480,6 @@ export const make = Effect.gen(function* () {
-     { reveal = true }: { readonly reveal?: boolean } = {},
+@@ -1359,20 +1474,17 @@ export const make = Effect.gen(function* () {
+     Effect.withSpan("desktop.window.showConnectingSplash"),
+   );
+ 
+-  const dispatchRendererEvent = Effect.fn("desktop.window.dispatchRendererEvent")(function* (
++  const dispatchWindowEvent = Effect.fn("desktop.window.dispatchWindowEvent")(function* (
++    targetWindow: Electron.BrowserWindow,
+     channel: string,
+     payload: unknown,
+-    { reveal = true }: { readonly reveal?: boolean } = {},
++    reveal: boolean,
    ) {
-     if (yield* Ref.get(desktopState.quitting)) return;
+-    if (yield* Ref.get(desktopState.quitting)) return;
 -    // Only the main renderer loads the app preload that listens on these channels.
-     const existingWindow = yield* electronWindow.main;
-     if (Option.isNone(existingWindow) && (!reveal || (yield* waitingForBackend))) return;
-     const window = Option.isSome(existingWindow) ? existingWindow : yield* ensureMain;
-@@ -1390,7 +1504,21 @@ export const make = Effect.gen(function* () {
-     runFork(dispatchRendererEvent(SYSTEM_RESUME_CHANNEL, undefined, { reveal: false }));
+-    const existingWindow = yield* electronWindow.main;
+-    if (Option.isNone(existingWindow) && (!reveal || (yield* waitingForBackend))) return;
+-    const window = Option.isSome(existingWindow) ? existingWindow : yield* ensureMain;
+-    if (Option.isNone(window) || window.value.isDestroyed()) return;
+-    const targetWindow = window.value;
++    if (targetWindow.isDestroyed() || targetWindow.webContents.isDestroyed()) return;
+     const send = Effect.sync(() => {
+-      if (!targetWindow.isDestroyed()) targetWindow.webContents.send(channel, payload);
++      if (!targetWindow.isDestroyed() && !targetWindow.webContents.isDestroyed()) {
++        targetWindow.webContents.send(channel, payload);
++      }
+     });
+     // Send before best-effort reveal; another process may refuse to yield foreground focus.
+     const dispatch = reveal
+@@ -1385,12 +1497,48 @@ export const make = Effect.gen(function* () {
+     yield* dispatch;
    });
  
++  const dispatchRendererEvent = Effect.fn("desktop.window.dispatchRendererEvent")(function* (
++    channel: string,
++    payload: unknown,
++    { reveal = true }: { readonly reveal?: boolean } = {},
++  ) {
++    if (yield* Ref.get(desktopState.quitting)) return;
++    const existingWindow = yield* electronWindow.main;
++    if (Option.isNone(existingWindow) && (!reveal || (yield* waitingForBackend))) return;
++    const window = Option.isSome(existingWindow) ? existingWindow : yield* ensureMain;
++    if (Option.isSome(window)) {
++      yield* dispatchWindowEvent(window.value, channel, payload, reveal);
++    }
++  });
++
+   const powerMonitor = yield* ElectronPowerMonitor.ElectronPowerMonitor;
+   yield* powerMonitor.onSimpleEvent("resume", () => {
+-    runFork(dispatchRendererEvent(SYSTEM_RESUME_CHANNEL, undefined, { reveal: false }));
++    runFork(
++      Effect.gen(function* () {
++        if (yield* Ref.get(desktopState.quitting)) return;
++        yield* dispatchRendererEvent(SYSTEM_RESUME_CHANNEL, undefined, { reveal: false });
++        for (const window of liveSecondaryWindows()) {
++          yield* dispatchWindowEvent(window, SYSTEM_RESUME_CHANNEL, undefined, false);
++        }
++      }),
++    );
++  });
++
 +  const runContentsCommand = Effect.fn("desktop.window.runContentsCommand")(function* (
 +    target: Effect.Effect<Option.Option<Electron.BrowserWindow>>,
 +    command: MainWindowContentsCommand,
@@ -2518,14 +2672,14 @@ index 0339aa1774d06c4e1727e2a69358487baaf0c0c3..5f941a2317d419cbcbc9eb2ff0940b25
 +    if (command === "reload") webContents.reload();
 +    else if (command === "forceReload") webContents.reloadIgnoringCache();
 +    else webContents.toggleDevTools();
-+  });
-+
+   });
+ 
    return DesktopWindow.of({
 +    openThreadWindow,
      createMain: createMain.pipe(Effect.flatMap(requireWindow)),
      ensureMain: ensureMain.pipe(Effect.flatMap(requireWindow)),
      revealOrCreateMain,
-@@ -1432,6 +1560,9 @@ export const make = Effect.gen(function* () {
+@@ -1432,6 +1580,9 @@ export const make = Effect.gen(function* () {
      handleBackendNotReady: Ref.set(backendReadyRef, false).pipe(
        Effect.withSpan("desktop.window.handleBackendNotReady"),
      ),
@@ -2535,7 +2689,7 @@ index 0339aa1774d06c4e1727e2a69358487baaf0c0c3..5f941a2317d419cbcbc9eb2ff0940b25
      flushMainWindowBounds: Effect.suspend(() => flushMainWindowBounds).pipe(
        Effect.withSpan("desktop.window.flushMainWindowBounds"),
      ),
-@@ -1448,14 +1579,29 @@ export const make = Effect.gen(function* () {
+@@ -1448,14 +1599,29 @@ export const make = Effect.gen(function* () {
          reveal: event.type === "started",
        });
      }),
@@ -2571,7 +2725,7 @@ index 0339aa1774d06c4e1727e2a69358487baaf0c0c3..5f941a2317d419cbcbc9eb2ff0940b25
      allowThreadPopout: Effect.fn("desktop.window.allowThreadPopout")(function* (name) {
        yield* Effect.sync(() => {
          allowedThreadPopoutNames.add(name);
-@@ -1469,16 +1615,6 @@ export const make = Effect.gen(function* () {
+@@ -1469,16 +1635,6 @@ export const make = Effect.gen(function* () {
        const popout = yield* Effect.sync(() => threadPopouts.get(name));
        return Option.filter(Option.fromNullishOr(popout), (open) => !open.isDestroyed());
      }),
