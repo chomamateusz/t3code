@@ -106,6 +106,8 @@ Port to 4c8a324e8f: upstream a03c43363b (#43206) rewrote docs/user/composer.md's
 
 Port to 46c0db9b27: upstream fa02e0d781 (#45161) moves the queued Edit button to SharedTooltipTrigger and drops the ui/tooltip import, which this commit's Send all as one and Send one by one tooltips still use, so QueuedRunsControl.tsx imports Tooltip, TooltipPopup and TooltipTrigger again; QueuedRunsControl.browser.test.tsx keeps upstream's shared-tooltip case above this commit's queue cases.
 
+Port to a53baa8e05: Keep upstream queue reordering and claimed-file rejection handling alongside merge actions; migrate merge tests without restoring removed lifecycle tests and retain the current copy-link label. runtimeLayer.test.ts: queueBehindActiveRun advances the TestClock by 1 ms after each message, because upstream #52020 interleaves lanes by requestedAt and messages dispatched at the same instant would not keep their order.
+
 Files:
 apps/server:
 - apps/server/src/orchestration-v2/GuestShare.test.ts
@@ -181,7 +183,7 @@ Port to e8a36e838a: upstream #50776 (a8bcb12917) gives each queued run a startsO
 ---
  .../src/orchestration-v2/GuestShare.test.ts   | 175 +++++++++
  .../src/orchestration-v2/Orchestrator.ts      | 181 +++++++--
- .../src/orchestration-v2/runtimeLayer.test.ts | 358 ++++++++++++++++++
+ .../src/orchestration-v2/runtimeLayer.test.ts | 359 ++++++++++++++++++
  .../testkit/OrchestratorScenario.ts           |   1 +
  apps/server/src/telemetry/FeatureUsage.ts     |   1 +
  apps/server/src/ws.ts                         |   1 +
@@ -204,7 +206,7 @@ Port to e8a36e838a: upstream #50776 (a8bcb12917) gives each queued run a startsO
  packages/shared/src/model.ts                  |   5 +
  packages/shared/src/queuedMessageMerge.ts     | 160 ++++++++
  packages/shared/src/queuedMessageMergeCopy.ts |  26 ++
- 25 files changed, 1740 insertions(+), 116 deletions(-)
+ 25 files changed, 1741 insertions(+), 116 deletions(-)
  create mode 100644 packages/shared/src/queuedMessageMerge.ts
  create mode 100644 packages/shared/src/queuedMessageMergeCopy.ts
 
@@ -395,10 +397,10 @@ index 29e7491990cafd4a9d353d95bd2fd401cbeadeca..8131088728404fd0fa7393a0c2f09b2b
    Effect.gen(function* () {
      const orchestrator = yield* setup;
 diff --git a/apps/server/src/orchestration-v2/Orchestrator.ts b/apps/server/src/orchestration-v2/Orchestrator.ts
-index 6e6aa7d4f7263a062748e5665aec31fc98c15acc..5e03750d7223b1afb8ba10418a8ff326934065b9 100644
+index 312c5658feea9d23e1dddebd8f178646134fc28a..0abca9c455d8b6672d92b6c236f0d0ad7dbc2280 100644
 --- a/apps/server/src/orchestration-v2/Orchestrator.ts
 +++ b/apps/server/src/orchestration-v2/Orchestrator.ts
-@@ -34,6 +34,7 @@ import {
+@@ -35,6 +35,7 @@ import {
    isOrchestrationV2WorkActive,
    isProviderNativeSubagentThread,
    MessageId,
@@ -406,23 +408,23 @@ index 6e6aa7d4f7263a062748e5665aec31fc98c15acc..5e03750d7223b1afb8ba10418a8ff326
    type NodeId,
    type ModelSelection,
    OrchestrationV2Command,
-@@ -109,6 +110,7 @@ import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
+@@ -113,6 +114,7 @@ import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
  import { withoutParentSpan } from "../serverActivation.ts";
  import { recordThreadOpen } from "@t3tools/shared/paletteSearch";
  import { isSlashCommand } from "@t3tools/shared/composerTrigger";
 +import { mergeQueuedMessages } from "@t3tools/shared/queuedMessageMerge";
  import {
    backgroundWorkHoldsCompletion,
-   derivePendingBackgroundWork,
-@@ -243,6 +245,7 @@ import { planThreadDeletion } from "./ThreadDeletion.ts";
- import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+   backgroundWorkNeedsUserAction,
+@@ -252,6 +254,7 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
  import * as ServerSettings from "../serverSettings.ts";
+ import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
  
 +const encodeMessageContext = Schema.encodeUnknownEffect(OrchestrationMessageContext);
  const isMessageQuestionAnswer = Schema.is(
    Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
  );
-@@ -761,6 +764,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
+@@ -795,6 +798,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
      case "queued-run.reorder":
      case "queued-run.cancel":
      case "queued-run.edit":
@@ -430,7 +432,7 @@ index 6e6aa7d4f7263a062748e5665aec31fc98c15acc..5e03750d7223b1afb8ba10418a8ff326
      case "runtime-request.respond":
      case "runtime-request.delivery.fail":
      case "thread.user-input.dismiss":
-@@ -13674,12 +13678,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -14017,12 +14021,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          cause: editProblem,
        });
      }
@@ -443,7 +445,7 @@ index 6e6aa7d4f7263a062748e5665aec31fc98c15acc..5e03750d7223b1afb8ba10418a8ff326
      let updatedRun =
        command.modelSelection === undefined
          ? queuedRun
-@@ -13696,7 +13695,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -14039,7 +14038,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
        updatedRun = queued;
      }
      if (updatedRun !== queuedRun) {
@@ -455,7 +457,7 @@ index 6e6aa7d4f7263a062748e5665aec31fc98c15acc..5e03750d7223b1afb8ba10418a8ff326
          type: "run.updated",
          threadId: command.threadId,
          runId: queuedRun.id,
-@@ -13706,41 +13708,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -14049,41 +14051,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          payload: updatedRun,
        });
      }
@@ -506,7 +508,7 @@ index 6e6aa7d4f7263a062748e5665aec31fc98c15acc..5e03750d7223b1afb8ba10418a8ff326
      // Thread deletion only cleans files the thread still references.
      const keptAttachmentIds = new Set(
        (command.attachments ?? queuedMessage.attachments).map((attachment) => attachment.id),
-@@ -13765,6 +13745,128 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -14108,6 +14088,128 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
      }
    });
  
@@ -635,7 +637,7 @@ index 6e6aa7d4f7263a062748e5665aec31fc98c15acc..5e03750d7223b1afb8ba10418a8ff326
    const subagentCount = (threadId: ThreadId) =>
      projectionStore
        .getSubagentCount(threadId)
-@@ -17784,6 +17886,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -18476,6 +18578,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
        case "run.output.submit":
          yield* dispatchRunOutputSubmit(command, events);
          break;
@@ -645,20 +647,20 @@ index 6e6aa7d4f7263a062748e5665aec31fc98c15acc..5e03750d7223b1afb8ba10418a8ff326
        case "checkpoint.rollback":
          yield* dispatchCheckpointRollback(command, events, effects);
          break;
-@@ -18047,7 +18152,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
-               ),
-             );
+@@ -18764,7 +18869,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+                 (files) => files.length > 0,
+               ));
            if (
--            command.type === "queued-run.edit" &&
-+            (command.type === "queued-run.edit" || command.type === "queued-run.merge") &&
+-            mayHaveClaimedFiles &&
++            (mayHaveClaimedFiles || command.type === "queued-run.merge") &&
              receipt.status === "rejected" &&
              cause._tag === "OrchestratorDispatchError"
            ) {
 diff --git a/apps/server/src/orchestration-v2/runtimeLayer.test.ts b/apps/server/src/orchestration-v2/runtimeLayer.test.ts
-index 939e3e7eda5ece0d773f6296b7afe3389ef1cfef..b618594be283e9c915a4cd814f389813a55e43f1 100644
+index 865a699da4c70847ba6e94cbf5b71e86b9547f92..960305538a1faf130e4b86fb4b4f6b6b56565210 100644
 --- a/apps/server/src/orchestration-v2/runtimeLayer.test.ts
 +++ b/apps/server/src/orchestration-v2/runtimeLayer.test.ts
-@@ -18,6 +18,8 @@ import { assert, it } from "@effect/vitest";
+@@ -28,6 +28,8 @@ import { assert, it } from "@effect/vitest";
  import { vi } from "vite-plus/test";
  import {
    type ApplicationStoredEvent,
@@ -667,17 +669,17 @@ index 939e3e7eda5ece0d773f6296b7afe3389ef1cfef..b618594be283e9c915a4cd814f389813
    CheckpointId,
    CheckpointRef,
    CommandId,
-@@ -30,6 +32,7 @@ import {
+@@ -38,6 +40,7 @@ import {
    RuntimeRequestId,
    TurnItemId,
    type ModelSelection,
 +  type OrchestrationV2Command,
-   type OrchestrationV2DomainEvent,
    type OrchestrationV2Run,
    type OrchestrationV2ShellSnapshot,
-@@ -10525,6 +10528,361 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
-       assert.equal(cancelAgainError._tag, "OrchestratorDispatchError");
-     }),
+   type OrchestrationV2RuntimeRequest,
+@@ -4134,6 +4137,362 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
+         });
+       }),
    );
 +
 +  const queueBehindActiveRun = (
@@ -716,6 +718,7 @@ index 939e3e7eda5ece0d773f6296b7afe3389ef1cfef..b618594be283e9c915a4cd814f389813
 +          dispatchMode: { type: index === 0 ? "start_immediately" : "queue_after_active" },
 +          ...fields,
 +        });
++        yield* TestClock.adjust("1 millis");
 +      }
 +      const projection = yield* orchestrator.getThreadProjection(threadId);
 +      const merge = (id: string, runIds: ReadonlyArray<RunId>) =>
@@ -1062,10 +1065,10 @@ index 61fb57ada454ed0b1a9a309eb066ff03db841f86..33aa46863d0b7f36613f6f8b959933e7
    "thread.guest-message.dismiss": () => ({ feature: "guest_message.dismiss" }),
  };
 diff --git a/apps/server/src/ws.ts b/apps/server/src/ws.ts
-index b273cf1421d05cbbb8685845a9d80b58c49e5756..b8a9e9807bd69f0646b637d25f579d9e0a187b1f 100644
+index 337f12169ad519e01497c3fe551ebdfd25cc430a..41d0bc7bb1adb69567fa9cf60bd31cab5dfea010 100644
 --- a/apps/server/src/ws.ts
 +++ b/apps/server/src/ws.ts
-@@ -2548,6 +2548,7 @@ export const layerWsRpc = (
+@@ -2615,6 +2615,7 @@ export const layerWsRpc = (
            threadFind: true,
            threadFindProgressive: true,
            threadFindServerSkills: true,
@@ -1074,10 +1077,10 @@ index b273cf1421d05cbbb8685845a9d80b58c49e5756..b8a9e9807bd69f0646b637d25f579d9e
            secretReferences: true,
            secretRequestReferences: true,
 diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
-index 3d5dee125bb4873a4f93f0baa67af91204e8682f..809c0a40bd2031d48fef63f792cb27f5af5513ea 100644
+index c1d9f7a392b5ddd48c79db3396bf920863230cd7..e98134fc065e27818d098f9ac1baf01ab28c48b6 100644
 --- a/apps/web/src/components/ChatView.tsx
 +++ b/apps/web/src/components/ChatView.tsx
-@@ -3208,6 +3208,8 @@ export default function ChatView(props: ChatViewProps) {
+@@ -3323,6 +3323,8 @@ export default function ChatView(props: ChatViewProps) {
          routeKind !== "draft" &&
          composerRef.current?.isCaretAtStart() === true &&
          queuedRunsControlRef.current?.editLatest(event.repeat) === true,
@@ -1085,8 +1088,8 @@ index 3d5dee125bb4873a4f93f0baa67af91204e8682f..809c0a40bd2031d48fef63f792cb27f5
 +        routeKind !== "draft" && queuedRunsControlRef.current?.sendAllAsOne(event.repeat) === true,
        "thread.stop": ({ event }) => {
          if (!canInterruptRunningThread) return false;
-         if (!event.repeat) void onInterruptStable();
-@@ -3577,6 +3579,11 @@ export default function ChatView(props: ChatViewProps) {
+         // Leave Escape to dictation while it runs.
+@@ -3710,6 +3712,11 @@ export default function ChatView(props: ChatViewProps) {
            editShortcutLabel={shortcutLabelForCommand(keybindings, "thread.editQueuedMessage", {
              context: { composerFocus: true },
            })}
@@ -1099,7 +1102,7 @@ index 3d5dee125bb4873a4f93f0baa67af91204e8682f..809c0a40bd2031d48fef63f792cb27f5
            threadId={activeThread.id}
            optimisticMessages={optimisticUserMessages}
 diff --git a/apps/web/src/components/chat/QueuedRunsControl.browser.test.tsx b/apps/web/src/components/chat/QueuedRunsControl.browser.test.tsx
-index d83527b1e1f411c062edbfe1950746c885cdd75f..880541dc58e6da8b5cc30a914c3a0d549778c52d 100644
+index cd28d515e968212115df37fa71105a291f0628e0..b51d399b22a1ba6f0ac8e8a726783f56e09cbd9a 100644
 --- a/apps/web/src/components/chat/QueuedRunsControl.browser.test.tsx
 +++ b/apps/web/src/components/chat/QueuedRunsControl.browser.test.tsx
 @@ -1,17 +1,19 @@
@@ -1238,7 +1241,7 @@ index d83527b1e1f411c062edbfe1950746c885cdd75f..880541dc58e6da8b5cc30a914c3a0d54
  it("keeps the send shortcut without sending while editing the first queued message", async () => {
    setup();
    const firstRunId = RunId.make("run:first");
-@@ -191,13 +258,224 @@ it("keeps the send shortcut without sending while editing the first queued messa
+@@ -191,19 +258,230 @@ it("keeps the send shortcut without sending while editing the first queued messa
  
    await expect.element(page.getByText("First follow up", { exact: true })).toBeVisible();
    expect(ref.current?.steerNext(false)).toBe(true);
@@ -1251,8 +1254,12 @@ index d83527b1e1f411c062edbfe1950746c885cdd75f..880541dc58e6da8b5cc30a914c3a0d54
    });
 -  expect(state.commandCalls).toBe(1);
 +  expect(state.commands).toHaveLength(1);
-+});
-+
+   const moveDown = page.getByRole("button", { name: "Move down" });
+   await expect.element(moveDown).toBeEnabled();
+   await screen.rerender(<QueuedRunsControl {...baseProps} canOperateThread={false} />);
+   await expect.element(moveDown).not.toBeInTheDocument();
+ });
+ 
 +it("shares the hover tooltip between Remove and Edit and keeps it when Edit is disabled", async () => {
 +  setup();
 +  const reason = "Answer the question to edit queued messages";
@@ -1462,14 +1469,16 @@ index d83527b1e1f411c062edbfe1950746c885cdd75f..880541dc58e6da8b5cc30a914c3a0d54
 +
 +  await expect.element(page.getByText("run:first", { exact: true })).toBeVisible();
 +  await expect.element(sendAllAsOne()).not.toBeInTheDocument();
- });
- 
++});
++
  it("shows a queued code fragment with its first line's indentation", async () => {
+   setup();
+   const fragment = "  retries: 3\n  timeout: 30";
 diff --git a/apps/web/src/components/chat/QueuedRunsControl.tsx b/apps/web/src/components/chat/QueuedRunsControl.tsx
-index 17ea047d4e4471c3ce9306270958b16ed28e5cac..2ccdfac8df2819d5cab3917ab0dd50abca011244 100644
+index 0ccaaa3e061b0c55d8691ea1c259bb7bf2defa78..07a24cab49c8b25658886c3393ee594284504ddb 100644
 --- a/apps/web/src/components/chat/QueuedRunsControl.tsx
 +++ b/apps/web/src/components/chat/QueuedRunsControl.tsx
-@@ -53,6 +53,7 @@ import { Button, InlineButton } from "../ui/button";
+@@ -57,6 +57,7 @@ import { Button, InlineButton } from "../ui/button";
  import { Kbd, KbdGroup } from "../ui/kbd";
  import { toastManager } from "../ui/toast";
  import { m } from "../../i18n/messages";
@@ -1477,7 +1486,7 @@ index 17ea047d4e4471c3ce9306270958b16ed28e5cac..2ccdfac8df2819d5cab3917ab0dd50ab
  import { SharedTooltipTrigger } from "../ui/shared-tooltip";
  import type { TimestampFormat } from "@t3tools/contracts/settings";
  import { AssistantCitationChip } from "./AssistantCitationChip";
-@@ -74,6 +75,7 @@ const QUEUE_VISIBLE_ROWS = 3;
+@@ -78,6 +79,7 @@ const QUEUE_VISIBLE_ROWS = 3;
  export interface QueuedRunsControlHandle {
    steerNext: (repeat: boolean) => boolean;
    editLatest: (repeat: boolean) => boolean;
@@ -1485,15 +1494,15 @@ index 17ea047d4e4471c3ce9306270958b16ed28e5cac..2ccdfac8df2819d5cab3917ab0dd50ab
  }
  
  type ThreadQueueProjection = Parameters<typeof deriveThreadQueueWorkflowState>[0];
-@@ -96,6 +98,7 @@ export function QueuedRunsControl({
-   readonly ref?: Ref<QueuedRunsControlHandle>;
+@@ -101,6 +103,7 @@ export function QueuedRunsControl({
+   readonly canOperateThread: boolean;
    readonly steerShortcut?: KeybindingShortcut | null;
    readonly editShortcutLabel?: string | null;
 +  readonly sendAllAsOneShortcutLabel?: string | null;
    readonly environmentId: EnvironmentId;
    readonly threadId: ThreadId;
    readonly optimisticMessages: ReadonlyArray<
-@@ -120,9 +123,12 @@ export function QueuedRunsControl({
+@@ -125,10 +128,13 @@ export function QueuedRunsControl({
    const projection = useQuietThreadProjection(
      scopeThreadRef(props.environmentId, props.threadId),
    )?.projection;
@@ -1502,11 +1511,12 @@ index 17ea047d4e4471c3ce9306270958b16ed28e5cac..2ccdfac8df2819d5cab3917ab0dd50ab
    const promote = useAtomCommand(threadEnvironment.promoteQueuedRun);
    const resume = useAtomCommand(threadEnvironment.resumeThreadQueue);
    const cancel = useAtomCommand(threadEnvironment.cancelQueuedRun);
+   const reorder = useAtomCommand(threadEnvironment.reorderQueuedRun);
 +  const merge = useAtomCommand(threadEnvironment.mergeQueuedRuns);
    const [showAll, setShowAll] = useState(false);
    const queueListId = useId();
    const [busyRunId, setBusyRunId] = useState<RunId | null>(null);
-@@ -191,13 +197,7 @@ export function QueuedRunsControl({
+@@ -197,13 +203,7 @@ export function QueuedRunsControl({
      })),
    ];
  
@@ -1521,7 +1531,7 @@ index 17ea047d4e4471c3ce9306270958b16ed28e5cac..2ccdfac8df2819d5cab3917ab0dd50ab
      const result = workflow?.canSendNow
        ? await resume({
            environmentId: props.environmentId,
-@@ -209,8 +209,6 @@ export function QueuedRunsControl({
+@@ -215,8 +215,6 @@ export function QueuedRunsControl({
              input: { threadId: props.threadId, queuedRunId, targetRunId: activeRun.id },
            })
          : null;
@@ -1530,7 +1540,7 @@ index 17ea047d4e4471c3ce9306270958b16ed28e5cac..2ccdfac8df2819d5cab3917ab0dd50ab
      if (result?._tag === "Failure" && !isAtomCommandInterrupted(result)) {
        const error = squashAtomCommandFailure(result);
        toastManager.add({
-@@ -222,6 +220,84 @@ export function QueuedRunsControl({
+@@ -228,6 +226,84 @@ export function QueuedRunsControl({
              : m(msg("An error occurred.")),
        });
      }
@@ -1615,7 +1625,7 @@ index 17ea047d4e4471c3ce9306270958b16ed28e5cac..2ccdfac8df2819d5cab3917ab0dd50ab
    };
  
    useImperativeHandle(ref, () => ({
-@@ -262,6 +338,11 @@ export function QueuedRunsControl({
+@@ -268,6 +344,11 @@ export function QueuedRunsControl({
        }
        return true;
      },
@@ -1627,7 +1637,7 @@ index 17ea047d4e4471c3ce9306270958b16ed28e5cac..2ccdfac8df2819d5cab3917ab0dd50ab
    }));
  
    if (items.length === 0) return null;
-@@ -466,33 +547,67 @@ export function QueuedRunsControl({
+@@ -523,33 +604,67 @@ export function QueuedRunsControl({
            );
          })}
        </ol>
@@ -1723,7 +1733,7 @@ index 17ea047d4e4471c3ce9306270958b16ed28e5cac..2ccdfac8df2819d5cab3917ab0dd50ab
        ) : null}
      </section>
 diff --git a/apps/web/src/components/chat/useQueuedRunEdit.browser.test.tsx b/apps/web/src/components/chat/useQueuedRunEdit.browser.test.tsx
-index b2510ae79708f79654d6047696d47b6b4d0115e9..dc9e24f521ba583b20e23063b323c0c5414b4aa7 100644
+index 643c136c2e28df5ab1c6cbad0b6431e95540bfd3..2ca09775409fa66837a531044fa865a40ade4d77 100644
 --- a/apps/web/src/components/chat/useQueuedRunEdit.browser.test.tsx
 +++ b/apps/web/src/components/chat/useQueuedRunEdit.browser.test.tsx
 @@ -86,7 +86,10 @@ vi.mock("../../state/threads", async () => {
@@ -1739,19 +1749,19 @@ index b2510ae79708f79654d6047696d47b6b4d0115e9..dc9e24f521ba583b20e23063b323c0c5
                turnItems: [],
                providerThreads: [],
 diff --git a/apps/web/src/components/settings/KeybindingsSettings.logic.ts b/apps/web/src/components/settings/KeybindingsSettings.logic.ts
-index 623debbac012a61cd2c92604058093e49c18915e..2991be9bbed61b0331c9b39dee439cd528d6a989 100644
+index 6c827738185505df23ebb4fb4491bde34da63ebb..a6ea6f9fcb6f5d4b77a768494a0c9cb74e1f875b 100644
 --- a/apps/web/src/components/settings/KeybindingsSettings.logic.ts
 +++ b/apps/web/src/components/settings/KeybindingsSettings.logic.ts
-@@ -497,6 +497,7 @@ const COMMAND_LABELS: Partial<Record<KeybindingCommand, string>> = {
+@@ -498,6 +498,7 @@ const COMMAND_LABELS: Partial<Record<KeybindingCommand, string>> = {
    "composer.dictation": msg("Composer: Start or Finish Dictation"),
    "thread.steerQueuedMessage": msg("Queue: Send First Queued Message"),
    "thread.editQueuedMessage": msg("Queue: Edit Last Queued Message"),
 +  "thread.sendQueuedMessagesAsOne": msg("Queue: Send All Queued as One Message"),
-   "thread.copyReference": msg("Pull Request: Copy Link or Thread"),
+   "thread.copyReference": msg("Copy Link: Right Panel or Thread"),
    "sidebar.toggle": msg("Sidebar: Toggle"),
    "navigation.back": msg("Navigation: Back"),
 diff --git a/docs/user/composer.md b/docs/user/composer.md
-index af1f6d24323578fe92b4f608905a9bf2d3d9dc5b..22ab6a26d198aff2f80d4cbe6598be98691de362 100644
+index a7ecffeb32916503e088e362fef6ef17eb05396e..258ea5511e8753b6eb0d38b8d94c62db60d772de 100644
 --- a/docs/user/composer.md
 +++ b/docs/user/composer.md
 @@ -49,6 +49,11 @@ Shortcuts while a turn is running:
@@ -1767,7 +1777,7 @@ index af1f6d24323578fe92b4f608905a9bf2d3d9dc5b..22ab6a26d198aff2f80d4cbe6598be98
  
  ## Queue messages offline on mobile
 diff --git a/docs/user/keybindings.md b/docs/user/keybindings.md
-index bdd50b9e4524ad549b21598045f98c1993ba9767..04a4fe344b29e05ca330e6848ceb48b24c8c52c2 100644
+index e0132eac06f977e144f63e3dd6d5db4aac8ba740..6aa9460d424cfe26e81c4790bad173b3fbb71d5e 100644
 --- a/docs/user/keybindings.md
 +++ b/docs/user/keybindings.md
 @@ -15,6 +15,7 @@ To free a default shortcut, choose **Unassign** from its row menu (**Reset to de
@@ -1779,11 +1789,11 @@ index bdd50b9e4524ad549b21598045f98c1993ba9767..04a4fe344b29e05ca330e6848ceb48b2
  | Pick host / environment     | `mod+shift+h`   | Bind **Composer: Cycle Host** to step without a menu.                                                                                    |
  | Pick effort                 | `mod+shift+e`   | Bind **Increase/Decrease Effort** to step without a menu.                                                                                |
 diff --git a/packages/client-runtime/src/operations/commands.ts b/packages/client-runtime/src/operations/commands.ts
-index 2d895e4e69e45b03cba89a0e5849e3646b902e46..5d54399caa5521f1c8fa8f7e5b23f9713e3ea46c 100644
+index 2c5a298f3c9e1a53cfc411556c840e5b73d6a1e2..8ff76761eb2ebf74d383d20ed0b0b6e037af226b 100644
 --- a/packages/client-runtime/src/operations/commands.ts
 +++ b/packages/client-runtime/src/operations/commands.ts
-@@ -307,6 +307,10 @@ export interface CancelQueuedRunInput extends ThreadCommandInput {
-   readonly runId: RunId;
+@@ -313,6 +313,10 @@ export interface ReorderQueuedRunInput extends ThreadCommandInput {
+   readonly beforeRunId: RunId | null;
  }
  
 +export interface MergeQueuedRunsInput extends ThreadCommandInput {
@@ -1793,7 +1803,7 @@ index 2d895e4e69e45b03cba89a0e5849e3646b902e46..5d54399caa5521f1c8fa8f7e5b23f971
  export interface RetryWorkspacePreparationInput extends ThreadCommandInput {
    readonly runId: RunId;
  }
-@@ -1297,6 +1301,17 @@ export const cancelQueuedRun = Effect.fn("EnvironmentCommands.cancelQueuedRun")(
+@@ -1320,6 +1324,17 @@ export const reorderQueuedRun = Effect.fn("EnvironmentCommands.reorderQueuedRun"
    });
  });
  
@@ -1812,7 +1822,7 @@ index 2d895e4e69e45b03cba89a0e5849e3646b902e46..5d54399caa5521f1c8fa8f7e5b23f971
    function* (input: RetryWorkspacePreparationInput) {
      return yield* dispatch({
 diff --git a/packages/client-runtime/src/state/threadCommands.ts b/packages/client-runtime/src/state/threadCommands.ts
-index feba1aa2666547fd38f8d2aaa7db75bcc2d46bec..4e5b90fa4f9ee45a5f7eac7baa5e319cfb8fe504 100644
+index 5080c55e99b54e070ad17348827d47c91f89387d..96ea692c32f3ed4d243bf3c39d737c78e840bb0a 100644
 --- a/packages/client-runtime/src/state/threadCommands.ts
 +++ b/packages/client-runtime/src/state/threadCommands.ts
 @@ -42,6 +42,7 @@ import {
@@ -1822,8 +1832,8 @@ index feba1aa2666547fd38f8d2aaa7db75bcc2d46bec..4e5b90fa4f9ee45a5f7eac7baa5e319c
 +  mergeQueuedRuns,
    mergeThreadBack,
    promoteQueuedRun,
-   resumeThreadQueue,
-@@ -530,6 +531,12 @@ export function createThreadEnvironmentAtoms<R, E>(
+   reorderQueuedRun,
+@@ -537,6 +538,12 @@ export function createThreadEnvironmentAtoms<R, E>(
        scheduler,
        concurrency,
      }),
@@ -1837,7 +1847,7 @@ index feba1aa2666547fd38f8d2aaa7db75bcc2d46bec..4e5b90fa4f9ee45a5f7eac7baa5e319c
        label: "environment-data:commands:thread:retry-workspace-preparation",
        execute: retryWorkspacePreparation,
 diff --git a/packages/client-runtime/src/state/threadDetail.test.ts b/packages/client-runtime/src/state/threadDetail.test.ts
-index a1e411a9a96c1bb67df8a163ba918e3ce9eabcd5..2ffef9fc3de333c465f1aecfded1e2e31352df6f 100644
+index e02894d4547fa3696c8f974821502bb08adbd57c..29424243fe984efa7a3bdb8db6ac7298ea60fbca 100644
 --- a/packages/client-runtime/src/state/threadDetail.test.ts
 +++ b/packages/client-runtime/src/state/threadDetail.test.ts
 @@ -511,12 +511,20 @@ describe("derived thread state through a streamed message", () => {
@@ -1864,10 +1874,10 @@ index a1e411a9a96c1bb67df8a163ba918e3ce9eabcd5..2ffef9fc3de333c465f1aecfded1e2e3
      providerThreads: [{ id: "provider-thread", providerSessionId: "session" }],
      providerSessions: [
 diff --git a/packages/client-runtime/src/state/threadWorkflows.test.ts b/packages/client-runtime/src/state/threadWorkflows.test.ts
-index b7ee3d6710f5d73f1d97a51194d1cb2184d02a37..95c3d0cfb217bac4b6d49863f5824ab88728e8a2 100644
+index 562ec52f55a5c70375688afb0366adb52800ee7b..4a5f402bb6352a0b7970ace1816603105b769678 100644
 --- a/packages/client-runtime/src/state/threadWorkflows.test.ts
 +++ b/packages/client-runtime/src/state/threadWorkflows.test.ts
-@@ -14,6 +14,7 @@ const capabilities = (input?: {
+@@ -15,6 +15,7 @@ const capabilities = (input?: {
    readonly steer?: boolean;
    readonly restartSteer?: boolean;
    readonly interrupt?: boolean;
@@ -1875,7 +1885,7 @@ index b7ee3d6710f5d73f1d97a51194d1cb2184d02a37..95c3d0cfb217bac4b6d49863f5824ab8
    readonly nativeFork?: boolean;
    readonly portableFork?: boolean;
  }) =>
-@@ -23,6 +24,7 @@ const capabilities = (input?: {
+@@ -24,6 +25,7 @@ const capabilities = (input?: {
        supportsActiveSteering: input?.steer ?? false,
        supportsSteeringByInterruptRestart: input?.restartSteer ?? false,
        supportsInterrupt: input?.interrupt ?? false,
@@ -1883,7 +1893,7 @@ index b7ee3d6710f5d73f1d97a51194d1cb2184d02a37..95c3d0cfb217bac4b6d49863f5824ab8
      },
      threads: {
        canForkThread: input?.nativeFork ?? false,
-@@ -188,8 +190,15 @@ describe("thread workflows", () => {
+@@ -189,8 +191,15 @@ describe("thread workflows", () => {
            status: "running",
            userMessageId: "first",
            activeAttemptId: "attempt",
@@ -1900,7 +1910,7 @@ index b7ee3d6710f5d73f1d97a51194d1cb2184d02a37..95c3d0cfb217bac4b6d49863f5824ab8
        ],
        messages: [
          { id: "first", text: "First" },
-@@ -398,9 +407,16 @@ describe("thread workflows", () => {
+@@ -399,9 +408,16 @@ describe("thread workflows", () => {
              status,
              providerThreadId: "provider-thread",
              activeAttemptId: "attempt-active",
@@ -1918,7 +1928,7 @@ index b7ee3d6710f5d73f1d97a51194d1cb2184d02a37..95c3d0cfb217bac4b6d49863f5824ab8
          ],
          messages: [{ id: "message", text: "Queued" }],
          providerTurns: [
-@@ -430,6 +446,244 @@ describe("thread workflows", () => {
+@@ -431,6 +447,244 @@ describe("thread workflows", () => {
      },
    );
  
@@ -2164,7 +2174,7 @@ index b7ee3d6710f5d73f1d97a51194d1cb2184d02a37..95c3d0cfb217bac4b6d49863f5824ab8
      const projectedItem = {
        item: { type: "assistant_message", runId: "run", status: "completed" },
 diff --git a/packages/client-runtime/src/state/threadWorkflows.ts b/packages/client-runtime/src/state/threadWorkflows.ts
-index 7b8663bc52b78ba73f5bb7f08efc5c33dc089b72..15c5742e9f7ee640e9b68043c3c82e59e610d12a 100644
+index 05b5239e0121db3b9ab07456c9d08825b1611ce1..a25c26881c564ecb02500a37ed79e43bcec2ac77 100644
 --- a/packages/client-runtime/src/state/threadWorkflows.ts
 +++ b/packages/client-runtime/src/state/threadWorkflows.ts
 @@ -8,6 +8,9 @@ import { copySorted } from "@t3tools/shared/Array";
@@ -2190,7 +2200,7 @@ index 7b8663bc52b78ba73f5bb7f08efc5c33dc089b72..15c5742e9f7ee640e9b68043c3c82e59
  export function resolveActiveThreadRun(projection: Pick<Projection, "runs">): Run | null {
    return projection.runs.findLast((run) => ACTIVE_RUN_STATUSES.has(run.status)) ?? null;
  }
-@@ -206,43 +213,117 @@ export function deriveThreadQueueWorkflowState(
+@@ -206,40 +213,80 @@ export function deriveThreadQueueWorkflowState(
        (turn) => turn.runAttemptId === activeRun.activeAttemptId && turn.status === "running",
      );
    const stopRequested = runStopRequested(projection, activeRun?.id) && !promoteSkipsCompaction;
@@ -2295,6 +2305,10 @@ index 7b8663bc52b78ba73f5bb7f08efc5c33dc089b72..15c5742e9f7ee640e9b68043c3c82e59
    };
  }
  
+@@ -260,6 +307,40 @@ export function queuedRunMoves(
+   ] as const;
+ }
+ 
 +/**
 + * The server rejects a steer into a run that a previous steer restarted, so steering a whole
 + * queue in a row only works when each message joins the running turn as it is.
@@ -2333,7 +2347,7 @@ index 7b8663bc52b78ba73f5bb7f08efc5c33dc089b72..15c5742e9f7ee640e9b68043c3c82e59
    readonly projectedItem: OrchestrationV2ProjectedTurnItem;
    readonly capabilities?: OrchestrationV2ProviderCapabilities | undefined;
 diff --git a/packages/contracts/src/keybindings.ts b/packages/contracts/src/keybindings.ts
-index 4bfc047af67d8d66dba840acb605e3de9078c573..ab4c7698d0d2568c407ef30a2e79f1996aa2faaf 100644
+index 25ef158d696500160e6f13dcc2ad0da94b0fd89c..f3ea623a4adc7754ef74d6e41e0afcba69416173 100644
 --- a/packages/contracts/src/keybindings.ts
 +++ b/packages/contracts/src/keybindings.ts
 @@ -38,6 +38,7 @@ const THREAD_KEYBINDING_COMMANDS = [
@@ -2345,10 +2359,10 @@ index 4bfc047af67d8d66dba840acb605e3de9078c573..ab4c7698d0d2568c407ef30a2e79f199
    "thread.next",
    "thread.copyReference",
 diff --git a/packages/contracts/src/orchestrationV2.ts b/packages/contracts/src/orchestrationV2.ts
-index 7278891f21420e1c33212d0d68c6c335df2cfe83..578ae4867d9812506c8e30a9eef0ef7e2a44ae16 100644
+index dca1d2a5df45d81bfdde42f57d5ec5a65bb07eda..2b14c37d7e8b061e995df76b199ddae9011cbd42 100644
 --- a/packages/contracts/src/orchestrationV2.ts
 +++ b/packages/contracts/src/orchestrationV2.ts
-@@ -4115,6 +4115,13 @@ export const OrchestrationV2Command = Schema.Union([
+@@ -3925,6 +3925,13 @@ export const OrchestrationV2Command = Schema.Union([
      // Replaces all attachments; absent preserves them for older clients editing text.
      attachments: Schema.optional(Schema.Array(ChatAttachment)),
    }),
@@ -2363,10 +2377,10 @@ index 7278891f21420e1c33212d0d68c6c335df2cfe83..578ae4867d9812506c8e30a9eef0ef7e
      type: Schema.Literal("runtime-request.respond"),
      commandId: CommandId,
 diff --git a/packages/contracts/src/server.ts b/packages/contracts/src/server.ts
-index 46a1f5039bd2b71c80223c44c7fd93f1d76d5deb..8b77e420e939ef1f9bc7e0f27a79f7e31a9ca501 100644
+index 4dd17d7066f745a2391ea5d1b335f6bbc282ff53..194bf66ba566718aa1451b84ade84c604091bfc2 100644
 --- a/packages/contracts/src/server.ts
 +++ b/packages/contracts/src/server.ts
-@@ -1122,6 +1122,7 @@ export const ServerConfig = Schema.Struct({
+@@ -1138,6 +1138,7 @@ export const ServerConfig = Schema.Struct({
    /** Server resolves skill labels from its provider catalog when `searchThread` omits `skills`. */
    threadFindServerSkills: Schema.optionalKey(Schema.Boolean),
    featureFlags: Schema.optionalKey(ServerFeatureFlags),
@@ -2375,10 +2389,10 @@ index 46a1f5039bd2b71c80223c44c7fd93f1d76d5deb..8b77e420e939ef1f9bc7e0f27a79f7e3
    secretProviderSettings: Schema.optionalKey(Schema.Boolean),
    /** Secret settings may point at a secret provider; older servers drop the reference. */
 diff --git a/packages/shared/package.json b/packages/shared/package.json
-index 55d3b96064a7131378f2b24fcceef877144fc769..d1982ad15320a2ffe893cc87bf6067bd77631195 100644
+index e7028d232f9272eab51f17a78bf567bab9f2bbcd..6966118315062d0922c16257b6fccc19718889ec 100644
 --- a/packages/shared/package.json
 +++ b/packages/shared/package.json
-@@ -372,6 +372,14 @@
+@@ -380,6 +380,14 @@
        "types": "./src/reviewCommentFormat.ts",
        "import": "./src/reviewCommentFormat.ts"
      },
@@ -2394,10 +2408,10 @@ index 55d3b96064a7131378f2b24fcceef877144fc769..d1982ad15320a2ffe893cc87bf6067bd
        "types": "./src/composerContextLegacy.ts",
        "import": "./src/composerContextLegacy.ts"
 diff --git a/packages/shared/src/model.ts b/packages/shared/src/model.ts
-index 421755fad6da2fbd052b207a6f242a4c5cd0959a..cd2f9956d432632e322a62e27db1d0f05293a2ce 100644
+index 42fb4bdf2dd75915b287f945182579b7779abd2a..f24652744e788f4d37a80f5e5994293a0f82bf0d 100644
 --- a/packages/shared/src/model.ts
 +++ b/packages/shared/src/model.ts
-@@ -576,6 +576,11 @@ export function resolvePromptInjectedEffort(
+@@ -627,6 +627,11 @@ export function resolvePromptInjectedEffort(
  // Command names allow any token without a second slash.
  const SLASH_COMMAND_PATTERN = /^\/[^\s/]+(?:\s|$)/u;
  

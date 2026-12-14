@@ -63,6 +63,8 @@ release-fork.yml: the macOS arm64 desktop job runs on macos-26, because upstream
 
 Fix-up: forkFeedPolicy.test.ts gains a row for upstream 548a61d711 (#42035, an update whose downloaded file was deleted downloads again before installing): with the fork feed intact, installPrepared downloads the deleted file again and installs it; with the feed redirected after the download, it is refused with the fork-only message before any second download, and nothing installs.
 
+Port to a53baa8e05: Keep every configured-feed admission and asynchronous recheck on upstream updater state; retain upstream non-downgrading startup recovery and user-owned Linux manual installs, with configured fork release links. DesktopStartupRecovery.test.ts: the configured-fork recovery release-link test body is indented by two spaces, as the formatter writes it. No update guard and no assertion changed.
+
 Files:
 .github:
 - .github/workflows/release-desktop.yml
@@ -130,13 +132,13 @@ Model/harness: GPT-6 / Codex; port to 965ddc1d6c: Claude Opus 5.5 / Claude Code.
 ---
  .github/workflows/release-desktop.yml         |   3 +
  .github/workflows/release-fork.yml            | 442 ++++++++++++++++++
- .../src/app/DesktopStartupRecovery.test.ts    |  52 ++-
- .../desktop/src/app/DesktopStartupRecovery.ts |  15 +-
+ .../src/app/DesktopStartupRecovery.test.ts    |  20 +-
+ .../desktop/src/app/DesktopStartupRecovery.ts |  13 +-
  .../src/electron/ElectronUpdater.test.ts      |  22 +
  apps/desktop/src/electron/ElectronUpdater.ts  |   7 +-
  .../src/updates/DesktopRemoteUpdates.test.ts  | 165 ++++++-
  .../src/updates/DesktopRemoteUpdates.ts       |  11 +
- apps/desktop/src/updates/DesktopUpdates.ts    |  92 +++-
+ apps/desktop/src/updates/DesktopUpdates.ts    | 117 ++++-
  .../src/updates/forkFeedPolicy.test.ts        | 240 ++++++++++
  .../src/updates/forkUpdateProvider.test.ts    | 128 +++++
  apps/desktop/src/updates/remoteUpdateFlow.ts  |   2 +-
@@ -160,7 +162,7 @@ Model/harness: GPT-6 / Codex; port to 965ddc1d6c: Claude Opus 5.5 / Claude Code.
  scripts/build-desktop-artifact.ts             |  15 +-
  scripts/verify-fork-update-feed.test.ts       |  37 ++
  scripts/verify-fork-update-feed.ts            |  36 ++
- 32 files changed, 1768 insertions(+), 70 deletions(-)
+ 32 files changed, 1748 insertions(+), 81 deletions(-)
  create mode 100644 .github/workflows/release-fork.yml
  create mode 100644 apps/desktop/src/updates/forkFeedPolicy.test.ts
  create mode 100644 apps/desktop/src/updates/forkUpdateProvider.test.ts
@@ -632,17 +634,17 @@ index 0000000000000000000000000000000000000000..d8f60129f500fc6bf6084a1a832f03f3
 +          fail_on_unmatched_files: true
 +          token: ${{ github.token }}
 diff --git a/apps/desktop/src/app/DesktopStartupRecovery.test.ts b/apps/desktop/src/app/DesktopStartupRecovery.test.ts
-index 08da4720d2715ca2749a5d873d90643352ced626..e03372d9ad88c996b53a94151fd10926a066bd2f 100644
+index 019d3a51454c971f6a5a7f31b8c5397d7c336c5c..83771c722d3c78e153d5e0834412808e23db146e 100644
 --- a/apps/desktop/src/app/DesktopStartupRecovery.test.ts
 +++ b/apps/desktop/src/app/DesktopStartupRecovery.test.ts
 @@ -1,5 +1,6 @@
  import type { DesktopUpdateState } from "@t3tools/contracts";
- import { describe, expect, it } from "@effect/vitest";
+ import { expect, it } from "@effect/vitest";
 +import { vi } from "vite-plus/test";
  import * as Deferred from "effect/Deferred";
  import * as Effect from "effect/Effect";
- import * as FileSystem from "effect/FileSystem";
-@@ -17,7 +18,11 @@ import * as ElectronWindow from "../electron/ElectronWindow.ts";
+ import * as Layer from "effect/Layer";
+@@ -16,7 +17,11 @@ import * as ElectronWindow from "../electron/ElectronWindow.ts";
  import * as DesktopUpdates from "../updates/DesktopUpdates.ts";
  
  import { createInitialDesktopUpdateState } from "../updates/updateMachine.ts";
@@ -655,60 +657,28 @@ index 08da4720d2715ca2749a5d873d90643352ced626..e03372d9ad88c996b53a94151fd10926
  
  const updateState = (patch: Partial<DesktopUpdateState>): DesktopUpdateState => ({
    ...createInitialDesktopUpdateState(
-@@ -45,6 +50,51 @@ describe("resolveStartupRecoveryOffer", () => {
-       version: "0.1.2",
-     });
-   });
-+
-+  it("does not offer an update that already failed to apply here", () => {
-+    expect(
-+      resolveStartupRecoveryOffer(
-+        updateState({
-+          status: "downloaded",
-+          downloadedVersion: "0.1.4",
-+          notAppliedVersion: "0.1.4",
-+        }),
-+        "0.1.2",
-+      ),
-+    ).toEqual({ _tag: "Reinstall", version: "0.1.2" });
-+  });
-+
-+  it("blames the managed policy unless a newer version can read it", () => {
-+    expect(
-+      resolveStartupRecoveryOffer(
-+        updateState({ status: "available", availableVersion: "0.1.4" }),
-+        "0.1.2",
-+        true,
-+      ),
-+    ).toEqual({ _tag: "Update", version: "0.1.4" });
-+    expect(
-+      resolveStartupRecoveryOffer(updateState({ status: "up-to-date" }), "0.1.2", true),
-+    ).toEqual({ _tag: "ManagedPolicy" });
-+  });
-+
-+  it("falls back to the releases page when this version never started", () => {
-+    expect(resolveStartupRecoveryOffer(updateState({ status: "disabled" }), "0.1.3")).toEqual({
-+      _tag: "Releases",
-+    });
-+    expect(resolveStartupRecoveryOffer(updateState({ status: "up-to-date" }), null)).toEqual({
-+      _tag: "Releases",
-+    });
-+    expect(startupRecoveryReleaseUrl()).toBe("https://github.com/pingdotgg/t3code/releases");
-+    vi.stubGlobal("__T3CODE_BUILD_RELEASE_REPOSITORY__", " Chomamateusz/T3Code ");
-+    try {
-+      expect(startupRecoveryReleaseUrl()).toBe("https://github.com/chomamateusz/t3code/releases");
-+      expect(startupRecoveryReleaseUrl("0.1.4-fork.1")).toBe(
-+        "https://github.com/chomamateusz/t3code/releases/tag/v0.1.4-fork.1",
-+      );
-+    } finally {
-+      vi.unstubAllGlobals();
-+    }
-+  });
+@@ -37,6 +42,19 @@ it("does not offer a downgrade after a startup failure", () => {
+   ).toEqual({ _tag: "Releases" });
  });
  
- it.effect.each([
++it("uses the configured fork for recovery release links", () => {
++  expect(startupRecoveryReleaseUrl()).toBe("https://github.com/pingdotgg/t3code/releases");
++  vi.stubGlobal("__T3CODE_BUILD_RELEASE_REPOSITORY__", " Chomamateusz/T3Code ");
++  try {
++    expect(startupRecoveryReleaseUrl()).toBe("https://github.com/chomamateusz/t3code/releases");
++    expect(startupRecoveryReleaseUrl("0.1.4-fork.1")).toBe(
++      "https://github.com/chomamateusz/t3code/releases/tag/v0.1.4-fork.1",
++    );
++  } finally {
++    vi.unstubAllGlobals();
++  }
++});
++
+ it.effect.each([false, true])("shows a refusal after a crash (started: %s)", (started) =>
+   Effect.scoped(
+     Effect.gen(function* () {
 diff --git a/apps/desktop/src/app/DesktopStartupRecovery.ts b/apps/desktop/src/app/DesktopStartupRecovery.ts
-index cfd2be6ecd56698af63651b6816771e6b3fe93d3..e295ec990c39b8d2ea4698f3d04a374cd482d9c0 100644
+index 4df840ff879f1a8f66c59d20d70cf30ecb72064e..8a561b3172b3ef532b44556d27807d5294fb14dd 100644
 --- a/apps/desktop/src/app/DesktopStartupRecovery.ts
 +++ b/apps/desktop/src/app/DesktopStartupRecovery.ts
 @@ -20,7 +20,16 @@ import * as DesktopEnvironment from "./DesktopEnvironment.ts";
@@ -726,17 +696,12 @@ index cfd2be6ecd56698af63651b6816771e6b3fe93d3..e295ec990c39b8d2ea4698f3d04a374c
 +  return `https://github.com/${repository}/releases${version === undefined ? "" : `/tag/v${version}`}`;
 +}
 +
- const LAST_STARTED_VERSION_FILE = "desktop-last-started-version";
  // Buttons are plain links to this host; will-navigate cancels them and runs the action.
  const ACTION_ORIGIN = "https://startup-recovery.invalid";
-@@ -241,11 +250,11 @@ export const listen: Effect.Effect<
-       }
-       case "reinstall":
-         if (current._tag === "Reinstall") {
--          yield* electronShell.openExternal(`${RELEASES_URL}/tag/v${current.version}`);
-+          yield* electronShell.openExternal(startupRecoveryReleaseUrl(current.version));
-         }
+ 
+@@ -228,7 +237,7 @@ export const listen: Effect.Effect<
          return;
+       }
        case "releases":
 -        yield* electronShell.openExternal(RELEASES_URL);
 +        yield* electronShell.openExternal(startupRecoveryReleaseUrl());
@@ -744,7 +709,7 @@ index cfd2be6ecd56698af63651b6816771e6b3fe93d3..e295ec990c39b8d2ea4698f3d04a374c
        case "copy": {
          const failure = yield* Ref.get(failureRef);
 diff --git a/apps/desktop/src/electron/ElectronUpdater.test.ts b/apps/desktop/src/electron/ElectronUpdater.test.ts
-index e47c741bf3bd8a660cf418d06f9c2551feece16f..ed6a2e0102b819d40834216cd2342b5ea28df1af 100644
+index 0910715895fb432489f92ed08122a381a971b91e..95a1e226a72e23d4f7ceee4d2fc0cf17a0c31171 100644
 --- a/apps/desktop/src/electron/ElectronUpdater.test.ts
 +++ b/apps/desktop/src/electron/ElectronUpdater.test.ts
 @@ -116,3 +116,25 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
@@ -774,7 +739,7 @@ index e47c741bf3bd8a660cf418d06f9c2551feece16f..ed6a2e0102b819d40834216cd2342b5e
 +  );
 +});
 diff --git a/apps/desktop/src/electron/ElectronUpdater.ts b/apps/desktop/src/electron/ElectronUpdater.ts
-index 008cdf4fbbb54aeb89cc2b18c817643b10e6b26c..4377ba259634a03ced6e9579f4f1b4043575eceb 100644
+index 09df75f8f0d6e87ab0a2a9bb9f8149ee9caf2dbd..9db0f931bf1178e5f50a810449db8a9f2935a9cd 100644
 --- a/apps/desktop/src/electron/ElectronUpdater.ts
 +++ b/apps/desktop/src/electron/ElectronUpdater.ts
 @@ -183,6 +183,7 @@ export type ElectronUpdaterError = typeof ElectronUpdaterError.Type;
@@ -785,7 +750,7 @@ index 008cdf4fbbb54aeb89cc2b18c817643b10e6b26c..4377ba259634a03ced6e9579f4f1b404
      readonly setFeedURL: (options: ElectronUpdaterFeedUrl) => Effect.Effect<void>;
      readonly setAutoDownload: (value: boolean) => Effect.Effect<void>;
      readonly setAutoInstallOnAppQuit: (value: boolean) => Effect.Effect<void>;
-@@ -205,11 +206,15 @@ export class ElectronUpdater extends Context.Service<
+@@ -207,11 +208,15 @@ export class ElectronUpdater extends Context.Service<
    }
  >()("@t3tools/desktop/electron/ElectronUpdater") {}
  
@@ -1040,10 +1005,10 @@ index 816e4db971ca51f95337ee5715e8740c73139b3e..d07b2da841712c09f19cae191d4f2fff
              yield* publishReport(state, { outcome: "up-to-date" }, request.requestId);
              return;
 diff --git a/apps/desktop/src/updates/DesktopUpdates.ts b/apps/desktop/src/updates/DesktopUpdates.ts
-index 5482c2bbaccc6000ce88f0a4b8462911ae14917b..2c4967318b4bf13389790f439eda64343fc935eb 100644
+index 54a7b877c96b0e850e367c1fb06f014fc26d2f5e..e5465a4b31ef4dabff3f1791c1cebbbebdbb82b4 100644
 --- a/apps/desktop/src/updates/DesktopUpdates.ts
 +++ b/apps/desktop/src/updates/DesktopUpdates.ts
-@@ -293,9 +293,21 @@ export function describeUpdateErrorCause(cause: unknown): string {
+@@ -303,9 +303,21 @@ export function describeUpdateErrorCause(cause: unknown): string {
    }
  }
  
@@ -1066,7 +1031,7 @@ index 5482c2bbaccc6000ce88f0a4b8462911ae14917b..2c4967318b4bf13389790f439eda6434
      const match = line.match(/^(\w+):\s*(.+)$/);
      if (match?.[1] && match[2]) {
        entries[match[1]] = match[2].trim();
-@@ -403,6 +415,32 @@ export const make = Effect.gen(function* () {
+@@ -420,6 +432,32 @@ export const make = Effect.gen(function* () {
    // Any user can set the mock flag, so it never replaces an administrator's update source.
    const mockUpdates = config.mockUpdates && policy.message === null;
  
@@ -1096,22 +1061,43 @@ index 5482c2bbaccc6000ce88f0a4b8462911ae14917b..2c4967318b4bf13389790f439eda6434
 +    (!("host" in feed) || feed.host === "github.com") &&
 +    (!("protocol" in feed) || feed.protocol === "https");
 +
-   const appUpdateYmlConfigRef = yield* Ref.make<Option.Option<AppUpdateYmlConfig>>(Option.none());
    const activeUpdateActionRef = yield* Ref.make<Option.Option<UpdateAction>>(Option.none());
    const installRunningBackendsRef = yield* Ref.make<
-@@ -466,7 +504,7 @@ export const make = Effect.gen(function* () {
-     Effect.flatMap(
-       Option.match({
-         onNone: () => Effect.succeed(Option.none<AppUpdateYmlConfig>()),
--        onSome: parseAppUpdateYml,
-+        onSome: (raw) => parseAppUpdateYml(raw, allowedUpdateRepository !== ""),
+     ReadonlyArray<DesktopBackendPool.DesktopBackendInstance>
+@@ -467,17 +505,17 @@ export const make = Effect.gen(function* () {
        }),
-     ),
-   );
-@@ -489,7 +527,32 @@ export const make = Effect.gen(function* () {
-     ),
-   );
+     );
  
+-  const appUpdateYmlConfig = yield* fileSystem
+-    .readFileString(environment.appUpdateYmlPath, "utf-8")
+-    .pipe(
+-      Effect.option,
+-      Effect.flatMap(
+-        Option.match({
+-          onNone: () => Effect.succeed(Option.none<AppUpdateYmlConfig>()),
+-          onSome: parseAppUpdateYml,
+-        }),
+-      ),
+-    );
++  const readAppUpdateYml = fileSystem.readFileString(environment.appUpdateYmlPath, "utf-8").pipe(
++    Effect.option,
++    Effect.flatMap(
++      Option.match({
++        onNone: () => Effect.succeed(Option.none<AppUpdateYmlConfig>()),
++        onSome: (raw) => parseAppUpdateYml(raw, allowedUpdateRepository !== ""),
++      }),
++    ),
++  );
++
++  const appUpdateYmlConfig = yield* readAppUpdateYml;
+ 
+   // electron-updater uses this marker to install .deb updates with dpkg.
+   const isDebPackage =
+@@ -511,7 +549,33 @@ export const make = Effect.gen(function* () {
+       Effect.orElseSucceed(() => false),
+     ));
+ 
+-  const resolveDisabledReason = Effect.sync(() => {
 +  const feedRefusalReason = Effect.gen(function* () {
 +    if (!allowedUpdateRepository) return Option.none<string>();
 +    const packagedFeed = Option.getOrUndefined(yield* readAppUpdateYml);
@@ -1135,13 +1121,23 @@ index 5482c2bbaccc6000ce88f0a4b8462911ae14917b..2c4967318b4bf13389790f439eda6434
 +    return true;
 +  });
 +
-   const resolveDisabledReason = Effect.gen(function* () {
++  const resolveDisabledReason = Effect.gen(function* () {
 +    const refusal = yield* feedRefusalReason;
 +    if (Option.isSome(refusal)) return refusal;
-     const hasFeedConfig = yield* hasUpdateFeedConfig;
++    const currentFeed = yield* readAppUpdateYml;
      return Option.fromNullishOr(
        getAutoUpdateDisabledReason({
-@@ -581,6 +644,7 @@ export const make = Effect.gen(function* () {
+         policy,
+@@ -523,7 +587,7 @@ export const make = Effect.gen(function* () {
+         manualInstall,
+         disabledByEnv: config.disableAutoUpdate,
+         hasUpdateFeedConfig:
+-          Option.isSome(appUpdateYmlConfig) || mockUpdates || policy.feedUrl !== undefined,
++          Option.isSome(currentFeed) || mockUpdates || policy.feedUrl !== undefined,
+       }),
+     );
+   });
+@@ -617,6 +681,7 @@ export const make = Effect.gen(function* () {
      channel: DesktopUpdateChannel,
    ) {
      yield* Effect.annotateCurrentSpan({ channel });
@@ -1149,7 +1145,7 @@ index 5482c2bbaccc6000ce88f0a4b8462911ae14917b..2c4967318b4bf13389790f439eda6434
      const allowsPrerelease = channel === "nightly";
      yield* electronUpdater.setChannel(channel);
      yield* electronUpdater.setAllowPrerelease(allowsPrerelease);
-@@ -614,6 +678,7 @@ export const make = Effect.gen(function* () {
+@@ -652,6 +717,7 @@ export const make = Effect.gen(function* () {
      yield* Effect.annotateCurrentSpan({ reason });
      if (yield* Ref.get(desktopState.quitting)) return false;
      if (!(yield* Ref.get(updaterConfiguredRef))) return false;
@@ -1157,7 +1153,7 @@ index 5482c2bbaccc6000ce88f0a4b8462911ae14917b..2c4967318b4bf13389790f439eda6434
  
      const state = yield* Ref.get(updateStateRef);
      // A configured updater is disabled only by a channel the managed policy blocks.
-@@ -682,6 +747,7 @@ export const make = Effect.gen(function* () {
+@@ -720,6 +786,7 @@ export const make = Effect.gen(function* () {
      refresh: boolean,
      minimumVersion?: string,
    ) {
@@ -1165,7 +1161,7 @@ index 5482c2bbaccc6000ce88f0a4b8462911ae14917b..2c4967318b4bf13389790f439eda6434
      const admission = yield* Effect.scoped(
        admitAfterCheck(
          Effect.gen(function* () {
-@@ -748,6 +814,7 @@ export const make = Effect.gen(function* () {
+@@ -790,6 +857,7 @@ export const make = Effect.gen(function* () {
          isArm64HostRunningIntelBuild(environment.runtimeInfo),
        );
        yield* logUpdaterInfo("downloading update");
@@ -1173,7 +1169,7 @@ index 5482c2bbaccc6000ce88f0a4b8462911ae14917b..2c4967318b4bf13389790f439eda6434
        yield* electronUpdater.downloadUpdate;
        return { accepted: true, completed: true };
      }).pipe(
-@@ -934,6 +1001,7 @@ export const make = Effect.gen(function* () {
+@@ -999,6 +1067,7 @@ export const make = Effect.gen(function* () {
    const installDownloadedUpdate = (expectedVersion?: string) =>
      Effect.scoped(
        Effect.gen(function* () {
@@ -1181,7 +1177,7 @@ index 5482c2bbaccc6000ce88f0a4b8462911ae14917b..2c4967318b4bf13389790f439eda6434
          const admission = yield* admitAfterCheck(
            Effect.gen(function* () {
              const state = yield* Ref.get(updateStateRef);
-@@ -967,6 +1035,10 @@ export const make = Effect.gen(function* () {
+@@ -1033,6 +1102,10 @@ export const make = Effect.gen(function* () {
            return { accepted: false, completed: false, failed: false };
          }
  
@@ -1192,7 +1188,7 @@ index 5482c2bbaccc6000ce88f0a4b8462911ae14917b..2c4967318b4bf13389790f439eda6434
          yield* Ref.set(desktopState.quitting, true);
          yield* Ref.set(installRunningBackendsRef, []);
  
-@@ -994,6 +1066,12 @@ export const make = Effect.gen(function* () {
+@@ -1060,6 +1133,12 @@ export const make = Effect.gen(function* () {
              ],
              { concurrency: "unbounded" },
            );
@@ -1205,8 +1201,8 @@ index 5482c2bbaccc6000ce88f0a4b8462911ae14917b..2c4967318b4bf13389790f439eda6434
            yield* electronUpdater.quitAndInstall({
              isSilent: true,
              isForceRunAfter: true,
-@@ -1391,7 +1469,7 @@ export const make = Effect.gen(function* () {
-         });
+@@ -1474,7 +1553,7 @@ export const make = Effect.gen(function* () {
+         }
        }
  
 -      if (mockUpdates) {
@@ -1214,10 +1210,10 @@ index 5482c2bbaccc6000ce88f0a4b8462911ae14917b..2c4967318b4bf13389790f439eda6434
          yield* electronUpdater.setFeedURL({
            provider: "generic",
            url: `http://localhost:${config.mockUpdateServerPort}`,
-@@ -1408,10 +1486,11 @@ export const make = Effect.gen(function* () {
-       const disabledReason = yield* resolveDisabledReason;
-       // A blocked nightly channel still lets the user switch back to stable, so it stays updatable.
-       yield* Ref.set(desktopState.canInstallUpdates, Option.isNone(disabledReason));
+@@ -1494,10 +1573,11 @@ export const make = Effect.gen(function* () {
+         desktopState.canInstallUpdates,
+         !manualInstall && Option.isNone(disabledReason),
+       );
 +      const channel = allowedUpdateRepository ? "latest" : settings.updateChannel;
        yield* setState(
          yield* baseUpdateState(
@@ -1228,7 +1224,7 @@ index 5482c2bbaccc6000ce88f0a4b8462911ae14917b..2c4967318b4bf13389790f439eda6434
          ),
        );
        if (Option.isSome(disabledReason)) {
-@@ -1461,6 +1540,9 @@ export const make = Effect.gen(function* () {
+@@ -1558,6 +1638,9 @@ export const make = Effect.gen(function* () {
        nextChannel: DesktopUpdateChannel,
        options?: { readonly minimumVersion?: string | undefined },
      ) {
@@ -1632,10 +1628,10 @@ index 09e6d08786151ef84eacdb16000c7e9af10e6b2f..c1d7d04460b1fac51832eccd24aea5e4
    }
    // Reinstalling a failed version disrupts threads without updating; retries require the local user.
 diff --git a/apps/desktop/src/updates/updatesTestHarness.ts b/apps/desktop/src/updates/updatesTestHarness.ts
-index ea83f4832d9f28388d8184515490e1d791b68892..987337a4a46d133beb6d23b51af657a761007561 100644
+index 76f60cdb0a3e84471089260d403a22a6fe4c0185..225e7dde49afe758d38b2f38db8098e833b6752b 100644
 --- a/apps/desktop/src/updates/updatesTestHarness.ts
 +++ b/apps/desktop/src/updates/updatesTestHarness.ts
-@@ -22,6 +22,8 @@ import * as DesktopUpdates from "./DesktopUpdates.ts";
+@@ -23,6 +23,8 @@ import * as DesktopUpdates from "./DesktopUpdates.ts";
  export const flushCallbacks = Effect.yieldNow;
  
  export interface UpdatesHarnessOptions {
@@ -1644,7 +1640,7 @@ index ea83f4832d9f28388d8184515490e1d791b68892..987337a4a46d133beb6d23b51af657a7
    readonly checkForUpdates?: Effect.Effect<
      void,
      ElectronUpdater.ElectronUpdaterCheckForUpdatesError
-@@ -54,6 +56,8 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
+@@ -56,6 +58,8 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
    let allowDowngrade = false;
    const checkAllowedDowngrade: boolean[] = [];
    let fullChangelog = false;
@@ -1653,7 +1649,7 @@ index ea83f4832d9f28388d8184515490e1d791b68892..987337a4a46d133beb6d23b51af657a7
    const feedUrls: ElectronUpdater.ElectronUpdaterFeedUrl[] = [];
    const listeners = new Map<string, Set<(...args: readonly unknown[]) => void>>();
    const sentStates: DesktopUpdateState[] = [];
-@@ -77,14 +81,22 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
+@@ -79,14 +83,22 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
    };
  
    const layerUpdater = Layer.succeed(ElectronUpdater.ElectronUpdater, {
@@ -1678,9 +1674,9 @@ index ea83f4832d9f28388d8184515490e1d791b68892..987337a4a46d133beb6d23b51af657a7
      allowDowngrade: Effect.sync(() => allowDowngrade),
      setAllowDowngrade: (value) =>
        Effect.sync(() => {
-@@ -262,6 +274,12 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
-     path.endsWith(DesktopUpdates.DESKTOP_UPDATE_INSTALL_RECORD_FILE);
-   const layerFileSystem = FileSystem.layerNoop({
+@@ -279,6 +291,12 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
+             }),
+           ),
      readFileString: (path) => {
 +      if (path === "/repo/package.json")
 +        return Effect.succeed(
@@ -1691,7 +1687,7 @@ index ea83f4832d9f28388d8184515490e1d791b68892..987337a4a46d133beb6d23b51af657a7
        const installRecord = isInstallRecord(path)
          ? (installRecords.get(path) ?? previousInstallRecord)
          : undefined;
-@@ -341,6 +359,8 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
+@@ -359,6 +377,8 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
      fullChangelog: () => fullChangelog,
      /** Whether each feed check could offer an older release, and the flag now. */
      checkAllowedDowngrade,
@@ -1737,7 +1733,7 @@ index 0000000000000000000000000000000000000000..a487da04636c707c54cf9c41f54f698b
 +  },
 +);
 diff --git a/apps/desktop/vite.config.ts b/apps/desktop/vite.config.ts
-index b02e75b41608b03304f1f687d7575f50762c2722..7068059b5488a66454da1302492b01b2223d49f0 100644
+index 30b77b4087ed88bd550a94e479c2f7d32073d662..411ade6fe813ec09baf6a96ff6009bf75c33cf12 100644
 --- a/apps/desktop/vite.config.ts
 +++ b/apps/desktop/vite.config.ts
 @@ -30,6 +30,11 @@ const connectConfig: DesktopBridge["connectConfig"] =
@@ -1753,7 +1749,7 @@ index b02e75b41608b03304f1f687d7575f50762c2722..7068059b5488a66454da1302492b01b2
    __T3CODE_BUILD_CONNECT_CONFIG__: JSON.stringify(connectConfig),
  };
 diff --git a/apps/web/src/bundledDev.test.ts b/apps/web/src/bundledDev.test.ts
-index 5517910d754db6b7bc05905f7343feb5bbfc3be3..30b91bf0d489aad68cd7924f7148ef0b70e34ee9 100644
+index 51e0ce030150719fd4173f1ceb9fc6f54d403068..bf36c50ccab5711b3955168659e944464950e924 100644
 --- a/apps/web/src/bundledDev.test.ts
 +++ b/apps/web/src/bundledDev.test.ts
 @@ -31,6 +31,7 @@ it("initializes React refresh before a shared UI chunk runs in bundled dev", asy
@@ -1881,7 +1877,7 @@ index d30378a600032614796f0ea6909638c110851c49..629578becbff5941941b2f9898d01efd
 +  });
  });
 diff --git a/apps/web/src/components/desktopUpdate.logic.ts b/apps/web/src/components/desktopUpdate.logic.ts
-index 2b1a22fdd78e2effb4e9636e1610e9c00a9fd52f..95e7e86ef91b14c4233fc8b31dfa24e71ef0b146 100644
+index fedbf040316c9a151c1392fe242cf010e588f82a..e7ca0974d42a7d11fb5cbc5f1f5c7921e83a9c6a 100644
 --- a/apps/web/src/components/desktopUpdate.logic.ts
 +++ b/apps/web/src/components/desktopUpdate.logic.ts
 @@ -10,50 +10,23 @@ import { msg } from "gt-react";
@@ -1954,7 +1950,7 @@ index 2b1a22fdd78e2effb4e9636e1610e9c00a9fd52f..95e7e86ef91b14c4233fc8b31dfa24e7
  }
  
  export function getArm64IntelBuildWarningDescription(
-@@ -115,6 +91,9 @@ export function getDesktopUpdateButtonTooltip(
+@@ -119,6 +95,9 @@ export function getDesktopUpdateButtonTooltip(
    state: DesktopUpdateState,
    resolve: MessageResolver = m,
  ): string {
@@ -1964,7 +1960,7 @@ index 2b1a22fdd78e2effb4e9636e1610e9c00a9fd52f..95e7e86ef91b14c4233fc8b31dfa24e7
    if (
      state.notAppliedVersion !== undefined &&
      (state.status === "available" || state.status === "downloaded") &&
-@@ -219,7 +198,8 @@ Any running tasks will be interrupted. Make sure you're ready before continuing.
+@@ -228,7 +207,8 @@ Any running tasks will be interrupted. Make sure you're ready before continuing.
  }
  
  export function getDesktopUpdateActionError(result: DesktopUpdateActionResult): string | null {
@@ -2049,10 +2045,10 @@ index b3b366e00d1ec79aa3fd16acf02d48c1c7c47139..b9786f23069c0a64543b714262a62687
    const found = local.downloadedVersion ?? local.availableVersion;
    if (
 diff --git a/apps/web/src/components/sidebar/SidebarUpdatePill.tsx b/apps/web/src/components/sidebar/SidebarUpdatePill.tsx
-index 2c410b6a15b30de4a609f0c6f2ed2ec869f15881..36f99f441011e093d21f0528834642aabd98b7bd 100644
+index 401bfb253de3c66e086208046acc5e4c14b9daf9..02e047b27e70375af830c885362182e584ec780d 100644
 --- a/apps/web/src/components/sidebar/SidebarUpdatePill.tsx
 +++ b/apps/web/src/components/sidebar/SidebarUpdatePill.tsx
-@@ -178,16 +178,16 @@ export async function installLocalUpdate(
+@@ -191,16 +191,16 @@ export async function installLocalUpdate(
  ): Promise<boolean> {
    try {
      const result = await installDesktopUpdate(bridge, expectedVersion);
@@ -2422,10 +2418,10 @@ index 869702f2ea6ba958560ea7a581c6eef981ff4237..4362b77328809070d05b6051803104bb
  }
  
 diff --git a/apps/web/vite.config.ts b/apps/web/vite.config.ts
-index 2756fd89f65b03f27455df0f8a5aaff0bafb1c81..76c5bd2f37b43592420c542bb7ad3505a42a184a 100644
+index 4ebff8349d55160ef31c4be31be07416fc7ef147..f644da2db61cd5d6c2c345720ca6d884367cf010 100644
 --- a/apps/web/vite.config.ts
 +++ b/apps/web/vite.config.ts
-@@ -454,6 +454,11 @@ export default defineConfig(({ command, mode }) => {
+@@ -448,6 +448,11 @@ export default defineConfig(({ command, mode }) => {
        ],
      },
      define: {
@@ -2438,10 +2434,10 @@ index 2756fd89f65b03f27455df0f8a5aaff0bafb1c81..76c5bd2f37b43592420c542bb7ad3505
        // Override .env URLs with empty values in single-origin dev so clients use window.location.origin.
        "import.meta.env.VITE_HTTP_URL": JSON.stringify(configuredHttpUrl ?? ""),
 diff --git a/scripts/build-desktop-artifact.test.ts b/scripts/build-desktop-artifact.test.ts
-index 23e4a5ad74be57a8c4eb5902b19a6e39ca6e6d84..ada6116db1bbe377bd1f2a2d91e7e8352155f935 100644
+index 54b3d4ea1d7229d3b033e6f241f1333f7d76c546..653b6ea89746c2e05cfc7934a28e04f0c901a949 100644
 --- a/scripts/build-desktop-artifact.test.ts
 +++ b/scripts/build-desktop-artifact.test.ts
-@@ -1060,3 +1060,67 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
+@@ -1138,3 +1138,67 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
      ),
    );
  });
@@ -2510,10 +2506,10 @@ index 23e4a5ad74be57a8c4eb5902b19a6e39ca6e6d84..ada6116db1bbe377bd1f2a2d91e7e835
 +  }).pipe(Effect.provide(NodeServices.layer)),
 +);
 diff --git a/scripts/build-desktop-artifact.ts b/scripts/build-desktop-artifact.ts
-index be76b1fab3b858266b6a9c4ae00d619e24582afa..a2b42a228a75843542c132b2108ca2b5f78bbeca 100644
+index 4c370d26c59e85f39360096f0a6ddacb0559aa73..4bba79ef5e3e457463c640c6a7710ac8033f3bf5 100644
 --- a/scripts/build-desktop-artifact.ts
 +++ b/scripts/build-desktop-artifact.ts
-@@ -2737,6 +2737,13 @@ export function resolveDesktopRuntimeDependencies(
+@@ -2813,6 +2813,13 @@ export function resolveDesktopRuntimeDependencies(
    );
  }
  
@@ -2527,7 +2523,7 @@ index be76b1fab3b858266b6a9c4ae00d619e24582afa..a2b42a228a75843542c132b2108ca2b5
  export const resolveGitHubPublishConfig = Effect.fn("resolveGitHubPublishConfig")(function* (
    updateChannel: "latest" | "nightly",
  ) {
-@@ -2748,7 +2755,9 @@ export const resolveGitHubPublishConfig = Effect.fn("resolveGitHubPublishConfig"
+@@ -2824,7 +2831,9 @@ export const resolveGitHubPublishConfig = Effect.fn("resolveGitHubPublishConfig"
      Option.getOrUndefined(env.updateRepository)?.trim() ||
      Option.getOrUndefined(env.githubRepository)?.trim() ||
      ""
@@ -2538,7 +2534,7 @@ index be76b1fab3b858266b6a9c4ae00d619e24582afa..a2b42a228a75843542c132b2108ca2b5
    if (!rawRepo) return undefined;
  
    const [owner, repo, ...rest] = rawRepo.split("/");
-@@ -2873,6 +2882,10 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
+@@ -2949,6 +2958,10 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
        ...(platform === "win" && wslRuntimeBundled ? WSL_RUNTIME_EXTRA_RESOURCES : []),
      ],
    };

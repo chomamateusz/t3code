@@ -21,6 +21,8 @@ Behaviours:
 
 It also reorders pinned cards above the folders in grouped mode: a pinned card moves among the pinned cards the way a folder card moves within its folder, through the unchanged reorder-pinned plan, writes and failure toast of an ungrouped pinned reorder; there is still no pin or unpin by drag. The list item names its reorder group dragGroup (a folder card's project key, or SIDEBAR_PINNED_DRAG_GROUP for grouped pinned rows); the ungrouped list sets none.
 
+Port to a53baa8e05: Keep upstream carried-group scroll bounds, collapsed-group layout keys and pin-on-reorder semantics while restricting grouped-card drops and validating their write set. Sidebar.tsx: the drop's pinThread call and a closing parenthesis are written in the formatter's layout. No behaviour change.
+
 Files:
 apps/web:
 - apps/web/src/components/Sidebar.browser.test.tsx
@@ -58,20 +60,20 @@ Port to e8a36e838a: upstream #51000 (60e30d5237, thread groups) added group head
 - Sidebar.logic.test.ts keeps upstream's thread-group cases after this commit's cases.
 ---
  .../src/components/Sidebar.browser.test.tsx   |  27 ++-
- apps/web/src/components/Sidebar.drag.test.ts  | 202 ++++++++++++++++
+ apps/web/src/components/Sidebar.drag.test.ts  | 201 ++++++++++++++++
  apps/web/src/components/Sidebar.drag.ts       |  49 +++-
  apps/web/src/components/Sidebar.logic.test.ts | 217 ++++++++++++++++++
  apps/web/src/components/Sidebar.logic.ts      |  64 ++++++
- apps/web/src/components/Sidebar.tsx           |  90 +++++---
+ apps/web/src/components/Sidebar.tsx           |  99 ++++----
  .../components/sidebar/SidebarThreadRow.tsx   |   2 +
  docs/user/thread-sidebar.md                   |   2 +-
- 8 files changed, 608 insertions(+), 45 deletions(-)
+ 8 files changed, 610 insertions(+), 51 deletions(-)
 
 diff --git a/apps/web/src/components/Sidebar.browser.test.tsx b/apps/web/src/components/Sidebar.browser.test.tsx
-index 45031da6f6a8f65e520b047f46f8bd47ce333110..f68f36860c89553219fe614326b4aea9d4312e30 100644
+index 1217e80f5757150c547b2c33f49342c36ac6986f..1cf79c5a0ec1f8c84d0777a192f83e53439b770e 100644
 --- a/apps/web/src/components/Sidebar.browser.test.tsx
 +++ b/apps/web/src/components/Sidebar.browser.test.tsx
-@@ -1105,16 +1105,26 @@ describe("grouped sidebar", () => {
+@@ -1439,16 +1439,26 @@ describe("grouped sidebar", () => {
      );
      vi.mocked(useProjects).mockReturnValue(projects);
      vi.mocked(readProjects).mockReturnValue(projects);
@@ -101,7 +103,7 @@ index 45031da6f6a8f65e520b047f46f8bd47ce333110..f68f36860c89553219fe614326b4aea9
      vi.mocked(useHandleNewThread).mockReturnValue({
        activeDraftThread: null,
        activeThread: null,
-@@ -1132,13 +1142,18 @@ describe("grouped sidebar", () => {
+@@ -1466,13 +1476,18 @@ describe("grouped sidebar", () => {
      const alpha = screen.getByRole("button", { name: /^alpha/ });
      const beta = screen.getByRole("button", { name: /^beta/ });
  
@@ -124,10 +126,10 @@ index 45031da6f6a8f65e520b047f46f8bd47ce333110..f68f36860c89553219fe614326b4aea9
          card.closest("li")?.previousElementSibling?.matches("[data-testid=sidebar-project-folder]"),
        ).toBe(true);
 diff --git a/apps/web/src/components/Sidebar.drag.test.ts b/apps/web/src/components/Sidebar.drag.test.ts
-index 6927ed11e1a2425fa5b29fc0036c0fb72608d955..63f39108fc53f0b4629836fc87c57db3deb4f562 100644
+index 7ec30c3463747432704d6678487111ba4d6a84a2..f8e50511976294fd7e67d883f2c227f4929e8715 100644
 --- a/apps/web/src/components/Sidebar.drag.test.ts
 +++ b/apps/web/src/components/Sidebar.drag.test.ts
-@@ -8,6 +8,8 @@ import {
+@@ -9,6 +9,8 @@ import {
  } from "./Sidebar.drag";
  import {
    resolveSidebarDropTarget,
@@ -136,7 +138,7 @@ index 6927ed11e1a2425fa5b29fc0036c0fb72608d955..63f39108fc53f0b4629836fc87c57db3
    sidebarListItemId,
    sidebarMarkerId,
    type SidebarListItem,
-@@ -251,6 +253,100 @@ describe("sidebar collision detection", () => {
+@@ -252,6 +254,100 @@ describe("sidebar collision detection", () => {
        expect(at(317)).toBe("pinned");
      },
    );
@@ -237,10 +239,10 @@ index 6927ed11e1a2425fa5b29fc0036c0fb72608d955..63f39108fc53f0b4629836fc87c57db3
  });
  
  describe("sidebar drag projection", () => {
-@@ -368,6 +464,112 @@ describe("sidebar drag projection", () => {
+@@ -420,6 +516,111 @@ describe("sidebar drag projection", () => {
+       }
      },
    );
- 
 +  it("removes the snoozed header when its last row leaves", () => {
 +    const items = [
 +      pinnedHeader,
@@ -346,12 +348,11 @@ index 6927ed11e1a2425fa5b29fc0036c0fb72608d955..63f39108fc53f0b4629836fc87c57db3
 +      expect(peerOffsets("q", over)).toEqual(unmoved("q"));
 +    }
 +  });
-+
+ 
    it("updates the projection when the target or measured geometry changes", () => {
      const strategy = createSidebarSortingStrategy({
-       items: pinned,
 diff --git a/apps/web/src/components/Sidebar.drag.ts b/apps/web/src/components/Sidebar.drag.ts
-index 482b25846391d3b5e53beb1fdd999e5479170ebe..557d245495e48752b76f145e0f5aeec02b8124bb 100644
+index 0235b717ca442b52166b80bdd456a751d3644ac2..1cbf36610e9d57a45f7a45aece9a899ac3c4a3af 100644
 --- a/apps/web/src/components/Sidebar.drag.ts
 +++ b/apps/web/src/components/Sidebar.drag.ts
 @@ -1,5 +1,5 @@
@@ -361,8 +362,8 @@ index 482b25846391d3b5e53beb1fdd999e5479170ebe..557d245495e48752b76f145e0f5aeec0
  import {
    resolveSidebarDropTarget,
    sidebarListItemId,
-@@ -80,6 +80,28 @@ export function restrictBelowSidebarLabel(
-   return transform.y < minimumY ? { ...transform, y: minimumY } : transform;
+@@ -102,6 +102,28 @@ export function restrictCarriedRowsToScrollContent(
+   return transform.y > maximumY ? { ...transform, y: maximumY } : transform;
  }
  
 +function groupCardKeys(items: readonly SidebarListItem[], group: string) {
@@ -390,7 +391,7 @@ index 482b25846391d3b5e53beb1fdd999e5479170ebe..557d245495e48752b76f145e0f5aeec0
  export function createSidebarCollisionDetection(
    isValidTarget: (id: string) => boolean,
    options: {
-@@ -101,6 +123,13 @@ export function createSidebarCollisionDetection(
+@@ -123,6 +145,13 @@ export function createSidebarCollisionDetection(
      const source = items?.find(
        (item): item is Row => item.kind !== "marker" && item.key === active.id,
      );
@@ -404,7 +405,7 @@ index 482b25846391d3b5e53beb1fdd999e5479170ebe..557d245495e48752b76f145e0f5aeec0
      const boundary = args.droppableContainers
        .find((container) => container.id === dividerId)
        ?.node.current?.querySelector(".sidebar-drag-boundary-label")
-@@ -113,7 +142,14 @@ export function createSidebarCollisionDetection(
+@@ -135,7 +164,14 @@ export function createSidebarCollisionDetection(
      };
      if (items && source?.kind === "group")
        return [{ id: groupDragOver(items, source, args, valid) }];
@@ -420,7 +421,7 @@ index 482b25846391d3b5e53beb1fdd999e5479170ebe..557d245495e48752b76f145e0f5aeec0
        section ??= source.section === "pinned" ? "pinned" : "active";
        // Scroll moves the pointer through the list too. Opening a gap moves only the label.
        const top = rects.get(sidebarMarkerId("pinned-header"))?.top ?? 0;
-@@ -148,7 +184,7 @@ export function createSidebarCollisionDetection(
+@@ -170,7 +206,7 @@ export function createSidebarCollisionDetection(
          }
        }
      }
@@ -429,7 +430,7 @@ index 482b25846391d3b5e53beb1fdd999e5479170ebe..557d245495e48752b76f145e0f5aeec0
      if (nearest === undefined) return [];
      if (nearest === active.id) return [{ id: nearest }];
      return [{ id: valid(String(nearest)) ? nearest : active.id }];
-@@ -340,6 +376,13 @@ export function createSidebarSortingStrategy(input: {
+@@ -366,6 +402,13 @@ export function createSidebarSortingStrategy(input: {
    }
  
    return (args) => {
@@ -444,7 +445,7 @@ index 482b25846391d3b5e53beb1fdd999e5479170ebe..557d245495e48752b76f145e0f5aeec0
        previous?.rects !== args.rects ||
        previous.activeIndex !== args.activeIndex ||
 diff --git a/apps/web/src/components/Sidebar.logic.test.ts b/apps/web/src/components/Sidebar.logic.test.ts
-index 263601b102b83b28b88a9e24d66c95752e448685..ef6946ee0c39a36d2fb9c0f8472e92e5c60cf3a6 100644
+index 35c27be0fa7f60ed22fcb88a7f9a53f9492d8cc4..a136f65327c97b14967d31c3d529f0c68391ef77 100644
 --- a/apps/web/src/components/Sidebar.logic.test.ts
 +++ b/apps/web/src/components/Sidebar.logic.test.ts
 @@ -30,6 +30,9 @@ import {
@@ -457,7 +458,7 @@ index 263601b102b83b28b88a9e24d66c95752e448685..ef6946ee0c39a36d2fb9c0f8472e92e5
    sidebarMarkerId,
    planSidebarGroupMove,
    planSidebarThreadDrop,
-@@ -616,6 +619,220 @@ describe("Working shelf (beta)", () => {
+@@ -620,6 +623,220 @@ describe("Working shelf (beta)", () => {
        expect(resolveSidebarDropVerb("active", "working")).toBeNull();
      });
  
@@ -679,7 +680,7 @@ index 263601b102b83b28b88a9e24d66c95752e448685..ef6946ee0c39a36d2fb9c0f8472e92e5
        const member = (key: string, group: string, hidden = false): SidebarListItem => ({
          kind: "thread",
 diff --git a/apps/web/src/components/Sidebar.logic.ts b/apps/web/src/components/Sidebar.logic.ts
-index 7259e5aac1b92954cf63678cdcf77c182f50dc69..c04ba28708960580e894dc47c9d1748147f5c538 100644
+index 177912b0d09346ebdb81bd30e14af13f67109ee0..ca287471ecd2a6c1571bec8932dbeaac4d217ff8 100644
 --- a/apps/web/src/components/Sidebar.logic.ts
 +++ b/apps/web/src/components/Sidebar.logic.ts
 @@ -239,6 +239,8 @@ export type SidebarListItem =
@@ -691,7 +692,7 @@ index 7259e5aac1b92954cf63678cdcf77c182f50dc69..c04ba28708960580e894dc47c9d17481
      }
    | {
        /** A thread group's heading. Its members follow it. */
-@@ -249,6 +251,8 @@ export type SidebarListItem =
+@@ -250,6 +252,8 @@ export type SidebarListItem =
      }
    | { readonly kind: "marker"; readonly marker: SidebarListMarker };
  
@@ -700,7 +701,7 @@ index 7259e5aac1b92954cf63678cdcf77c182f50dc69..c04ba28708960580e894dc47c9d17481
  export function sidebarListItemId(item: SidebarListItem): string {
    return item.kind === "marker" ? sidebarMarkerId(item.marker) : item.key;
  }
-@@ -414,6 +418,46 @@ export function resolveSidebarDropTarget(
+@@ -445,6 +449,46 @@ export function resolveSidebarDropTarget(
    };
  }
  
@@ -747,7 +748,7 @@ index 7259e5aac1b92954cf63678cdcf77c182f50dc69..c04ba28708960580e894dc47c9d17481
  type SidebarThreadDropPlan =
    | { readonly kind: "none" }
    | {
-@@ -688,6 +732,26 @@ export function planSidebarThreadDrop(input: {
+@@ -765,6 +809,26 @@ export function planSidebarThreadDrop(input: {
    }
  }
  
@@ -775,7 +776,7 @@ index 7259e5aac1b92954cf63678cdcf77c182f50dc69..c04ba28708960580e894dc47c9d17481
    T extends Pick<
      SidebarThreadSummary,
 diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
-index 1d519f5a525233e28f00828912fd693d4f385467..d8f008b13fec4752185f14ae8a5e15647732ee73 100644
+index 2381bf5faff1eac15736a2cf92c4b45f66b6bf54..21d23de6d23f0d00a02e415c9e2988727b5077ea 100644
 --- a/apps/web/src/components/Sidebar.tsx
 +++ b/apps/web/src/components/Sidebar.tsx
 @@ -244,9 +244,12 @@ import {
@@ -791,7 +792,7 @@ index 1d519f5a525233e28f00828912fd693d4f385467..d8f008b13fec4752185f14ae8a5e1564
    sidebarBadgeWakeClock,
    sidebarListItemId,
    sidebarThreadKeyAtY,
-@@ -422,8 +425,6 @@ interface SidebarThreadPartitionInput {
+@@ -465,8 +468,6 @@ interface SidebarThreadPartitionInput {
    readonly connectedEnvironmentIds: readonly EnvironmentId[];
    readonly optimisticDrop: SidebarOptimisticDrop | null;
    readonly workingShelfEnabled: boolean;
@@ -800,7 +801,7 @@ index 1d519f5a525233e28f00828912fd693d4f385467..d8f008b13fec4752185f14ae8a5e1564
    // Snooze wakes, the queued-turn grace and the Working shelf's exit grace depend
    // on the clock, so the minute tick, the precise snooze-wake tick and the inbox
    // tracker's expiry version are inputs: a new key repartitions.
-@@ -552,7 +553,6 @@ function useSidebarThreads(input: {
+@@ -595,7 +596,6 @@ function useSidebarThreads(input: {
      connectedEnvironmentIds,
      optimisticDrop,
      workingShelfEnabled,
@@ -808,7 +809,7 @@ index 1d519f5a525233e28f00828912fd693d4f385467..d8f008b13fec4752185f14ae8a5e1564
      clockKey: `${nowMinute}:${snoozeWakeClock}:${inboxReturnsVersion}`,
    });
  
-@@ -647,16 +647,17 @@ function useSidebarThreads(input: {
+@@ -690,16 +690,17 @@ function useSidebarThreads(input: {
    ] as const) {
      for (const thread of list) sectionByThreadKey.set(threadShellKey(thread), section);
    }
@@ -833,7 +834,7 @@ index 1d519f5a525233e28f00828912fd693d4f385467..d8f008b13fec4752185f14ae8a5e1564
      settledVisibleCount,
      settledCount,
      olderSettledShelf,
-@@ -688,6 +689,9 @@ function useSidebarThreads(input: {
+@@ -731,6 +732,9 @@ function useSidebarThreads(input: {
      visibleWorkingThreads,
      orderedThreadKeys: orderedThreads.map(threadShellKey),
      threadByKey: new Map(orderedThreads.map((thread) => [threadShellKey(thread), thread] as const)),
@@ -843,7 +844,7 @@ index 1d519f5a525233e28f00828912fd693d4f385467..d8f008b13fec4752185f14ae8a5e1564
      settledThreadKeys: new Set(settledThreads.map(threadShellKey)),
      snoozedThreadKeys: new Set(snoozedThreads.map(threadShellKey)),
      sectionByThreadKey,
-@@ -718,7 +722,6 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
+@@ -761,7 +765,6 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
      serverConfigs,
      optimisticDrop,
      workingShelfEnabled,
@@ -851,7 +852,7 @@ index 1d519f5a525233e28f00828912fd693d4f385467..d8f008b13fec4752185f14ae8a5e1564
    } = input;
    const preciseNow = new Date().toISOString();
    const inboxObservation = inboxReturns.observe(workingShelfEnabled ? threads : null);
-@@ -732,7 +735,6 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
+@@ -775,7 +778,6 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
      snoozeEnvironmentIds: serverConfigs,
      settlementEnvironmentIds: serverConfigs,
      workingShelfEnabled,
@@ -859,7 +860,7 @@ index 1d519f5a525233e28f00828912fd693d4f385467..d8f008b13fec4752185f14ae8a5e1564
      isWorking: inboxObservation.isWorking,
      inboxReturnAt: inboxObservation.returnedAt,
      overrideThread:
-@@ -1582,6 +1584,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1663,6 +1665,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      visibleWorkingThreads,
      orderedThreadKeys: allOrderedThreadKeys,
      threadByKey,
@@ -867,11 +868,12 @@ index 1d519f5a525233e28f00828912fd693d4f385467..d8f008b13fec4752185f14ae8a5e1564
      settledThreadKeys,
      snoozedThreadKeys,
      sectionByThreadKey,
-@@ -2113,9 +2116,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2190,10 +2193,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      };
    };
  
--  // Folder rows only drag out to the composer; folders own their order, so nothing drops in the list.
+-  // Folder rows drag out to the composer or onto another project's folder. Folders own their
+-  // order, so nothing sorts in the list.
 +  // Grouped, cards reorder only within their folder or among the pinned cards, so there is no pin or
 +  // unpin by drag; other rows only drag out to the composer.
    const isContextDrag =
@@ -883,7 +885,7 @@ index 1d519f5a525233e28f00828912fd693d4f385467..d8f008b13fec4752185f14ae8a5e1564
      dragState?.contextDrag === true ||
      dragState?.activeSection === "working";
    const dragTargetSection = isContextDrag ? null : (dragState?.targetSection ?? null);
-@@ -2378,10 +2385,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2520,10 +2526,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      if (list && header) {
        const listRect = list.getBoundingClientRect();
        const scale = list.offsetWidth > 0 ? listRect.width / list.offsetWidth : 1;
@@ -896,7 +898,7 @@ index 1d519f5a525233e28f00828912fd693d4f385467..d8f008b13fec4752185f14ae8a5e1564
      } else {
        dragLabelOffsetRef.current = 0;
      }
-@@ -2446,9 +2454,21 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2657,9 +2664,21 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      }
      const items: SidebarListItem[] = [{ kind: "marker", marker: "pinned-header" }];
      const pinnedRows = rowsOf(pinnedThreads, "pinned");
@@ -920,17 +922,17 @@ index 1d519f5a525233e28f00828912fd693d4f385467..d8f008b13fec4752185f14ae8a5e1564
      items.push({ kind: "marker", marker: "active-placeholder" });
      items.push(...activeRows);
      if (workingThreads.length > 0) {
-@@ -2475,7 +2495,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
-           item.key +
-           (item.kind === "thread" && item.group
+@@ -2688,7 +2707,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
              ? ":" + item.group + (item.hidden ? ":hidden" : "")
--            : ""),
-+            : "") +
+             : item.kind === "group" && item.collapsed
+               ? ":collapsed"
+-              : ""),
++              : "") +
 +          (item.kind === "thread" && item.dragGroup ? "@" + item.dragGroup : ""),
      )
      .join("\n");
    const [sidebarListItemsState, setSidebarListItems] = useState(sidebarListItemsFresh);
-@@ -2525,9 +2546,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2738,9 +2758,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      previousShelfLayoutKeyRef.current = shelfLayoutKey;
      listMotionRef.current?.update(listMotionPass.animate && shelvesUnchanged);
    }, [listMotionPass, shelfLayoutKey]);
@@ -945,7 +947,7 @@ index 1d519f5a525233e28f00828912fd693d4f385467..d8f008b13fec4752185f14ae8a5e1564
        : null;
      const targetSection = target?.section ?? null;
      const targetGroup = target?.group ?? null;
-@@ -2561,7 +2586,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2764,7 +2788,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
    );
    const reorderableKeys = new Set(
      [...draggableThreadKeys].filter((key) => {
@@ -954,7 +956,7 @@ index 1d519f5a525233e28f00828912fd693d4f385467..d8f008b13fec4752185f14ae8a5e1564
        return thread && operableEnvironments.has(thread.environmentId);
      }),
    );
-@@ -2569,7 +2594,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2772,7 +2796,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
    const dragActivationY = dragState?.activationY;
    // What dropping the dragged row on `overId` does. Null when the drop changes nothing.
    const planDrop = (activeKey: string, overId: string) => {
@@ -963,7 +965,7 @@ index 1d519f5a525233e28f00828912fd693d4f385467..d8f008b13fec4752185f14ae8a5e1564
      if (target === null) return null;
      const outline = groupOutlines.get(activeKey);
      if (outline) {
-@@ -2609,6 +2634,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2812,6 +2836,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      if (thread === undefined || listed === undefined) return null;
      // An unpinned member of a pinned group lists under Pinned. A drop there pins it.
      const source = listed === "pinned" && thread.pinnedAt == null ? "active" : listed;
@@ -971,7 +973,7 @@ index 1d519f5a525233e28f00828912fd693d4f385467..d8f008b13fec4752185f14ae8a5e1564
      const plan = planSidebarThreadDrop({
        activeKey,
        activeSection: source,
-@@ -2657,7 +2683,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2867,7 +2892,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
            activationY: dragActivationY ?? null,
          });
    const handleThreadDragEnd = (event: DragEndEvent) => {
@@ -979,7 +981,7 @@ index 1d519f5a525233e28f00828912fd693d4f385467..d8f008b13fec4752185f14ae8a5e1564
      // dnd-kit publishes `over` in an effect, one commit behind the measured collisions.
      const overId = event.collisions?.[0]?.id ?? event.over?.id;
      const planned = overId === undefined ? null : planDrop(String(event.active.id), String(overId));
-@@ -2675,13 +2700,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2885,13 +2909,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
          : plan.kind === "reorder-pinned" || plan.kind === "move-active"
            ? plan.assignments
            : [];
@@ -996,7 +998,7 @@ index 1d519f5a525233e28f00828912fd693d4f385467..d8f008b13fec4752185f14ae8a5e1564
      )
        return;
      const drop = {
-@@ -2776,16 +2798,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2986,20 +3007,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
          case "none":
            break;
        }
@@ -1005,17 +1007,24 @@ index 1d519f5a525233e28f00828912fd693d4f385467..d8f008b13fec4752185f14ae8a5e1564
 -      for (const assignment of keyWrites) {
 -        const thread = threadByKey.get(assignment.id);
 -        if (thread === undefined) continue;
+-        const ref = scopeThreadRef(thread.environmentId, thread.id);
 +      for (const { thread, orderKey } of keyWrites) {
          if (
            !(await run(
-             (plan.kind === "move-active" ? reorderActiveThread : reorderPinnedThread)(
-               scopeThreadRef(thread.environmentId, thread.id),
--              assignment.orderKey,
-+              orderKey,
-             ),
+             plan.kind === "move-active"
+-              ? reorderActiveThread(ref, assignment.orderKey)
+-              : // An unpinned member of a pinned group has no key to reorder. The key pins it.
+-                thread.pinnedAt == null
+-                ? pinThread(ref, { orderKey: assignment.orderKey })
+-                : reorderPinnedThread(ref, assignment.orderKey),
++              ? reorderActiveThread(scopeThreadRef(thread.environmentId, thread.id), orderKey)
++              : thread.pinnedAt == null
++                ? pinThread(scopeThreadRef(thread.environmentId, thread.id), { orderKey })
++                : reorderPinnedThread(scopeThreadRef(thread.environmentId, thread.id), orderKey),
              plan.kind === "move-active"
                ? gt`Failed to reorder active threads`
-@@ -4041,7 +4059,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+               : gt`Failed to reorder pinned threads`,
+@@ -4264,7 +4279,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                        );
                      };
                      const from =
@@ -1027,10 +1036,10 @@ index 1d519f5a525233e28f00828912fd693d4f385467..d8f008b13fec4752185f14ae8a5e1564
                        <SidebarDraftBlock
                          key="draft-sessions"
 diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
-index f3d8ba882a13fc6ee99fcda6b730e014656609b6..813bbbe9b6f2d0aac8894bda6431048176047a1c 100644
+index 86780318b736f87e6218d07f83dfb9b34a49af3c..93ca38f9783dec186a6e21a1a9a4dd6e907417a2 100644
 --- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
 +++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
-@@ -494,6 +494,7 @@ function SnoozeMenuButton(props: {
+@@ -502,6 +502,7 @@ function SnoozeMenuButton(props: {
                  type="button"
                  aria-label={gt`Snooze thread`}
                  onClick={(event) => event.stopPropagation()}
@@ -1038,7 +1047,7 @@ index f3d8ba882a13fc6ee99fcda6b730e014656609b6..813bbbe9b6f2d0aac8894bda64310481
                  onDoubleClick={(event) => event.stopPropagation()}
                  className="inline-flex h-full cursor-pointer items-center gap-0.5 rounded-md bg-transparent px-1.5 text-xs text-muted-foreground hover:text-foreground"
                />
-@@ -2207,6 +2208,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+@@ -2280,6 +2281,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                              type="button"
                              aria-label={gt`Discard draft`}
                              onClick={handleDiscardDraftClick}
@@ -1047,10 +1056,10 @@ index f3d8ba882a13fc6ee99fcda6b730e014656609b6..813bbbe9b6f2d0aac8894bda64310481
                            />
                          }
 diff --git a/docs/user/thread-sidebar.md b/docs/user/thread-sidebar.md
-index f1e03dd4ef0cdeefc405ba3ba35e41a946394572..9e8c4369f0ea59d799c92dac446d98571d8b2bc4 100644
+index fd05384155c487cc62b6b500e07a072a5c7983b1..b8f75ad2b03317d652e509afe49214206a946930 100644
 --- a/docs/user/thread-sidebar.md
 +++ b/docs/user/thread-sidebar.md
-@@ -80,7 +80,7 @@ On web and desktop, a machine row and a project row below Search filter the side
+@@ -87,7 +87,7 @@ On web and desktop, a machine row and a project row below Search filter the side
  
  ### Group threads by project (beta)
  

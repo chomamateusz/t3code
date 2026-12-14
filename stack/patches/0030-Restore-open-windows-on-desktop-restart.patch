@@ -12,6 +12,8 @@ Content-Transfer-Encoding: 8bit
 - Mark desktop state as quitting before destroying windows in before-quit-for-update and when closing secondary windows with main on Windows/Linux so restarts and updates preserve the open window set.
 - Restore the main window route and every saved secondary window once on initial startup, placing windows back on connected displays or cascading onto the active monitor while preserving off-monitor bounds until moved.
 
+Port to a53baa8e05: Keep upstream display workAreaSize alongside the bounds and workArea used to restore windows. DesktopWindow.test.ts: the getDisplayMatching mock's workAreaSize is written in the formatter's layout. No assertion changed.
+
 Files:
 
 apps/desktop:
@@ -38,17 +40,17 @@ Tests:
  .../src/settings/DesktopAppSettings.test.ts   | 103 +++-
  .../src/settings/DesktopAppSettings.ts        | 176 +++++-
  .../desktop/src/updates/updatesTestHarness.ts |   3 +-
- apps/desktop/src/window/DesktopWindow.test.ts | 570 +++++++++++++++++-
+ apps/desktop/src/window/DesktopWindow.test.ts | 572 +++++++++++++++++-
  apps/desktop/src/window/DesktopWindow.ts      | 461 +++++++++++---
  apps/desktop/src/window/ThreadWindows.test.ts |  81 ++-
  apps/desktop/src/window/ThreadWindows.ts      |  55 +-
- 9 files changed, 1365 insertions(+), 121 deletions(-)
+ 9 files changed, 1366 insertions(+), 122 deletions(-)
 
 diff --git a/apps/desktop/src/app/DesktopLifecycle.test.ts b/apps/desktop/src/app/DesktopLifecycle.test.ts
-index b90f3f47a1c2cb51fce899592b9f324c26664a60..1e47dafd7be78aa380a684426a33e5555779d3ab 100644
+index 6acd1cefe69b1c6f6ab1cb9f49085ff972a9a360..14523aa0d20df31d1af510620e6dd22fcf3f213d 100644
 --- a/apps/desktop/src/app/DesktopLifecycle.test.ts
 +++ b/apps/desktop/src/app/DesktopLifecycle.test.ts
-@@ -125,6 +125,7 @@ describe("DesktopLifecycle", () => {
+@@ -126,6 +126,7 @@ describe("DesktopLifecycle", () => {
      (platform) => {
        const appListeners = new Map<string, (...args: readonly unknown[]) => void>();
        let windowsDestroyed = false;
@@ -56,7 +58,7 @@ index b90f3f47a1c2cb51fce899592b9f324c26664a60..1e47dafd7be78aa380a684426a33e555
        const layerEnvironment = Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
          platform,
          isDevelopment: false,
-@@ -135,9 +136,30 @@ describe("DesktopLifecycle", () => {
+@@ -136,9 +137,30 @@ describe("DesktopLifecycle", () => {
          Layer.provideMerge(layerElectronApp(appListeners)),
          Layer.provideMerge(layerElectronTheme),
          Layer.provideMerge(
@@ -90,7 +92,7 @@ index b90f3f47a1c2cb51fce899592b9f324c26664a60..1e47dafd7be78aa380a684426a33e555
              }),
            ),
          ),
-@@ -168,6 +190,7 @@ describe("DesktopLifecycle", () => {
+@@ -169,6 +191,7 @@ describe("DesktopLifecycle", () => {
              "cancelling this event prevents the updater from completing its relaunch",
            );
            assert.isTrue(windowsDestroyed);
@@ -99,10 +101,10 @@ index b90f3f47a1c2cb51fce899592b9f324c26664a60..1e47dafd7be78aa380a684426a33e555
            const state = yield* DesktopState.DesktopState;
            assert.isTrue(yield* Ref.get(state.quitting));
 diff --git a/apps/desktop/src/app/DesktopLifecycle.ts b/apps/desktop/src/app/DesktopLifecycle.ts
-index 75be283007eabd2f3d796da800120bec372ab126..6fa100d3076b5a35541b38f4f42b840bb490d021 100644
+index dd2d29868953fe2e55a8391408477a82703cc0f9..4cc7adcca1df3e2df99fe2eda1f35636d089551d 100644
 --- a/apps/desktop/src/app/DesktopLifecycle.ts
 +++ b/apps/desktop/src/app/DesktopLifecycle.ts
-@@ -273,8 +273,12 @@ export const make = DesktopLifecycle.of({
+@@ -287,8 +287,12 @@ export const make = DesktopLifecycle.of({
        // and windows could still be open when the process exits (visible on
        // macOS). Destroy them inline.
        Effect.runSyncWith(context)(
@@ -558,10 +560,10 @@ index b28eb80c93f8dc839c70a7d96bd30f3570304ed6..c02c124cd93990d8b3a8f93efd9b5aa7
            function (mode) {
              return update((settings) => setServerExposureMode(settings, mode));
 diff --git a/apps/desktop/src/updates/updatesTestHarness.ts b/apps/desktop/src/updates/updatesTestHarness.ts
-index a8efa9ebd5f615d3a258653580b5c96c7a6b7ac1..b16606b8acaaa72acdca1423dd41b76d59eee8d1 100644
+index f9a31a8cb573180df1c77f62ea179473cf90ca32..ee2fe2acb54c4726abae2ad98bd0c653602ec118 100644
 --- a/apps/desktop/src/updates/updatesTestHarness.ts
 +++ b/apps/desktop/src/updates/updatesTestHarness.ts
-@@ -241,8 +241,9 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
+@@ -244,8 +244,9 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
            get: Effect.sync(() => testSettings),
            load: Effect.sync(() => testSettings),
            setRendererCacheVersion: () => Effect.die("unexpected renderer cache version update"),
@@ -573,28 +575,30 @@ index a8efa9ebd5f615d3a258653580b5c96c7a6b7ac1..b16606b8acaaa72acdca1423dd41b76d
            setTailscaleServe: () => Effect.die("unexpected Tailscale Serve update"),
            setUpdateChannel: (channel) =>
 diff --git a/apps/desktop/src/window/DesktopWindow.test.ts b/apps/desktop/src/window/DesktopWindow.test.ts
-index 34aedc3a04e56dcf76a7fb0a4f4ef0ecec020826..61a83e2646d0325bbc08bac20ce82bae69096e70 100644
+index c2224a60dc8dc4bc27742b9cce03f5b684aff3e5..41bf08f4c1c8972695d5a71bcf103699d8f4fc9e 100644
 --- a/apps/desktop/src/window/DesktopWindow.test.ts
 +++ b/apps/desktop/src/window/DesktopWindow.test.ts
-@@ -29,8 +29,17 @@ vi.mock("electron", async (importOriginal) => ({
+@@ -29,9 +29,18 @@ vi.mock("electron", async (importOriginal) => ({
      getAllDisplays: vi.fn(() => [
        {
          bounds: { x: 0, y: 0, width: 1920, height: 1080 },
 +        workArea: { x: 0, y: 30, width: 1920, height: 1050 },
        },
      ]),
+-    getDisplayMatching: vi.fn(() => ({ workAreaSize: { width: 1024, height: 1040 } })),
 +    getPrimaryDisplay: vi.fn(() => ({
 +      bounds: { x: 0, y: 0, width: 1920, height: 1080 },
 +      workArea: { x: 0, y: 30, width: 1920, height: 1050 },
 +    })),
 +    getDisplayMatching: vi.fn(() => ({
++      workAreaSize: { width: 1024, height: 1040 },
 +      bounds: { x: 0, y: 0, width: 1920, height: 1080 },
 +      workArea: { x: 0, y: 30, width: 1920, height: 1050 },
 +    })),
    },
  }));
  
-@@ -70,8 +79,32 @@ const environmentInput = {
+@@ -71,8 +80,32 @@ const environmentInput = {
  } satisfies DesktopEnvironment.MakeDesktopEnvironmentInput;
  
  function makeFakeBrowserWindow() {
@@ -629,7 +633,7 @@ index 34aedc3a04e56dcf76a7fb0a4f4ef0ecec020826..61a83e2646d0325bbc08bac20ce82bae
    let zoomLevel = 0;
    const webContents = {
      id: 1,
-@@ -101,7 +134,9 @@ function makeFakeBrowserWindow() {
+@@ -102,7 +135,9 @@ function makeFakeBrowserWindow() {
        goForward: vi.fn(),
      },
      on: vi.fn((eventName: string, listener: (...args: readonly unknown[]) => void) => {
@@ -640,7 +644,7 @@ index 34aedc3a04e56dcf76a7fb0a4f4ef0ecec020826..61a83e2646d0325bbc08bac20ce82bae
      }),
      once: vi.fn<(eventName: string, listener: (...args: readonly unknown[]) => void) => void>(),
      openDevTools: vi.fn(),
-@@ -117,6 +152,7 @@ function makeFakeBrowserWindow() {
+@@ -118,6 +153,7 @@ function makeFakeBrowserWindow() {
  
    const window = {
      close: vi.fn(),
@@ -648,7 +652,7 @@ index 34aedc3a04e56dcf76a7fb0a4f4ef0ecec020826..61a83e2646d0325bbc08bac20ce82bae
      focus: vi.fn(),
      getBackgroundColor: vi.fn(() => "#000000"),
      getBounds: vi.fn(() => ({ x: 0, y: 0, width: 1100, height: 780 })),
-@@ -129,10 +165,14 @@ function makeFakeBrowserWindow() {
+@@ -130,10 +166,14 @@ function makeFakeBrowserWindow() {
      loadURL: vi.fn<(url: string) => Promise<void>>(() => Promise.resolve()),
      maximize: vi.fn(),
      on: vi.fn((eventName: string, listener: (...args: readonly unknown[]) => void) => {
@@ -665,7 +669,7 @@ index 34aedc3a04e56dcf76a7fb0a4f4ef0ecec020826..61a83e2646d0325bbc08bac20ce82bae
      }),
      restore: vi.fn(),
      setBackgroundColor: vi.fn(),
-@@ -242,6 +282,7 @@ const desktopWindowBoundsEquivalence = Schema.toEquivalence(
+@@ -243,6 +283,7 @@ const desktopWindowBoundsEquivalence = Schema.toEquivalence(
  
  function layerTest(input: {
    readonly window: Electron.BrowserWindow;
@@ -673,7 +677,7 @@ index 34aedc3a04e56dcf76a7fb0a4f4ef0ecec020826..61a83e2646d0325bbc08bac20ce82bae
    readonly createCount: Ref.Ref<number>;
    readonly mainWindow: Ref.Ref<Option.Option<Electron.BrowserWindow>>;
    readonly createdWindowOptions?: Electron.BrowserWindowConstructorOptions[];
-@@ -249,6 +290,9 @@ function layerTest(input: {
+@@ -250,6 +291,9 @@ function layerTest(input: {
    readonly clientSettings?: DesktopClientSettings.DesktopClientSettings["Service"];
    readonly mainWindowBoundsUpdates?: DesktopAppSettings.DesktopWindowBounds[];
    readonly mainWindowMaximizedUpdates?: boolean[];
@@ -683,7 +687,7 @@ index 34aedc3a04e56dcf76a7fb0a4f4ef0ecec020826..61a83e2646d0325bbc08bac20ce82bae
    readonly beforeMainWindowBoundsUpdate?: (
      bounds: DesktopAppSettings.DesktopWindowBounds,
    ) => Effect.Effect<void>;
-@@ -276,7 +320,28 @@ function layerTest(input: {
+@@ -277,7 +321,28 @@ function layerTest(input: {
      get: Effect.sync(() => desktopSettings),
      load: Effect.sync(() => desktopSettings),
      setRendererCacheVersion: () => Effect.die("unexpected renderer cache version update"),
@@ -713,7 +717,7 @@ index 34aedc3a04e56dcf76a7fb0a4f4ef0ecec020826..61a83e2646d0325bbc08bac20ce82bae
      setMainWindowBounds: (bounds, isMaximized) =>
        Effect.gen(function* () {
          if (input.beforeMainWindowBoundsUpdate) {
-@@ -294,6 +359,19 @@ function layerTest(input: {
+@@ -295,6 +360,19 @@ function layerTest(input: {
            };
            input.mainWindowBoundsUpdates?.push(bounds);
            input.mainWindowMaximizedUpdates?.push(isMaximized);
@@ -733,7 +737,7 @@ index 34aedc3a04e56dcf76a7fb0a4f4ef0ecec020826..61a83e2646d0325bbc08bac20ce82bae
          }
          return { settings: desktopSettings, changed };
        }),
-@@ -311,13 +389,14 @@ function layerTest(input: {
+@@ -312,13 +390,14 @@ function layerTest(input: {
  
    const layerElectronWindow = Layer.succeed(ElectronWindow.ElectronWindow, {
      create: (options) =>
@@ -754,7 +758,7 @@ index 34aedc3a04e56dcf76a7fb0a4f4ef0ecec020826..61a83e2646d0325bbc08bac20ce82bae
      main: Ref.get(input.mainWindow),
      currentMainOrFirst: Ref.get(input.mainWindow).pipe(
        Effect.map(Option.orElse(() => Option.fromNullishOr(input.fallbackWindow ?? null))),
-@@ -2006,4 +2085,471 @@ describe("DesktopWindow", () => {
+@@ -2015,4 +2094,471 @@ describe("DesktopWindow", () => {
        }).pipe(Effect.provide(layer));
      }),
    );
@@ -1227,10 +1231,10 @@ index 34aedc3a04e56dcf76a7fb0a4f4ef0ecec020826..61a83e2646d0325bbc08bac20ce82bae
 +  );
  });
 diff --git a/apps/desktop/src/window/DesktopWindow.ts b/apps/desktop/src/window/DesktopWindow.ts
-index 86c2678feafddf4e1794a59041c0d08c187a44f8..705544f784b95cbd62af61ee3b5ffc0134da35af 100644
+index e124065597fee59bc071d948189c35b7c8f42b4e..4628952c53c9a2d50c74926dd51d45e1914cda95 100644
 --- a/apps/desktop/src/window/DesktopWindow.ts
 +++ b/apps/desktop/src/window/DesktopWindow.ts
-@@ -53,7 +53,10 @@ import { copyContextMenuImage } from "./ContextMenuImage.ts";
+@@ -54,7 +54,10 @@ import { copyContextMenuImage } from "./ContextMenuImage.ts";
  import { SECONDARY_WINDOW_ARGUMENT } from "./AppWindowRole.ts";
  import { installAppWindowRemoteRequestHeaderPolicy } from "./RemoteRequestHeaders.ts";
  import {
@@ -1242,7 +1246,7 @@ index 86c2678feafddf4e1794a59041c0d08c187a44f8..705544f784b95cbd62af61ee3b5ffc01
    resolveThreadWindowBounds,
    type ThreadWindowRef,
    windowFitsWithinDisplay,
-@@ -246,6 +249,74 @@ function readDisplayBoundsOrEmpty(): readonly DisplayBounds[] {
+@@ -250,6 +253,74 @@ function readDisplayBoundsOrEmpty(): readonly DisplayBounds[] {
    }
  }
  
@@ -1317,7 +1321,7 @@ index 86c2678feafddf4e1794a59041c0d08c187a44f8..705544f784b95cbd62af61ee3b5ffc01
  function windowBoundsEqual(
    left: DesktopAppSettings.DesktopWindowBounds,
    right: DesktopAppSettings.DesktopWindowBounds,
-@@ -422,9 +493,24 @@ export const make = Effect.gen(function* () {
+@@ -426,9 +497,24 @@ export const make = Effect.gen(function* () {
    const revealMain = Effect.fn("desktop.window.revealMain")((window: Electron.BrowserWindow) =>
      Effect.suspend(() => pendingMainReveals.get(window) ?? electronWindow.reveal(window)),
    );
@@ -1344,7 +1348,7 @@ index 86c2678feafddf4e1794a59041c0d08c187a44f8..705544f784b95cbd62af61ee3b5ffc01
    const liveSecondaryWindows = () =>
      [...secondaryWindows.keys()].filter((window) => !window.isDestroyed());
    const threadWindowMutex = yield* Semaphore.make(1);
-@@ -600,11 +686,13 @@ export const make = Effect.gen(function* () {
+@@ -607,11 +693,13 @@ export const make = Effect.gen(function* () {
      {
        surface,
        applicationUrl,
@@ -1358,7 +1362,7 @@ index 86c2678feafddf4e1794a59041c0d08c187a44f8..705544f784b95cbd62af61ee3b5ffc01
        readonly beforeReveal?: () => void;
        readonly afterReveal?: Effect.Effect<void>;
      },
-@@ -820,7 +908,7 @@ export const make = Effect.gen(function* () {
+@@ -882,7 +970,7 @@ export const make = Effect.gen(function* () {
        if (window.isDestroyed()) {
          return;
        }
@@ -1367,7 +1371,7 @@ index 86c2678feafddf4e1794a59041c0d08c187a44f8..705544f784b95cbd62af61ee3b5ffc01
      };
      const scheduleDevelopmentLoadRetry = () => {
        if (developmentLoadRetryFiber !== undefined || window.isDestroyed()) {
-@@ -1095,37 +1183,28 @@ export const make = Effect.gen(function* () {
+@@ -1157,37 +1245,28 @@ export const make = Effect.gen(function* () {
  
      pendingMainReveals.set(window, Effect.void);
      let boundsPersistenceEnabled = persistedBounds === null || restoredPersistedBounds;
@@ -1426,7 +1430,7 @@ index 86c2678feafddf4e1794a59041c0d08c187a44f8..705544f784b95cbd62af61ee3b5ffc01
      };
      const fallbackWindowBounds = boundsPersistenceEnabled
        ? null
-@@ -1151,7 +1230,26 @@ export const make = Effect.gen(function* () {
+@@ -1213,7 +1292,26 @@ export const make = Effect.gen(function* () {
        boundsPersistenceEnabled = true;
        boundsPersistence.schedule();
      };
@@ -1454,7 +1458,7 @@ index 86c2678feafddf4e1794a59041c0d08c187a44f8..705544f784b95cbd62af61ee3b5ffc01
  
      yield* previewManager.setMainWindow(window);
      if (yield* Ref.get(desktopState.quitting)) {
-@@ -1195,16 +1293,37 @@ export const make = Effect.gen(function* () {
+@@ -1257,16 +1355,37 @@ export const make = Effect.gen(function* () {
        void runPromise(previewManager.prepareWebview(contents));
      });
  
@@ -1494,7 +1498,7 @@ index 86c2678feafddf4e1794a59041c0d08c187a44f8..705544f784b95cbd62af61ee3b5ffc01
        beforeReveal: () => {
          pendingMainReveals.delete(window);
          if (persistedSettings.mainWindowMaximized) window.maximize();
-@@ -1224,86 +1343,260 @@ export const make = Effect.gen(function* () {
+@@ -1286,86 +1405,260 @@ export const make = Effect.gen(function* () {
        boundsPersistence.clear();
        void runPromise(electronWindow.clearMain(Option.some(window)));
        if (environment.platform !== "darwin") {
@@ -1801,7 +1805,7 @@ index 86c2678feafddf4e1794a59041c0d08c187a44f8..705544f784b95cbd62af61ee3b5ffc01
      }
      return window;
    }).pipe(Effect.withSpan("desktop.window.createMain"));
-@@ -1491,7 +1784,7 @@ export const make = Effect.gen(function* () {
+@@ -1553,7 +1846,7 @@ export const make = Effect.gen(function* () {
      handleBackendNotReady: Ref.set(backendReadyRef, false).pipe(
        Effect.withSpan("desktop.window.handleBackendNotReady"),
      ),
