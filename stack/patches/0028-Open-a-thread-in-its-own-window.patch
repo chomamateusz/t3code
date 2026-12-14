@@ -123,6 +123,10 @@ Tests:
 - apps/web/src/rightPanelStore.test.ts
 
 Fix: Dispatch system resume to every live registered thread window, including loading windows and when main is closed, without revealing windows; cover destroyed windows and shutdown.
+
+Lint: Use the explicit desktop bridge, real connection runtime, router and app shell with upstream-supported transport fixtures.
+
+Port to ed917ee4b86d: Adapt the preflight fixture to the current ready result and retain thread navigation, settings and preview-subscription assertions.
 ---
  apps/desktop/src/app/DesktopApp.test.ts       |   2 +-
  apps/desktop/src/app/DesktopLifecycle.test.ts |  10 +-
@@ -156,7 +160,7 @@ Fix: Dispatch system resume to every live registered thread window, including lo
  apps/desktop/src/window/ThreadWindows.test.ts |  76 ++
  apps/desktop/src/window/ThreadWindows.ts      |  87 ++
  apps/web/src/AppRoot.tsx                      |   3 +-
- apps/web/src/appInit.browser.test.tsx         |  67 ++
+ apps/web/src/appInit.browser.test.tsx         | 151 +++
  apps/web/src/appInit.tsx                      |  81 +-
  apps/web/src/branding.logic.test.ts           |  25 +
  apps/web/src/branding.logic.ts                |   9 +-
@@ -189,7 +193,7 @@ Fix: Dispatch system resume to every live registered thread window, including lo
  packages/contracts/src/ipc.ts                 |   9 +-
  packages/contracts/src/keybindings.ts         |   1 +
  packages/shared/src/keybindings.ts            |   1 +
- 65 files changed, 1949 insertions(+), 688 deletions(-)
+ 65 files changed, 2033 insertions(+), 688 deletions(-)
  create mode 100644 apps/desktop/src/ipc/methods/threadWindow.ts
  create mode 100644 apps/desktop/src/window/AppWindowRole.ts
  create mode 100644 apps/desktop/src/window/ThreadWindows.test.ts
@@ -3101,53 +3105,130 @@ index 279e1b70d5fa002e34ee535648ffa70ffa1717ba..b38ebb9ae6370cb78e8830ef0be7e2bc
      </I18nProvider>
 diff --git a/apps/web/src/appInit.browser.test.tsx b/apps/web/src/appInit.browser.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..0290d8b74f152332e4f4a71a16f8ec45edefb784
+index 0000000000000000000000000000000000000000..6bf6e03f7b3ff49c6ebcb398c38620aa94046f47
 --- /dev/null
 +++ b/apps/web/src/appInit.browser.test.tsx
-@@ -0,0 +1,67 @@
-+import { createMemoryHistory } from "@tanstack/react-router";
+@@ -0,0 +1,151 @@
 +import { WS_METHODS } from "@t3tools/contracts";
 +import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
-+import type * as Context from "effect/Context";
++import * as Effect from "effect/Effect";
++import * as Cause from "effect/Cause";
++import * as Layer from "effect/Layer";
 +import * as Stream from "effect/Stream";
 +import { expect, it, vi } from "vite-plus/test";
 +import { page, userEvent } from "vite-plus/test/browser";
 +
-+import {
-+  answerRpc,
-+  ENVIRONMENT_ID,
-+  installFakeEnvironment,
-+  threadWithHistory,
-+  type FakeDriver,
-+} from "../test/fakeEnvironment";
 +import { render } from "../test/render";
-+import { AppRoot } from "./AppRoot";
-+import { startAppServices } from "./appInit";
-+import "./components/ChatView";
-+import { __setClientSettingsForTests } from "./hooks/useSettings";
 +
-+vi.mock("./env", () => ({ isElectron: true, isSecondaryWindow: true }));
-+vi.mock("./router", async (original) => {
-+  const { getRouter } = await original<typeof import("./router")>();
-+  return {
-+    getRouter: () =>
-+      getRouter(createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/thread-one`] })),
-+  };
++vi.resetModules();
++const cleanup = new DisposableStack();
++const previousBridge = window.desktopBridge;
++const previousUrl = window.location.href;
++window.desktopBridge = {
++  isSecondaryWindow: true,
++  getAppBranding: () => null,
++  getRelayTelemetryEnabled: () => false,
++  getLocalEnvironmentEnabled: () => true,
++  getSystemLocale: () => "en-US",
++  getPreferredSystemLanguages: () => ["en"],
++  getClientPlatform: () => "linux",
++  getWindowZoomFactor: () => 1,
++  getClientSettings: async () => null,
++  getConnectionCatalog: async () => null,
++  setConnectionCatalog: async () => {},
++  setClientSettings: async () => {},
++  onQuitShortcut: () => () => {},
++  onWindowFullscreenStateChange: () => () => {},
++  onTrackpadScrollBegin: () => () => {},
++  onTrackpadScrollEnd: () => () => {},
++  getLocalEnvironmentBootstraps: () => [],
++  getLocalEnvironmentBearerToken: async () => null,
++  onMenuAction: () => () => {},
++} as unknown as NonNullable<typeof window.desktopBridge>;
++cleanup.defer(() => {
++  if (previousBridge) window.desktopBridge = previousBridge;
++  else delete window.desktopBridge;
++  window.history.replaceState(null, "", previousUrl);
 +});
-+vi.mock("../../../packages/client-runtime/src/connection/driver.ts", async (importOriginal) => {
-+  const [actual, { fakeDriver }, Layer] = await Promise.all([
-+    importOriginal<{ readonly ConnectionDriver: Context.Key<unknown, FakeDriver> }>(),
-+    import("../test/fakeEnvironment"),
-+    import("effect/Layer"),
-+  ]);
-+  return { ...actual, layer: Layer.succeed(actual.ConnectionDriver, fakeDriver) };
-+});
++const { answerRpc, ENVIRONMENT_ID, fakeDriver, installFakeEnvironment, threadWithHistory } =
++  await import("../test/fakeEnvironment");
++cleanup.use(
++  installFakeEnvironment([threadWithHistory("thread-one", 1), threadWithHistory("thread-two", 1)]),
++);
++window.history.replaceState(null, "", `#/${ENVIRONMENT_ID}/thread-one`);
++const { ConnectionOnboarding, EnvironmentRegistry } =
++  await import("@t3tools/client-runtime/connection");
++const { PlatformConnectionSource, ClientCapabilities } =
++  await import("@t3tools/client-runtime/platform");
++const { ShellSnapshotLoader } = await import("@t3tools/client-runtime/state/shell");
++const { BoundedThreadSnapshotLoader, ThreadHistoryController } =
++  await import("@t3tools/client-runtime/state/threads");
++const { PullRequestDiffLoader } = await import("@t3tools/client-runtime/state/pull-requests");
++const ConnectionDriver = await import("../../../packages/client-runtime/src/connection/driver.ts");
++const ConnectionResolver =
++  await import("../../../packages/client-runtime/src/connection/resolver.ts");
++const RelayEnvironmentDiscovery =
++  await import("../../../packages/client-runtime/src/relay/discovery.ts");
++const RemoteEnvironmentAuthorization =
++  await import("../../../packages/client-runtime/src/authorization/service.ts");
++const Runtime = await import("./lib/runtime");
++const ConnectionPlatform = await import("./connection/platform");
++const BackgroundActivityReporter = await import("./lib/backgroundActivityReporter");
++const { appAtomRegistry } = await import("./rpc/atomRegistry");
++const { connectionAtomRuntime } = await import("./connection/runtime");
++const registry = EnvironmentRegistry.layer.pipe(
++  Layer.provide(
++    Layer.succeed(ConnectionDriver.ConnectionDriver, {
++      ...fakeDriver,
++      preflight: () => Effect.succeed("ready" as const),
++    }),
++  ),
++);
++const connection = Layer.effectDiscard(
++  Effect.gen(function* () {
++    const environments = yield* EnvironmentRegistry.EnvironmentRegistry;
++    const platform = yield* PlatformConnectionSource.PlatformConnectionSource;
++    yield* environments.start;
++    yield* platform.registrations.pipe(
++      Stream.runForEach(environments.reconcilePlatform),
++      Effect.forkScoped,
++    );
++  }),
++).pipe(
++  Layer.provideMerge(
++    Layer.mergeAll(
++      registry,
++      ConnectionOnboarding.layer.pipe(Layer.provide(registry)),
++      ConnectionResolver.layer,
++      RelayEnvironmentDiscovery.layer,
++    ),
++  ),
++  Layer.provideMerge(RemoteEnvironmentAuthorization.layerWithOptions({})),
++  Layer.provideMerge(
++    Layer.mergeAll(
++      Runtime.layer,
++      ConnectionPlatform.layer.pipe(Layer.provide(Runtime.layer)),
++      BackgroundActivityReporter.layerObserver,
++    ),
++  ),
++);
++const client = Layer.mergeAll(
++  BoundedThreadSnapshotLoader.layer,
++  ShellSnapshotLoader.layer,
++  ThreadHistoryController.layer,
++  PullRequestDiffLoader.layer,
++  Layer.succeed(ClientCapabilities.TimelineHistoryGaps, true),
++).pipe(Layer.provideMerge(connection));
++const runtime = BackgroundActivityReporter.layer.pipe(Layer.provideMerge(client));
++appAtomRegistry.ensureNode(connectionAtomRuntime.layer).setInitialValue(runtime);
++
++const { __setClientSettingsForTests } = await import("./hooks/useSettings");
++const { startAppServices } = await import("./appInit");
++const { AppRoot } = await import("./AppRoot");
++await import("./components/ChatView");
 +
 +it("returns a secondary window to the current thread without subscribing to Browser preview events", async () => {
-+  using _environment = installFakeEnvironment([
-+    threadWithHistory("thread-one", 1),
-+    threadWithHistory("thread-two", 1),
-+  ]);
++  using _cleanup = cleanup;
 +  const subscribeToPreviews = vi.fn(() => Stream.never);
 +  using _previews = answerRpc(WS_METHODS.subscribePreviewEvents, subscribeToPreviews);
 +  __setClientSettingsForTests({
@@ -3156,8 +3237,15 @@ index 0000000000000000000000000000000000000000..0290d8b74f152332e4f4a71a16f8ec45
 +  });
 +
 +  const router = startAppServices();
++  await vi.waitFor(
++    () => {
++      const result = appAtomRegistry.get(connectionAtomRuntime);
++      if (result._tag === "Failure") throw Cause.squash(result.cause);
++      expect(result._tag).toBe("Success");
++    },
++    { timeout: 5000 },
++  );
 +  await router.load();
-+  // AppRoot owns the router and GT providers; neither should be nested.
 +  await using screen = await render(<AppRoot router={router} />, { router: false, locale: false });
 +  await expect.element(screen.getByText("Answer 0 for thread-one.")).toBeVisible();
 +
@@ -3700,10 +3788,10 @@ index de322f5061ccd97deb44af23fd05bcff8e001687..e659ed0164224469f4cb7092fa960ad9
        context: {
          previewFocus: true,
 diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
-index 4aa6bd41778afb2728396e60366ab98c721b5d3d..9e98c668d33d0c17e2168b81458f0a21b94748a8 100644
+index e43eac25f26dd0def98eedc351187549a0de416a..71338e74509e15aafcaf92d51afa023d75af7a9a 100644
 --- a/apps/web/src/components/Sidebar.tsx
 +++ b/apps/web/src/components/Sidebar.tsx
-@@ -101,7 +101,7 @@ import {
+@@ -102,7 +102,7 @@ import {
    squashAtomCommandFailure,
    type AtomCommandResult,
  } from "@t3tools/client-runtime/state/runtime";
@@ -3712,7 +3800,7 @@ index 4aa6bd41778afb2728396e60366ab98c721b5d3d..9e98c668d33d0c17e2168b81458f0a21
  import {
    resolveShortcutCommand,
    shortcutLabelForCommand,
-@@ -164,6 +164,7 @@ import {
+@@ -165,6 +165,7 @@ import {
    useAcknowledgeThreadWoke,
    useThreadActions,
  } from "../hooks/useThreadActions";
@@ -3720,7 +3808,7 @@ index 4aa6bd41778afb2728396e60366ab98c721b5d3d..9e98c668d33d0c17e2168b81458f0a21
  import { useHandleNewThread } from "../hooks/useHandleNewThread";
  import { useProjectLinkedQuestions, useProjectPin } from "../hooks/useProjectGroupUpdate";
  import { useSidebarProjectGroups } from "../hooks/useSidebarProjectGroups";
-@@ -1072,6 +1073,7 @@ function readRouteThreadKey(router: AnyRouter): string | null {
+@@ -1071,6 +1072,7 @@ function readRouteThreadKey(router: AnyRouter): string | null {
  }
  
  export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReveal }) {
@@ -3728,7 +3816,7 @@ index 4aa6bd41778afb2728396e60366ab98c721b5d3d..9e98c668d33d0c17e2168b81458f0a21
    const now = useNowMinute();
    const gt = useGT();
    const searchableSetting = useSearchableSetting();
-@@ -3543,6 +3545,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3539,6 +3541,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
          const clicked = await settlePromise(() =>
            api.contextMenu.show(
              buildSidebarThreadMenuItems({
@@ -3736,7 +3824,7 @@ index 4aa6bd41778afb2728396e60366ab98c721b5d3d..9e98c668d33d0c17e2168b81458f0a21
                canOperate: readEnvironmentScope(
                  threadRef.environmentId,
                  AuthOrchestrationOperateScope,
-@@ -3580,7 +3583,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3576,7 +3579,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                canTurnIntoProject: canTurnThreadIntoProject(threadRef),
                canRename: !fromSearch,
                // With Labs off, an open window still offers its way back.
@@ -3747,7 +3835,7 @@ index 4aa6bd41778afb2728396e60366ab98c721b5d3d..9e98c668d33d0c17e2168b81458f0a21
                isPoppedOut: wasPoppedOut,
                ...(threadKey === routeThreadKey
                  ? { shortcutLabel: (command) => shortcutLabelForCommand(keybindings, command) }
-@@ -3625,6 +3630,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3621,6 +3626,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
            case "ungroup":
              void setThreadGroups(ungrouped([thread]));
              return;

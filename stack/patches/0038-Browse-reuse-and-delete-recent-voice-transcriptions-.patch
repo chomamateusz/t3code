@@ -59,17 +59,23 @@ Tests:
   accessibility action)
 
 Port to cbbafdc59cb: Preserve upstream catalog keys and formatting before adding voice-history translations.
+
+Lint: Extract injected transcript persistence and event-only voice action handlers, preserving serialization, retry, history, cancellation and stale-release assertions.
+
+Port to ed917ee4b86d: Keep native file, haptic and ref access in production adapters while testing their pure boundaries.
 ---
  .../features/issues/IssueCommentComposer.tsx  |  15 +-
  .../components/ScheduledTaskPromptField.tsx   |  16 ++-
  .../src/features/threads/ThreadComposer.tsx   |  13 ++
- .../ComposerDictationControl.test.tsx         | 111 +++++++++++++++
- .../voice-input/ComposerDictationControl.tsx  |  22 ++-
+ .../ComposerDictationControl.test.tsx         |  73 ++++++++++
+ .../voice-input/ComposerDictationControl.tsx  |  36 ++---
  .../voice-input/VoiceInputProvider.tsx        |   2 +
  .../VoiceTranscriptHistorySheet.tsx           | 130 ++++++++++++++++++
  .../voice-input/useVoiceInputController.ts    |  14 ++
- .../voiceTranscriptHistoryStore.test.ts       |  99 +++++++++++++
- .../voiceTranscriptHistoryStore.ts            |  95 +++++++++++++
+ .../voice-input/voiceActionButtonHandlers.ts  |  35 +++++
+ .../voiceTranscriptHistoryStore.logic.ts      |  76 ++++++++++
+ .../voiceTranscriptHistoryStore.test.ts       | 103 ++++++++++++++
+ .../voiceTranscriptHistoryStore.ts            |  47 +++++++
  apps/mobile/src/i18n/translations/de.json     |  10 +-
  apps/mobile/src/i18n/translations/en.json     |  10 +-
  apps/mobile/src/i18n/translations/es.json     |  10 +-
@@ -108,9 +114,11 @@ Port to cbbafdc59cb: Preserve upstream catalog keys and formatting before adding
  .../src/voice-input/history.test.ts           |  87 ++++++++++++
  .../client-runtime/src/voice-input/history.ts |  70 ++++++++++
  .../client-runtime/src/voice-input/index.ts   |   9 ++
- 48 files changed, 1403 insertions(+), 62 deletions(-)
+ 50 files changed, 1433 insertions(+), 75 deletions(-)
  create mode 100644 apps/mobile/src/features/voice-input/ComposerDictationControl.test.tsx
  create mode 100644 apps/mobile/src/features/voice-input/VoiceTranscriptHistorySheet.tsx
+ create mode 100644 apps/mobile/src/features/voice-input/voiceActionButtonHandlers.ts
+ create mode 100644 apps/mobile/src/features/voice-input/voiceTranscriptHistoryStore.logic.ts
  create mode 100644 apps/mobile/src/features/voice-input/voiceTranscriptHistoryStore.test.ts
  create mode 100644 apps/mobile/src/features/voice-input/voiceTranscriptHistoryStore.ts
  create mode 100644 apps/web/src/components/chat/ComposerSpeechButton.browser.test.tsx
@@ -274,126 +282,89 @@ index 610adfbd752bb89f8ea02bfaacd0dc0a44111077..154c3dcf6ddac97d5c1fac0fc3c279b9
  };
 diff --git a/apps/mobile/src/features/voice-input/ComposerDictationControl.test.tsx b/apps/mobile/src/features/voice-input/ComposerDictationControl.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..daafdbfd53aa02558692286bc55b26e1d4809bc5
+index 0000000000000000000000000000000000000000..133b5cd7f29e6cffe493fa3076523ac9baf2cf3d
 --- /dev/null
 +++ b/apps/mobile/src/features/voice-input/ComposerDictationControl.test.tsx
-@@ -0,0 +1,111 @@
-+import { act, type ReactNode } from "react";
-+import { createRoot } from "react-dom/client";
-+import { expect, it, vi } from "vite-plus/test";
+@@ -0,0 +1,73 @@
++import { expect, it } from "vite-plus/test";
 +
-+interface PressableProps {
-+  readonly accessibilityLabel: string;
-+  readonly onPress?: (event: { nativeEvent: { identifier?: number } }) => void;
-+  readonly onLongPress?: () => void;
-+  readonly accessibilityActions?: ReadonlyArray<{ readonly name: string; readonly label: string }>;
-+  readonly onAccessibilityAction?: (event: { nativeEvent: { actionName: string } }) => void;
-+}
++import { voiceActionButtonHandlers } from "./voiceActionButtonHandlers";
 +
-+const mocks = vi.hoisted(() => ({
-+  pressable: null as PressableProps | null,
-+  haptics: [] as string[],
-+}));
-+
-+vi.mock("react-native", () => ({
-+  AccessibilityInfo: { sendAccessibilityEvent: () => {} },
-+  Linking: { openSettings: async () => {} },
-+  Platform: { OS: "ios" },
-+  Pressable: (props: PressableProps & { children?: ReactNode }) => {
-+    mocks.pressable = props;
-+    return null;
-+  },
-+  Text: () => null,
-+  View: () => null,
-+}));
-+vi.mock("react-native-reanimated", () => ({
-+  default: { View: () => null },
-+  Easing: { out: () => () => 0, inOut: () => () => 0, cubic: () => 0, quad: () => 0 },
-+  ReduceMotion: { System: "system" },
-+  useAnimatedStyle: () => ({}),
-+  useDerivedValue: () => ({ value: 0 }),
-+  useReducedMotion: () => false,
-+  withTiming: (value: unknown) => value,
-+}));
-+vi.mock("react-native-worklets", () => ({ scheduleOnRN: () => {} }));
-+vi.mock("expo-haptics", () => ({
-+  ImpactFeedbackStyle: { Light: "light" },
-+  impactAsync: async (style: string) => {
-+    mocks.haptics.push(style);
-+  },
-+}));
-+vi.mock("../../components/ui/AppActivityIndicator", () => ({ AppActivityIndicator: () => null }));
-+vi.mock("../../components/ui/AppText", () => ({ AppText: () => null }));
-+vi.mock("../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
-+vi.mock("../../components/ui/useAndroidControlSizing", () => ({
-+  useAndroidControlSizing: () => ({ scale: 1 }),
-+}));
-+
-+vi.mock("@react-navigation/native", () => ({ useNavigation: () => ({ navigate: () => {} }) }));
-+vi.mock("@effect/atom-react", () => ({ useAtomValue: () => null }));
-+vi.mock("../../components/ComposerSurface", () => ({ ComposerSurface: () => null }));
-+vi.mock("../layout/workspace-inspector-sheet", async () => ({
-+  InspectorSheetContext: (await import("react")).createContext(null),
-+}));
-+vi.mock("./VoiceInputProvider", () => ({ voiceInputAtom: {} }));
-+
-+import { ComposerDictationButton } from "./ComposerDictationControl";
-+
-+function renderStartAction(disabled: boolean) {
-+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-+  mocks.pressable = null;
-+  mocks.haptics = [];
-+  const calls = { start: 0, history: 0 };
-+  const root = createRoot(document.createElement("div"));
-+  act(() => {
-+    root.render(
-+      <ComposerDictationButton
-+        statusLabel={null}
-+        onStop={() => {}}
-+        state={{ phase: "idle", error: null, errorAction: null }}
-+        isAvailable
-+        disabled={disabled}
-+        onStart={() => (calls.start += 1)}
-+        onCancel={() => {}}
-+        onOpenHistory={() => (calls.history += 1)}
-+      />,
-+    );
++function startAction(disabled: boolean) {
++  const calls = { start: 0, history: 0, haptics: 0 };
++  const button = voiceActionButtonHandlers({
++    disabled,
++    icon: "mic",
++    onPress: () => {
++      calls.start += 1;
++    },
++    onOpenHistory: () => {
++      calls.history += 1;
++    },
++    historyHaptic: async () => {
++      calls.haptics += 1;
++    },
++    cancelLabel: "Cancel dictation",
++    historyLabel: "Recent transcriptions",
 +  });
-+  return { calls, unmount: () => act(() => root.unmount()) };
++  return { calls, button };
 +}
 +
 +it("opens the history on long-press or the screen reader action, not dictation", () => {
-+  const { calls, unmount } = renderStartAction(false);
-+  const button = mocks.pressable!;
++  const { calls, button } = startAction(false);
 +
 +  button.onLongPress?.();
-+  expect(calls).toEqual({ start: 0, history: 1 });
-+  expect(mocks.haptics).toEqual(["light"]);
-+
++  expect(calls).toEqual({ start: 0, history: 1, haptics: 1 });
 +  expect(button.accessibilityActions).toEqual([
 +    { name: "history", label: "Recent transcriptions" },
 +  ]);
-+  button.onAccessibilityAction?.({ nativeEvent: { actionName: "history" } });
-+  expect(calls).toEqual({ start: 0, history: 2 });
-+
-+  button.onPress?.({ nativeEvent: {} });
-+  expect(calls).toEqual({ start: 1, history: 2 });
-+  unmount();
++  button.onAccessibilityAction({ nativeEvent: { actionName: "history" } });
++  expect(calls).toEqual({ start: 0, history: 2, haptics: 2 });
++  button.onPress({ nativeEvent: {} }, null);
++  expect(calls).toEqual({ start: 1, history: 2, haptics: 2 });
 +});
 +
 +it("offers no history from a disabled microphone", () => {
-+  const { calls, unmount } = renderStartAction(true);
++  const { calls, button } = startAction(true);
++  expect(button.onLongPress).toBeUndefined();
++  expect(button.accessibilityActions).toBeUndefined();
++  button.onAccessibilityAction({ nativeEvent: { actionName: "history" } });
++  button.onPress({ nativeEvent: {} }, null);
++  expect(calls).toEqual({ start: 0, history: 0, haptics: 0 });
++});
 +
-+  expect(mocks.pressable!.onLongPress).toBeUndefined();
-+  expect(mocks.pressable!.accessibilityActions).toBeUndefined();
-+  expect(calls).toEqual({ start: 0, history: 0 });
-+  unmount();
++it("prioritizes cancellation and rejects a native press that began on another icon", () => {
++  let cancelled = 0;
++  let started = 0;
++  const touchIcon = { current: "stop.fill" as string | null };
++  const button = voiceActionButtonHandlers({
++    icon: "mic",
++    onPress: () => {
++      started += 1;
++    },
++    onCancel: () => {
++      cancelled += 1;
++    },
++    historyHaptic: async () => {},
++    cancelLabel: "Cancel dictation",
++    historyLabel: "Recent transcriptions",
++  });
++  expect(button.accessibilityActions).toEqual([{ name: "cancel", label: "Cancel dictation" }]);
++  button.onLongPress?.();
++  button.onAccessibilityAction({ nativeEvent: { actionName: "cancel" } });
++  expect(cancelled).toBe(2);
++  button.onPress({ nativeEvent: { identifier: 1 } }, touchIcon.current);
++  expect(started).toBe(0);
++  touchIcon.current = button.onTouchStart();
++  button.onPress({ nativeEvent: { identifier: 1 } }, touchIcon.current);
++  expect(started).toBe(1);
 +});
 diff --git a/apps/mobile/src/features/voice-input/ComposerDictationControl.tsx b/apps/mobile/src/features/voice-input/ComposerDictationControl.tsx
-index d23033e0e194fb6927d73ea3a750684f7c2f3959..ec7e1844ff851db0bfcbac807103fc24e7f86915 100644
+index d23033e0e194fb6927d73ea3a750684f7c2f3959..f51fb9e98e529bd7b234d81644a029ad139c1141 100644
 --- a/apps/mobile/src/features/voice-input/ComposerDictationControl.tsx
 +++ b/apps/mobile/src/features/voice-input/ComposerDictationControl.tsx
-@@ -1,6 +1,7 @@
+@@ -1,6 +1,8 @@
++import { voiceActionButtonHandlers } from "./voiceActionButtonHandlers";
  import type { VoiceInputErrorCode, VoiceInputState } from "@t3tools/client-runtime/voice-input";
  import { useAtomValue } from "@effect/atom-react";
  import { useNavigation } from "@react-navigation/native";
@@ -401,7 +372,7 @@ index d23033e0e194fb6927d73ea3a750684f7c2f3959..ec7e1844ff851db0bfcbac807103fc24
  import { useGT } from "gt-react-native";
  import { memo, use, useEffect, useRef, useState } from "react";
  import {
-@@ -168,12 +169,20 @@ function VoiceActionButton(props: {
+@@ -168,12 +170,23 @@ function VoiceActionButton(props: {
    readonly loading?: boolean;
    readonly onPress: () => void;
    readonly onCancel?: (() => void) | undefined;
@@ -413,37 +384,48 @@ index d23033e0e194fb6927d73ea3a750684f7c2f3959..ec7e1844ff851db0bfcbac807103fc24
    const loading = props.loading === true;
    const touchIcon = useRef<AppSymbolName | null>(null);
    const iconSize = Math.round((props.size === "large" ? 24 : 20) * scale);
-+  const onOpenHistory = props.disabled ? undefined : props.onOpenHistory;
-+  const openHistory = onOpenHistory
-+    ? () => {
-+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-+        onOpenHistory();
-+      }
-+    : undefined;
++  const handlers = voiceActionButtonHandlers({
++    disabled: props.disabled,
++    icon: props.icon,
++    onPress: props.onPress,
++    onCancel: props.onCancel,
++    onOpenHistory: props.onOpenHistory,
++    historyHaptic: () => Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light),
++    cancelLabel: gt`Cancel dictation`,
++    historyLabel: gt`Recent transcriptions`,
++  });
  
    return (
      <Pressable
-@@ -185,12 +194,17 @@ function VoiceActionButton(props: {
+@@ -184,23 +197,12 @@ function VoiceActionButton(props: {
+         "size-[44px] shrink-0 items-center justify-center",
          !props.disabled && "active:opacity-70",
        )}
-       accessibilityActions={
+-      accessibilityActions={
 -        props.onCancel ? [{ name: "cancel", label: gt`Cancel dictation` }] : undefined
-+        props.onCancel
-+          ? [{ name: "cancel", label: gt`Cancel dictation` }]
-+          : openHistory
-+            ? [{ name: "history", label: gt`Recent transcriptions` }]
-+            : undefined
-       }
-       onAccessibilityAction={(event) => {
-         if (event.nativeEvent.actionName === "cancel") props.onCancel?.();
-+        if (event.nativeEvent.actionName === "history") openHistory?.();
-       }}
+-      }
+-      onAccessibilityAction={(event) => {
+-        if (event.nativeEvent.actionName === "cancel") props.onCancel?.();
+-      }}
 -      onLongPress={props.onCancel}
-+      onLongPress={props.onCancel ?? openHistory}
-       disabled={props.disabled && !loading}
+-      disabled={props.disabled && !loading}
++      {...handlers}
        onTouchStart={() => {
-         touchIcon.current = props.disabled ? null : props.icon;
-@@ -289,6 +303,7 @@ export function ComposerDictationButton(props: {
+-        touchIcon.current = props.disabled ? null : props.icon;
+-      }}
+-      onPress={(event) => {
+-        // Keep the native button focused, but never let a cancelled Stop gesture start the mic.
+-        if (typeof event.nativeEvent.identifier === "number" && touchIcon.current !== props.icon)
+-          return;
+-        if (!props.disabled) props.onPress();
++        touchIcon.current = handlers.onTouchStart();
+       }}
++      onPress={(event) => handlers.onPress(event, touchIcon.current)}
++      disabled={props.disabled && !loading}
+       style={{ opacity: props.disabled && !props.loading ? 0.4 : 1 }}
+     >
+       {props.loading ? (
+@@ -289,6 +291,7 @@ export function ComposerDictationButton(props: {
    readonly onStart: () => void;
    readonly onStop: () => void;
    readonly onCancel: () => void;
@@ -451,7 +433,7 @@ index d23033e0e194fb6927d73ea3a750684f7c2f3959..ec7e1844ff851db0bfcbac807103fc24
  }) {
    const gt = useGT();
    const navigation = useNavigation();
-@@ -329,6 +344,7 @@ export function ComposerDictationButton(props: {
+@@ -329,6 +332,7 @@ export function ComposerDictationButton(props: {
        icon={recording ? "stop.fill" : "mic"}
        loading={busy}
        onCancel={busy || recording ? props.onCancel : undefined}
@@ -460,7 +442,7 @@ index d23033e0e194fb6927d73ea3a750684f7c2f3959..ec7e1844ff851db0bfcbac807103fc24
          recording
            ? props.onStop
 diff --git a/apps/mobile/src/features/voice-input/VoiceInputProvider.tsx b/apps/mobile/src/features/voice-input/VoiceInputProvider.tsx
-index 504b63a00c45a2e8e62320215c764d62c34aa1eb..092e9bd90d36e6fc416550d0e5ea6144b61829e9 100644
+index eeb31c9b089cf17797f8a3f94e68a1451c98578c..a9d103677f343403216e0382ae27c040786208a2 100644
 --- a/apps/mobile/src/features/voice-input/VoiceInputProvider.tsx
 +++ b/apps/mobile/src/features/voice-input/VoiceInputProvider.tsx
 @@ -34,6 +34,7 @@ import {
@@ -471,7 +453,7 @@ index 504b63a00c45a2e8e62320215c764d62c34aa1eb..092e9bd90d36e6fc416550d0e5ea6144
  import { makePermissionStatusAtom } from "../../lib/permissionStatusAtom";
  import {
    acquireAudioSession,
-@@ -204,6 +205,7 @@ export const voiceInputAtom = Atom.make((get) => {
+@@ -208,6 +209,7 @@ export const voiceInputAtom = Atom.make((get) => {
      },
      publishAudioLevels: (levels) => audioLevels.set(levels),
      keepAwake: () => keepScreenAwake(`voice-input:${++keepAwakeSequence}`),
@@ -654,118 +636,53 @@ index f97cd1ee7be36f7918120e1fc2d0f9bb3b6630b3..93674d4b5de9a8957845f0672a6116cb
      stop: global.stop,
      cancel: global.cancel,
      discard: useCallback(() => session.cancel(input.ownerKey), [session, input.ownerKey]),
-diff --git a/apps/mobile/src/features/voice-input/voiceTranscriptHistoryStore.test.ts b/apps/mobile/src/features/voice-input/voiceTranscriptHistoryStore.test.ts
+diff --git a/apps/mobile/src/features/voice-input/voiceActionButtonHandlers.ts b/apps/mobile/src/features/voice-input/voiceActionButtonHandlers.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..bb399ac7720e918623d033df03f5aa59d2d7a3b5
+index 0000000000000000000000000000000000000000..e5013ea665935d3212aa9d706ee14f06663539d6
 --- /dev/null
-+++ b/apps/mobile/src/features/voice-input/voiceTranscriptHistoryStore.test.ts
-@@ -0,0 +1,99 @@
-+import { expect, it } from "@effect/vitest";
-+import { vi } from "vite-plus/test";
-+
-+const disk = vi.hoisted(() => ({
-+  text: null as string | null,
-+  reads: 0,
-+  failingReads: 0,
-+  nextId: 0,
-+}));
-+
-+vi.mock("expo-file-system", () => ({
-+  Paths: { document: "documents" },
-+  Directory: class {
-+    create() {}
-+  },
-+  File: class {
-+    get exists() {
-+      return disk.text !== null;
-+    }
-+    async text() {
-+      disk.reads += 1;
-+      if (disk.failingReads > 0) {
-+        disk.failingReads -= 1;
-+        throw new Error("read failed");
++++ b/apps/mobile/src/features/voice-input/voiceActionButtonHandlers.ts
+@@ -0,0 +1,35 @@
++export function voiceActionButtonHandlers<Icon>(options: {
++  readonly disabled?: boolean | undefined;
++  readonly icon: Icon;
++  readonly onPress: () => void;
++  readonly onCancel?: (() => void) | undefined;
++  readonly onOpenHistory?: (() => void) | undefined;
++  readonly historyHaptic: () => Promise<void>;
++  readonly cancelLabel: string;
++  readonly historyLabel: string;
++}) {
++  const onOpenHistory = options.disabled ? undefined : options.onOpenHistory;
++  const openHistory = onOpenHistory
++    ? () => {
++        void options.historyHaptic().catch(() => {});
++        onOpenHistory();
 +      }
-+      return disk.text ?? "";
-+    }
-+  },
-+}));
-+vi.mock("../../lib/atomic-file", () => ({
-+  writeFileAtomically: async (_file: unknown, contents: string) => {
-+    disk.text = contents;
-+  },
-+}));
-+vi.mock("../../lib/uuid", () => ({ uuidv4: () => `id-${++disk.nextId}` }));
-+
-+async function openStore(saved: string | null) {
-+  disk.text = saved;
-+  disk.reads = 0;
-+  disk.failingReads = 0;
-+  disk.nextId = 0;
-+  vi.resetModules();
-+  return await import("./voiceTranscriptHistoryStore");
++    : undefined;
++  return {
++    accessibilityActions: options.onCancel
++      ? [{ name: "cancel", label: options.cancelLabel }]
++      : openHistory
++        ? [{ name: "history", label: options.historyLabel }]
++        : undefined,
++    onAccessibilityAction: (event: { nativeEvent: { actionName: string } }) => {
++      if (event.nativeEvent.actionName === "cancel") options.onCancel?.();
++      if (event.nativeEvent.actionName === "history") openHistory?.();
++    },
++    onLongPress: options.onCancel ?? openHistory,
++    onTouchStart: () => (options.disabled ? null : options.icon),
++    onPress: (event: { nativeEvent: { identifier?: number } }, touchIcon: Icon | null) => {
++      if (typeof event.nativeEvent.identifier === "number" && touchIcon !== options.icon) return;
++      if (!options.disabled) options.onPress();
++    },
++  };
 +}
-+
-+const savedTexts = () =>
-+  (JSON.parse(disk.text ?? "[]") as Array<{ readonly text: string }>).map((entry) => entry.text);
-+
-+it("persists recorded, removed, and cleared transcripts", async () => {
-+  const store = await openStore(null);
-+
-+  await store.recordVoiceTranscript(" first ");
-+  await store.recordVoiceTranscript("second");
-+  await store.recordVoiceTranscript("first");
-+  expect(savedTexts()).toEqual(["first", "second"]);
-+
-+  await store.removeVoiceTranscript("id-2");
-+  expect(savedTexts()).toEqual(["first"]);
-+
-+  await store.clearVoiceTranscriptHistory();
-+  expect(savedTexts()).toEqual([]);
-+});
-+
-+it("keeps saved transcripts below one recorded while the file was still loading", async () => {
-+  const saved = JSON.stringify([
-+    { id: "saved", text: "from last session", createdAt: "2026-12-01T12:00:00.000Z" },
-+  ]);
-+  const store = await openStore(saved);
-+
-+  await store.recordVoiceTranscript("new dictation");
-+
-+  expect(savedTexts()).toEqual(["new dictation", "from last session"]);
-+  expect(disk.reads).toBe(1);
-+});
-+
-+it("writes a transcript recorded while the first load failed once a later load succeeds", async () => {
-+  const saved = JSON.stringify([
-+    { id: "saved", text: "from last session", createdAt: "2026-12-01T12:00:00.000Z" },
-+  ]);
-+  const store = await openStore(saved);
-+  disk.failingReads = 1;
-+  using _consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
-+
-+  await store.recordVoiceTranscript("recorded during failed load");
-+  expect(disk.text).toBe(saved);
-+
-+  await store.ensureVoiceTranscriptHistoryLoaded();
-+
-+  expect(savedTexts()).toEqual(["recorded during failed load", "from last session"]);
-+});
-+
-+it("replaces an unreadable history file instead of failing every dictation", async () => {
-+  const store = await openStore("{not json");
-+
-+  await store.ensureVoiceTranscriptHistoryLoaded();
-+  await store.recordVoiceTranscript("still saved");
-+
-+  expect(savedTexts()).toEqual(["still saved"]);
-+});
-diff --git a/apps/mobile/src/features/voice-input/voiceTranscriptHistoryStore.ts b/apps/mobile/src/features/voice-input/voiceTranscriptHistoryStore.ts
+diff --git a/apps/mobile/src/features/voice-input/voiceTranscriptHistoryStore.logic.ts b/apps/mobile/src/features/voice-input/voiceTranscriptHistoryStore.logic.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..a26c4fcec4ccbf66aff611c1fb8cb365f46bd980
+index 0000000000000000000000000000000000000000..3fe6b31a8472912a6f067f67879353d0cbeb6dff
 --- /dev/null
-+++ b/apps/mobile/src/features/voice-input/voiceTranscriptHistoryStore.ts
-@@ -0,0 +1,95 @@
-+import { useAtomValue } from "@effect/atom-react";
++++ b/apps/mobile/src/features/voice-input/voiceTranscriptHistoryStore.logic.ts
+@@ -0,0 +1,76 @@
 +import {
 +  decodeVoiceTranscriptHistory,
 +  encodeVoiceTranscriptHistory,
@@ -773,27 +690,205 @@ index 0000000000000000000000000000000000000000..a26c4fcec4ccbf66aff611c1fb8cb365
 +  removeVoiceTranscriptHistoryEntry,
 +  type VoiceTranscriptHistoryEntry,
 +} from "@t3tools/client-runtime/voice-input";
-+import { Atom } from "effect/reactivity";
 +
-+import { writeFileAtomically } from "../../lib/atomic-file";
 +import { SerializedAsyncQueue } from "../../lib/serialized-async-queue";
-+import { uuidv4 } from "../../lib/uuid";
-+import { appAtomRegistry } from "../../state/atom-registry";
 +
 +type Entries = ReadonlyArray<VoiceTranscriptHistoryEntry>;
 +type Change = (entries: Entries) => Entries;
-+
 +const EMPTY: Entries = [];
 +
-+const voiceTranscriptHistoryAtom = Atom.make<Entries>(EMPTY).pipe(
++export function createVoiceTranscriptHistoryStore(dependencies: {
++  readonly read: () => Promise<string | null>;
++  readonly write: (contents: string) => Promise<void>;
++  readonly newEntry: () => { readonly id: string; readonly createdAt: string };
++  readonly onChange: (entries: Entries) => void;
++  readonly onLoadError: (error: unknown) => void;
++  readonly onSaveError: (error: unknown) => void;
++}) {
++  const persistenceQueue = new SerializedAsyncQueue();
++  let entries: Entries = EMPTY;
++  let loadPromise: Promise<void> | null = null;
++  let loaded = false;
++  let changesBeforeLoad: Change[] = [];
++  const setEntries = (next: Entries) => {
++    entries = next;
++    dependencies.onChange(next);
++  };
++  const ensureVoiceTranscriptHistoryLoaded = (): Promise<void> => {
++    loadPromise ??= persistenceQueue
++      .run(async () => {
++        const saved = await dependencies.read();
++        const stored = saved === null ? EMPTY : decodeVoiceTranscriptHistory(saved);
++        const pending = changesBeforeLoad;
++        const merged = pending.reduce((current, change) => change(current), stored);
++        changesBeforeLoad = [];
++        loaded = true;
++        setEntries(merged);
++        if (pending.length > 0) await dependencies.write(encodeVoiceTranscriptHistory(merged));
++      })
++      .catch((error: unknown) => {
++        loadPromise = null;
++        dependencies.onLoadError(error);
++      });
++    return loadPromise;
++  };
++  const update = (change: Change): Promise<void> => {
++    const next = change(entries);
++    if (next === entries) return Promise.resolve();
++    setEntries(next);
++    if (!loaded) changesBeforeLoad.push(change);
++    void ensureVoiceTranscriptHistoryLoaded();
++    return persistenceQueue
++      .run(async () => {
++        if (!loaded) return;
++        await dependencies.write(encodeVoiceTranscriptHistory(entries));
++      })
++      .catch((error: unknown) => {
++        dependencies.onSaveError(error);
++      });
++  };
++  return {
++    ensureVoiceTranscriptHistoryLoaded,
++    recordVoiceTranscript: (text: string) => {
++      const { id, createdAt } = dependencies.newEntry();
++      return update((current) => recordVoiceTranscriptHistoryEntry(current, text, createdAt, id));
++    },
++    removeVoiceTranscript: (id: string) =>
++      update((current) => removeVoiceTranscriptHistoryEntry(current, id)),
++    clearVoiceTranscriptHistory: () =>
++      update((current) => (current.length === 0 ? current : EMPTY)),
++  };
++}
+diff --git a/apps/mobile/src/features/voice-input/voiceTranscriptHistoryStore.test.ts b/apps/mobile/src/features/voice-input/voiceTranscriptHistoryStore.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..1897db07cd01db7d88339d66cd14ecdd40ada54d
+--- /dev/null
++++ b/apps/mobile/src/features/voice-input/voiceTranscriptHistoryStore.test.ts
+@@ -0,0 +1,103 @@
++import { expect, it } from "@effect/vitest";
++import type { VoiceTranscriptHistoryEntry } from "@t3tools/client-runtime/voice-input";
++
++import { createVoiceTranscriptHistoryStore } from "./voiceTranscriptHistoryStore.logic";
++
++function openStore(saved: string | null) {
++  const disk = { text: saved, reads: 0, failingReads: 0 };
++  let nextId = 0;
++  let entries: ReadonlyArray<VoiceTranscriptHistoryEntry> = [];
++  const errors: unknown[] = [];
++  const store = createVoiceTranscriptHistoryStore({
++    read: async () => {
++      disk.reads += 1;
++      if (disk.failingReads > 0) {
++        disk.failingReads -= 1;
++        throw new Error("read failed");
++      }
++      return disk.text;
++    },
++    write: async (contents) => {
++      disk.text = contents;
++    },
++    newEntry: () => ({ id: `id-${++nextId}`, createdAt: "2026-12-01T12:01:00.000Z" }),
++    onChange: (next) => {
++      entries = next;
++    },
++    onLoadError: (error) => {
++      errors.push(error);
++    },
++    onSaveError: (error) => {
++      errors.push(error);
++    },
++  });
++  return {
++    store,
++    disk,
++    errors,
++    currentTexts: () => entries.map((entry) => entry.text),
++    savedTexts: () =>
++      (JSON.parse(disk.text ?? "[]") as Array<{ readonly text: string }>).map(
++        (entry) => entry.text,
++      ),
++  };
++}
++
++it("persists recorded, removed, and cleared transcripts", async () => {
++  const { store, savedTexts, currentTexts } = openStore(null);
++
++  await store.recordVoiceTranscript(" first ");
++  await store.recordVoiceTranscript("second");
++  await store.recordVoiceTranscript("first");
++  expect(savedTexts()).toEqual(["first", "second"]);
++  expect(currentTexts()).toEqual(savedTexts());
++
++  await store.removeVoiceTranscript("id-2");
++  expect(savedTexts()).toEqual(["first"]);
++  expect(currentTexts()).toEqual(savedTexts());
++
++  await store.clearVoiceTranscriptHistory();
++  expect(savedTexts()).toEqual([]);
++  expect(currentTexts()).toEqual([]);
++});
++
++it("keeps saved transcripts below one recorded while the file was still loading", async () => {
++  const saved = JSON.stringify([
++    { id: "saved", text: "from last session", createdAt: "2026-12-01T12:00:00.000Z" },
++  ]);
++  const { store, disk, savedTexts, currentTexts } = openStore(saved);
++
++  await store.recordVoiceTranscript("new dictation");
++
++  expect(savedTexts()).toEqual(["new dictation", "from last session"]);
++  expect(currentTexts()).toEqual(savedTexts());
++  expect(disk.reads).toBe(1);
++});
++
++it("writes a transcript recorded while the first load failed once a later load succeeds", async () => {
++  const saved = JSON.stringify([
++    { id: "saved", text: "from last session", createdAt: "2026-12-01T12:00:00.000Z" },
++  ]);
++  const { store, disk, errors, savedTexts, currentTexts } = openStore(saved);
++  disk.failingReads = 1;
++
++  await store.recordVoiceTranscript("recorded during failed load");
++  expect(disk.text).toBe(saved);
++  expect(errors).toHaveLength(1);
++  expect(currentTexts()).toEqual(["recorded during failed load"]);
++
++  await store.ensureVoiceTranscriptHistoryLoaded();
++
++  expect(savedTexts()).toEqual(["recorded during failed load", "from last session"]);
++  expect(currentTexts()).toEqual(savedTexts());
++});
++
++it("replaces an unreadable history file instead of failing every dictation", async () => {
++  const { store, savedTexts, currentTexts } = openStore("{not json");
++
++  await store.ensureVoiceTranscriptHistoryLoaded();
++  await store.recordVoiceTranscript("still saved");
++
++  expect(savedTexts()).toEqual(["still saved"]);
++  expect(currentTexts()).toEqual(savedTexts());
++});
+diff --git a/apps/mobile/src/features/voice-input/voiceTranscriptHistoryStore.ts b/apps/mobile/src/features/voice-input/voiceTranscriptHistoryStore.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b998619b63f8984d8f6822059c072ce49daa403b
+--- /dev/null
++++ b/apps/mobile/src/features/voice-input/voiceTranscriptHistoryStore.ts
+@@ -0,0 +1,47 @@
++import { useAtomValue } from "@effect/atom-react";
++import type { VoiceTranscriptHistoryEntry } from "@t3tools/client-runtime/voice-input";
++import { Atom } from "effect/reactivity";
++
++import { writeFileAtomically } from "../../lib/atomic-file";
++import { uuidv4 } from "../../lib/uuid";
++import { appAtomRegistry } from "../../state/atom-registry";
++import { createVoiceTranscriptHistoryStore } from "./voiceTranscriptHistoryStore.logic";
++
++type Entries = ReadonlyArray<VoiceTranscriptHistoryEntry>;
++
++const voiceTranscriptHistoryAtom = Atom.make<Entries>([]).pipe(
 +  Atom.keepAlive,
 +  Atom.withLabel("mobile:voice-transcript-history"),
 +);
-+
-+const persistenceQueue = new SerializedAsyncQueue();
-+let loadPromise: Promise<void> | null = null;
-+let loaded = false;
-+let changesBeforeLoad: Change[] = [];
 +
 +async function historyFile() {
 +  const { Directory, File, Paths } = await import("expo-file-system");
@@ -802,63 +897,29 @@ index 0000000000000000000000000000000000000000..a26c4fcec4ccbf66aff611c1fb8cb365
 +  return new File(directory, "history.json");
 +}
 +
-+export function ensureVoiceTranscriptHistoryLoaded(): Promise<void> {
-+  loadPromise ??= persistenceQueue
-+    .run(async () => {
-+      const file = await historyFile();
-+      const stored = file.exists ? decodeVoiceTranscriptHistory(await file.text()) : EMPTY;
-+      const pending = changesBeforeLoad;
-+      const merged = pending.reduce((entries, change) => change(entries), stored);
-+      changesBeforeLoad = [];
-+      loaded = true;
-+      appAtomRegistry.set(voiceTranscriptHistoryAtom, merged);
-+      if (pending.length > 0) {
-+        await writeFileAtomically(file, encodeVoiceTranscriptHistory(merged));
-+      }
-+    })
-+    .catch((error: unknown) => {
-+      loadPromise = null;
-+      console.error("[VOICE-HISTORY] Failed to load voice transcript history.", error);
-+    });
-+  return loadPromise;
-+}
++const store = createVoiceTranscriptHistoryStore({
++  read: async () => {
++    const file = await historyFile();
++    return file.exists ? file.text() : null;
++  },
++  write: async (contents) => writeFileAtomically(await historyFile(), contents),
++  newEntry: () => ({ id: uuidv4(), createdAt: new Date().toISOString() }),
++  onChange: (entries) => appAtomRegistry.set(voiceTranscriptHistoryAtom, entries),
++  onLoadError: (error) =>
++    console.error("[VOICE-HISTORY] Failed to load voice transcript history.", error),
++  onSaveError: (error) =>
++    console.error("[VOICE-HISTORY] Failed to save voice transcript history.", error),
++});
 +
-+function update(change: Change): Promise<void> {
-+  const current = appAtomRegistry.get(voiceTranscriptHistoryAtom);
-+  const next = change(current);
-+  if (next === current) return Promise.resolve();
-+  appAtomRegistry.set(voiceTranscriptHistoryAtom, next);
-+  if (!loaded) changesBeforeLoad.push(change);
-+  void ensureVoiceTranscriptHistoryLoaded();
-+  return persistenceQueue
-+    .run(async () => {
-+      if (!loaded) return;
-+      await writeFileAtomically(
-+        await historyFile(),
-+        encodeVoiceTranscriptHistory(appAtomRegistry.get(voiceTranscriptHistoryAtom)),
-+      );
-+    })
-+    .catch((error: unknown) => {
-+      console.error("[VOICE-HISTORY] Failed to save voice transcript history.", error);
-+    });
-+}
++export const {
++  ensureVoiceTranscriptHistoryLoaded,
++  recordVoiceTranscript,
++  removeVoiceTranscript,
++  clearVoiceTranscriptHistory,
++} = store;
 +
 +export function useVoiceTranscriptHistory(): Entries {
 +  return useAtomValue(voiceTranscriptHistoryAtom);
-+}
-+
-+export function recordVoiceTranscript(text: string): Promise<void> {
-+  const id = uuidv4();
-+  const createdAt = new Date().toISOString();
-+  return update((entries) => recordVoiceTranscriptHistoryEntry(entries, text, createdAt, id));
-+}
-+
-+export function removeVoiceTranscript(id: string): Promise<void> {
-+  return update((entries) => removeVoiceTranscriptHistoryEntry(entries, id));
-+}
-+
-+export function clearVoiceTranscriptHistory(): Promise<void> {
-+  return update((entries) => (entries.length === 0 ? entries : EMPTY));
 +}
 diff --git a/apps/mobile/src/i18n/translations/de.json b/apps/mobile/src/i18n/translations/de.json
 index e2e7ee19a942663494242f840f456da4c5032bec..7a671a353bf82f54b558fa3b767b97ef47689705 100644
@@ -1447,10 +1508,10 @@ index 5e0dbc53a61a1418683cd7604274e058dfd38bbe..990c56597ee778a910b90350146f22c3
          async () => {
            await using screen = await render(
 diff --git a/apps/web/src/i18n/translations/de.json b/apps/web/src/i18n/translations/de.json
-index cffb7bbe6ede443c55bb4ff1c3de33770043e646..eeb0517f7170391e8f64ec24efa78400fcc30e45 100644
+index a23cf495d23fce73a810b26d1e9a0cccbbc08261..a7bc77f79f2773090245f029e5f31f22a7be4958 100644
 --- a/apps/web/src/i18n/translations/de.json
 +++ b/apps/web/src/i18n/translations/de.json
-@@ -23554,5 +23554,12 @@
+@@ -23555,5 +23555,12 @@
    "1b8cfc667adcf52e": "Threads bei deiner letzten Nachricht öffnen auf Standard zurücksetzen",
    "e49e4b1059a2797c": "scrollen position anker springen unten ende letzte nachricht antwort anfang lesen",
    "f2e105ed82b1ed6f": "Übersprungene Einträge werden geladen…",
@@ -1465,10 +1526,10 @@ index cffb7bbe6ede443c55bb4ff1c3de33770043e646..eeb0517f7170391e8f64ec24efa78400
 +  "e02101e255aca2a2": "Das Transkript konnte nicht in die Zwischenablage kopiert werden."
  }
 diff --git a/apps/web/src/i18n/translations/en.json b/apps/web/src/i18n/translations/en.json
-index 1157af4dcab78f45a5d99c6096f4d33046799495..e366ae22b0252634d82684c5064fb350bbd9af77 100644
+index feac83c4d1e887250c15c0ea1657742a1080467a..1ad7141c564a6e95587b47ce9ccc34dfc1693a2e 100644
 --- a/apps/web/src/i18n/translations/en.json
 +++ b/apps/web/src/i18n/translations/en.json
-@@ -23179,5 +23179,12 @@
+@@ -23180,5 +23180,12 @@
    "1b8cfc667adcf52e": "Reset open threads at your last message to default",
    "e49e4b1059a2797c": "scroll position anchor jump bottom end last message reply start reading",
    "f2e105ed82b1ed6f": "Loading skipped items…",
@@ -1483,10 +1544,10 @@ index 1157af4dcab78f45a5d99c6096f4d33046799495..e366ae22b0252634d82684c5064fb350
 +  "e02101e255aca2a2": "Failed to copy the transcript to the clipboard."
  }
 diff --git a/apps/web/src/i18n/translations/es.json b/apps/web/src/i18n/translations/es.json
-index 315211bf97a975a511cecae944a05576dcb3c7df..1f8b133295e123ddcdaad3aa8a8c01a75adc4829 100644
+index 5efc5f27adcf6824f843addd036bbf2651550f02..4d57275032789be13507ab03f5b0b96e1f434c6f 100644
 --- a/apps/web/src/i18n/translations/es.json
 +++ b/apps/web/src/i18n/translations/es.json
-@@ -23483,5 +23483,12 @@
+@@ -23484,5 +23484,12 @@
    "1b8cfc667adcf52e": "Restablecer abrir los hilos en tu último mensaje",
    "e49e4b1059a2797c": "desplazamiento posición anclar saltar abajo final último mensaje respuesta inicio leer",
    "f2e105ed82b1ed6f": "Cargando elementos omitidos…",
@@ -1501,10 +1562,10 @@ index 315211bf97a975a511cecae944a05576dcb3c7df..1f8b133295e123ddcdaad3aa8a8c01a7
 +  "e02101e255aca2a2": "No se pudo copiar la transcripción al portapapeles."
  }
 diff --git a/apps/web/src/i18n/translations/fr.json b/apps/web/src/i18n/translations/fr.json
-index a08ce395296a023a643d94ce9cc7aad1e024f3cb..003afdfef5a96e1d584ccc3d7401defc6d07dcda 100644
+index 366e7fa70a0389f82aa7e25fff49ece8fa6759c9..774289962118ecbfbab6489d44f108d7a175511b 100644
 --- a/apps/web/src/i18n/translations/fr.json
 +++ b/apps/web/src/i18n/translations/fr.json
-@@ -23591,5 +23591,12 @@
+@@ -23592,5 +23592,12 @@
    "1b8cfc667adcf52e": "Réinitialiser l’ouverture des fils à votre dernier message",
    "e49e4b1059a2797c": "défilement position ancre sauter bas fin dernier message réponse début lire",
    "f2e105ed82b1ed6f": "Chargement des éléments ignorés…",
@@ -1519,10 +1580,10 @@ index a08ce395296a023a643d94ce9cc7aad1e024f3cb..003afdfef5a96e1d584ccc3d7401defc
 +  "e02101e255aca2a2": "Impossible de copier la transcription dans le presse-papiers."
  }
 diff --git a/apps/web/src/i18n/translations/ja.json b/apps/web/src/i18n/translations/ja.json
-index 625bc9a445569041d52eb16a4c319efecf50327e..78b4386de2874a90ad58fd8133311faab22dead5 100644
+index dfaeddb662f0aa3f7d8420ab670dc07b21ec6488..c70b6220a781c55f1115b63b21bb6ee64eacbdef 100644
 --- a/apps/web/src/i18n/translations/ja.json
 +++ b/apps/web/src/i18n/translations/ja.json
-@@ -22437,5 +22437,12 @@
+@@ -22438,5 +22438,12 @@
    "1b8cfc667adcf52e": "スレッドを最後のメッセージから開く設定をデフォルトに戻す",
    "e49e4b1059a2797c": "スクロール 位置 アンカー ジャンプ 下 末尾 最後のメッセージ 返信 先頭 読む",
    "f2e105ed82b1ed6f": "スキップした項目を読み込んでいます…",
@@ -1537,10 +1598,10 @@ index 625bc9a445569041d52eb16a4c319efecf50327e..78b4386de2874a90ad58fd8133311faa
 +  "e02101e255aca2a2": "文字起こしをクリップボードにコピーできませんでした。"
  }
 diff --git a/apps/web/src/i18n/translations/ko.json b/apps/web/src/i18n/translations/ko.json
-index 51f39872b540b257e0db8339d1dda169aa2bb6a1..126d33e5fe48ff7391b6d0d2feed24c8d829e026 100644
+index e210f837d9d2fd8adb493a30ad0012a11540f4a5..d33c8c799ea58474e07f8600bda478367e1e08bf 100644
 --- a/apps/web/src/i18n/translations/ko.json
 +++ b/apps/web/src/i18n/translations/ko.json
-@@ -22264,5 +22264,12 @@
+@@ -22265,5 +22265,12 @@
    "1b8cfc667adcf52e": "마지막 메시지에서 스레드 열기를 기본값으로 재설정",
    "e49e4b1059a2797c": "스크롤 위치 고정 이동 아래 끝 마지막 메시지 답변 시작 읽기",
    "f2e105ed82b1ed6f": "건너뛴 항목을 불러오는 중…",
@@ -1555,10 +1616,10 @@ index 51f39872b540b257e0db8339d1dda169aa2bb6a1..126d33e5fe48ff7391b6d0d2feed24c8
 +  "e02101e255aca2a2": "받아쓰기를 클립보드에 복사하지 못했습니다."
  }
 diff --git a/apps/web/src/i18n/translations/pl.json b/apps/web/src/i18n/translations/pl.json
-index 89d69e93d2003c2ba867095473537a3067302322..94c303f0cad1f73ddb1b367253675f37ae59e8ef 100644
+index cb3c0cec32e1db64864e9252b1f62ef43e546cad..42d78d89b6b9a05ef0ac0e8a732ed86082d47482 100644
 --- a/apps/web/src/i18n/translations/pl.json
 +++ b/apps/web/src/i18n/translations/pl.json
-@@ -25166,5 +25166,12 @@
+@@ -25167,5 +25167,12 @@
    "1b8cfc667adcf52e": "Przywróć domyślne otwieranie wątków od ostatniej wiadomości",
    "e49e4b1059a2797c": "przewijanie pozycja kotwica skok dół koniec ostatnia wiadomość odpowiedź początek czytanie",
    "f2e105ed82b1ed6f": "Wczytywanie pominiętych elementów…",
@@ -1573,10 +1634,10 @@ index 89d69e93d2003c2ba867095473537a3067302322..94c303f0cad1f73ddb1b367253675f37
 +  "e02101e255aca2a2": "Nie udało się skopiować transkrypcji do schowka."
  }
 diff --git a/apps/web/src/i18n/translations/pt-BR.json b/apps/web/src/i18n/translations/pt-BR.json
-index 7e7ae46a86be77e8f51592daec95dedc1de82ef1..35b7419b6b9c198671f7a9042b08c0f992faf176 100644
+index 0deeba1f3414e0cfff0c2dd004e81485222b1c6b..99b57cbc72422b0e49eab5e0be5af2e586322c8f 100644
 --- a/apps/web/src/i18n/translations/pt-BR.json
 +++ b/apps/web/src/i18n/translations/pt-BR.json
-@@ -23492,5 +23492,12 @@
+@@ -23493,5 +23493,12 @@
    "1b8cfc667adcf52e": "Redefinir abrir conversas na sua última mensagem para o padrão",
    "e49e4b1059a2797c": "rolagem posição âncora pular baixo fim última mensagem resposta início ler",
    "f2e105ed82b1ed6f": "Carregando itens ignorados…",
@@ -1591,10 +1652,10 @@ index 7e7ae46a86be77e8f51592daec95dedc1de82ef1..35b7419b6b9c198671f7a9042b08c0f9
 +  "e02101e255aca2a2": "Não foi possível copiar a transcrição para a área de transferência."
  }
 diff --git a/apps/web/src/i18n/translations/ru.json b/apps/web/src/i18n/translations/ru.json
-index 0e072888c6522409824d9d9647e95c4d04ef48c0..b55cef4483ae2ce3f66cd6effb4709a7637a5262 100644
+index 613ddf95b19391d4880100ef348c941002d3c277..ae2fc1e928d19355d3420c7b4406c7071fa44c68 100644
 --- a/apps/web/src/i18n/translations/ru.json
 +++ b/apps/web/src/i18n/translations/ru.json
-@@ -25006,5 +25006,12 @@
+@@ -25007,5 +25007,12 @@
    "1b8cfc667adcf52e": "Сбросить открытие тредов с последнего сообщения",
    "e49e4b1059a2797c": "прокрутка позиция якорь переход низ конец последнее сообщение ответ начало чтение",
    "f2e105ed82b1ed6f": "Загрузка пропущенных элементов…",
@@ -1609,10 +1670,10 @@ index 0e072888c6522409824d9d9647e95c4d04ef48c0..b55cef4483ae2ce3f66cd6effb4709a7
 +  "e02101e255aca2a2": "Не удалось скопировать расшифровку в буфер обмена."
  }
 diff --git a/apps/web/src/i18n/translations/sv.json b/apps/web/src/i18n/translations/sv.json
-index 76ce238b70b57d644aceb5b579ecc34ba0a0f7ed..18c150f34527c80245e4836ee9b943b1ce8aef48 100644
+index 21b1d9eacd70ec3bfca773646443061c95512b0f..dc4a4a7ff3484f442031ffd9b1c3ca8a90799474 100644
 --- a/apps/web/src/i18n/translations/sv.json
 +++ b/apps/web/src/i18n/translations/sv.json
-@@ -23320,5 +23320,12 @@
+@@ -23321,5 +23321,12 @@
    "1b8cfc667adcf52e": "Återställ öppna trådar vid ditt senaste meddelande",
    "e49e4b1059a2797c": "rulla position ankare hoppa botten slut senaste meddelande svar början läsa",
    "f2e105ed82b1ed6f": "Läser in överhoppade objekt…",
@@ -1627,10 +1688,10 @@ index 76ce238b70b57d644aceb5b579ecc34ba0a0f7ed..18c150f34527c80245e4836ee9b943b1
 +  "e02101e255aca2a2": "Det gick inte att kopiera transkriptionen till urklipp."
  }
 diff --git a/apps/web/src/i18n/translations/zh.json b/apps/web/src/i18n/translations/zh.json
-index add9f4e4b9d056aa64f1b4c939ce106602b3c3bc..02ea2129400d2a09335690d00510cdbf44ada114 100644
+index 7c3e8c845a78bb553ddba071ddee11443c3b8a77..82078b96b249ffa7b272bdf6873216270c4b9b29 100644
 --- a/apps/web/src/i18n/translations/zh.json
 +++ b/apps/web/src/i18n/translations/zh.json
-@@ -21885,5 +21885,12 @@
+@@ -21886,5 +21886,12 @@
    "1b8cfc667adcf52e": "将在最后一条消息处打开线程重置为默认值",
    "e49e4b1059a2797c": "滚动 位置 锚定 跳转 底部 末尾 最后消息 回复 开头 阅读",
    "f2e105ed82b1ed6f": "正在加载跳过的项目…",

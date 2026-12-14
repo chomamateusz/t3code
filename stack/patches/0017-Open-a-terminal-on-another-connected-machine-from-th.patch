@@ -157,6 +157,10 @@ Tests:
   compiler check on 13 files all passed.
 
 Port to d6af543d8f: upstream 5226f5ba64 (#49477) loads ThreadTerminalDrawer lazily inside Suspense. PersistentThreadTerminals.tsx imports RemoteTerminalPresentation as a type only, so the drawer chunk stays deferred, and passes remoteTerminalsById and the machine menu to the lazy drawer inside upstream's Suspense wrapper.
+
+Lint: Extract the remote-close controller with explicit transport and permission dependencies and test actual terminal store state.
+
+Port to ed917ee4b86d: Preserve pending-close retry, in-flight deduplication and remote-only thread close behavior.
 ---
  apps/server/src/terminal/Manager.test.ts      |  28 +++
  apps/server/src/terminal/Manager.ts           |   6 +
@@ -170,8 +174,9 @@ Port to d6af543d8f: upstream 5226f5ba64 (#49477) loads ThreadTerminalDrawer lazi
  .../settings/ProjectSettingsPanel.tsx         |   4 +
  .../terminal/NewTerminalMachineMenu.tsx       | 112 ++++++++++++
  .../RemoteTerminalCloseCoordinator.tsx        |  28 +++
- .../terminal/remoteTerminalClose.test.ts      | 108 +++++++++++
- .../terminal/remoteTerminalClose.ts           |  68 +++++++
+ .../terminal/remoteTerminalClose.test.ts      |  98 ++++++++++
+ .../terminal/remoteTerminalClose.ts           |  26 +++
+ .../terminal/remoteTerminalCloser.ts          |  45 +++++
  .../terminal/useThreadTerminalActions.ts      | 106 ++++++++++-
  ...useRightPanelSurfaceClose.browser.test.tsx |   4 +
  .../useThreadActions.permissions.test.ts      |  18 +-
@@ -184,13 +189,14 @@ Port to d6af543d8f: upstream 5226f5ba64 (#49477) loads ThreadTerminalDrawer lazi
  apps/web/src/terminalUiStateStore.ts          | 173 +++++++++++++++---
  docs/user/terminal.md                         |   8 +
  packages/contracts/src/terminal.ts            |   6 +-
- 26 files changed, 986 insertions(+), 89 deletions(-)
+ 27 files changed, 979 insertions(+), 89 deletions(-)
  create mode 100644 apps/web/src/components/PersistentThreadTerminals.logic.test.ts
  create mode 100644 apps/web/src/components/PersistentThreadTerminals.logic.ts
  create mode 100644 apps/web/src/components/terminal/NewTerminalMachineMenu.tsx
  create mode 100644 apps/web/src/components/terminal/RemoteTerminalCloseCoordinator.tsx
  create mode 100644 apps/web/src/components/terminal/remoteTerminalClose.test.ts
  create mode 100644 apps/web/src/components/terminal/remoteTerminalClose.ts
+ create mode 100644 apps/web/src/components/terminal/remoteTerminalCloser.ts
 
 diff --git a/apps/server/src/terminal/Manager.test.ts b/apps/server/src/terminal/Manager.test.ts
 index aecea1184fb801e164099a9a698b3519136cd56d..767a29baa06cba22c64b29b7367fc2258598f2ab 100644
@@ -1218,40 +1224,31 @@ index 0000000000000000000000000000000000000000..07854ebc726c9875f230d07435d13682
 +}
 diff --git a/apps/web/src/components/terminal/remoteTerminalClose.test.ts b/apps/web/src/components/terminal/remoteTerminalClose.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..528fae14233ec58a9e92d0008b222588ff14e781
+index 0000000000000000000000000000000000000000..b2977c1182bfe2c974b732e366bc7edafd71dfcd
 --- /dev/null
 +++ b/apps/web/src/components/terminal/remoteTerminalClose.test.ts
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,98 @@
 +import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 +import { EnvironmentId, ThreadId } from "@t3tools/contracts";
-+import * as Cause from "effect/Cause";
-+import { AsyncResult } from "effect/reactivity";
-+import { describe, expect, it, vi } from "vite-plus/test";
++import { describe, expect, it } from "vite-plus/test";
 +
 +import {
 +  selectThreadRemoteTerminals,
 +  selectThreadTerminalUiState,
 +  useTerminalUiStateStore,
 +} from "../../terminalUiStateStore";
-+import {
-+  closeRemoteTerminalSession,
-+  closeRemoteTerminalTab,
-+  closeThreadRemoteTerminals,
-+} from "./remoteTerminalClose";
++import { createRemoteTerminalCloser } from "./remoteTerminalCloser";
 +
-+const state = vi.hoisted(() => ({ canOperate: false, closeFails: false, closes: 0 }));
-+
-+vi.mock("../../rpc/atomRegistry", () => ({ appAtomRegistry: {} }));
-+vi.mock("../../state/terminal", () => ({ terminalEnvironment: { close: {} } }));
-+vi.mock("../../state/session", () => ({ readEnvironmentScope: () => state.canOperate }));
-+vi.mock("@t3tools/client-runtime/state/runtime", () => ({
-+  runAtomCommand: async () => {
-+    state.closes += 1;
-+    return state.closeFails
-+      ? AsyncResult.failure(Cause.fail(new Error("unreachable")))
-+      : AsyncResult.success(undefined);
-+  },
-+}));
++const state = { canOperate: false, closeFails: false, closes: 0 };
++const { closeRemoteTerminalSession, closeRemoteTerminalTab, closeThreadRemoteTerminals } =
++  createRemoteTerminalCloser({
++    getStore: useTerminalUiStateStore.getState,
++    canOperate: () => state.canOperate,
++    close: async () => {
++      state.closes += 1;
++      return !state.closeFails;
++    },
++  });
 +
 +const target = {
 +  environmentId: EnvironmentId.make("environment-laptop"),
@@ -1286,7 +1283,6 @@ index 0000000000000000000000000000000000000000..528fae14233ec58a9e92d0008b222588
 +    state.canOperate = true;
 +    state.closeFails = true;
 +    const sending = closeRemoteTerminalSession(target);
-+    // Recorded before the request settles, so a reload mid-close still retries it.
 +    expect(pending()).toEqual([target]);
 +    await sending;
 +
@@ -1332,77 +1328,86 @@ index 0000000000000000000000000000000000000000..528fae14233ec58a9e92d0008b222588
 +});
 diff --git a/apps/web/src/components/terminal/remoteTerminalClose.ts b/apps/web/src/components/terminal/remoteTerminalClose.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..a299d7c8f511d3c8864c8480bcc54ae7f77f8794
+index 0000000000000000000000000000000000000000..f3629e8b456d6f6012b02e146a26c4746c51c77a
 --- /dev/null
 +++ b/apps/web/src/components/terminal/remoteTerminalClose.ts
-@@ -0,0 +1,68 @@
-+import {
-+  AuthTerminalOperateScope,
-+  type EnvironmentId,
-+  type ScopedThreadRef,
-+} from "@t3tools/contracts";
+@@ -0,0 +1,26 @@
++import { AuthTerminalOperateScope } from "@t3tools/contracts";
 +import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 +
 +import { appAtomRegistry } from "../../rpc/atomRegistry";
 +import { readEnvironmentScope } from "../../state/session";
 +import { terminalEnvironment } from "../../state/terminal";
++import { useTerminalUiStateStore } from "../../terminalUiStateStore";
++import { createRemoteTerminalCloser } from "./remoteTerminalCloser";
++
++export const { closeRemoteTerminalSession, closeRemoteTerminalTab, closeThreadRemoteTerminals } =
++  createRemoteTerminalCloser({
++    getStore: useTerminalUiStateStore.getState,
++    canOperate: (environmentId) => readEnvironmentScope(environmentId, AuthTerminalOperateScope),
++    close: async (target) => {
++      const result = await runAtomCommand(
++        appAtomRegistry,
++        terminalEnvironment.close,
++        {
++          environmentId: target.environmentId,
++          input: { threadId: target.threadId, terminalId: target.terminalId, deleteHistory: true },
++        },
++        { label: "terminal close", reportFailure: false },
++      );
++      return result._tag === "Success";
++    },
++  });
+diff --git a/apps/web/src/components/terminal/remoteTerminalCloser.ts b/apps/web/src/components/terminal/remoteTerminalCloser.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..83014a8ee0e4cc365669dcbfd3ccb18e34513a33
+--- /dev/null
++++ b/apps/web/src/components/terminal/remoteTerminalCloser.ts
+@@ -0,0 +1,45 @@
++import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
++
 +import {
 +  type PendingRemoteClose,
 +  selectThreadRemoteTerminals,
-+  useTerminalUiStateStore,
++  type useTerminalUiStateStore,
 +} from "../../terminalUiStateStore";
 +
-+const inFlight = new Set<string>();
-+
-+/**
-+ * Closes a terminal this client opened on another environment. The close is recorded before it
-+ * is sent and forgotten only once it lands, so a reload, an offline machine or a failed request
-+ * leaves it queued for `RemoteTerminalCloseCoordinator`: nothing else would ever end that shell.
-+ */
-+export async function closeRemoteTerminalSession(target: PendingRemoteClose): Promise<void> {
-+  const store = useTerminalUiStateStore.getState();
-+  store.queueRemoteClose(target);
-+  const key = JSON.stringify([target.environmentId, target.threadId, target.terminalId]);
-+  if (inFlight.has(key) || !readEnvironmentScope(target.environmentId, AuthTerminalOperateScope)) {
-+    return;
-+  }
-+  inFlight.add(key);
-+  try {
-+    const result = await runAtomCommand(
-+      appAtomRegistry,
-+      terminalEnvironment.close,
-+      {
-+        environmentId: target.environmentId,
-+        input: { threadId: target.threadId, terminalId: target.terminalId, deleteHistory: true },
-+      },
-+      { label: "terminal close", reportFailure: false },
++export function createRemoteTerminalCloser(dependencies: {
++  readonly getStore: typeof useTerminalUiStateStore.getState;
++  readonly canOperate: (environmentId: EnvironmentId) => boolean;
++  readonly close: (target: PendingRemoteClose) => Promise<boolean>;
++}) {
++  const inFlight = new Set<string>();
++  const closeRemoteTerminalSession = async (target: PendingRemoteClose): Promise<void> => {
++    const store = dependencies.getStore();
++    store.queueRemoteClose(target);
++    const key = JSON.stringify([target.environmentId, target.threadId, target.terminalId]);
++    if (inFlight.has(key) || !dependencies.canOperate(target.environmentId)) return;
++    inFlight.add(key);
++    try {
++      if (await dependencies.close(target)) store.forgetRemoteClose(target);
++    } finally {
++      inFlight.delete(key);
++    }
++  };
++  const closeRemoteTerminalTab = (
++    threadRef: ScopedThreadRef,
++    environmentId: EnvironmentId,
++    terminalId: string,
++  ): void => {
++    void closeRemoteTerminalSession({ environmentId, threadId: threadRef.threadId, terminalId });
++    dependencies.getStore().closeTerminal(threadRef, terminalId);
++  };
++  const closeThreadRemoteTerminals = (threadRef: ScopedThreadRef): void => {
++    const remoteTerminals = selectThreadRemoteTerminals(
++      dependencies.getStore().remoteTerminalsByThreadKey,
++      threadRef,
 +    );
-+    if (result._tag === "Success") store.forgetRemoteClose(target);
-+  } finally {
-+    inFlight.delete(key);
-+  }
-+}
-+
-+export function closeRemoteTerminalTab(
-+  threadRef: ScopedThreadRef,
-+  environmentId: EnvironmentId,
-+  terminalId: string,
-+): void {
-+  void closeRemoteTerminalSession({ environmentId, threadId: threadRef.threadId, terminalId });
-+  // A tab left behind would reopen the shell on that machine when the thread is viewed.
-+  useTerminalUiStateStore.getState().closeTerminal(threadRef, terminalId);
-+}
-+
-+// The thread's server closes its own terminals on archive and delete. Terminals this client
-+// opened for the thread on other machines never hear of it, so close them here.
-+export function closeThreadRemoteTerminals(threadRef: ScopedThreadRef): void {
-+  const remoteTerminals = selectThreadRemoteTerminals(
-+    useTerminalUiStateStore.getState().remoteTerminalsByThreadKey,
-+    threadRef,
-+  );
-+  for (const [terminalId, remote] of Object.entries(remoteTerminals)) {
-+    closeRemoteTerminalTab(threadRef, remote.environmentId, terminalId);
-+  }
++    for (const [terminalId, remote] of Object.entries(remoteTerminals)) {
++      closeRemoteTerminalTab(threadRef, remote.environmentId, terminalId);
++    }
++  };
++  return { closeRemoteTerminalSession, closeRemoteTerminalTab, closeThreadRemoteTerminals };
 +}
 diff --git a/apps/web/src/components/terminal/useThreadTerminalActions.ts b/apps/web/src/components/terminal/useThreadTerminalActions.ts
 index a0b467f76fed7f7b9c18a44e15a78eb165eeb3af..c2dac63b33cdf2a3d814ecdd7f508ca45fb27e63 100644

@@ -43,6 +43,10 @@ Tests:
 - apps/mobile/src/native/iosWidgetOpenUrl.test.ts
 - apps/mobile/src/widgets/workspaceLauncherSnapshot.test.ts
 - apps/mobile/src/widgets/WorkspaceLauncherWidget.test.tsx
+
+Lint: Extract the pure widget URL parser and extend official serialized-runtime regressions to Small and Large widget layouts.
+
+Port to ed917ee4b86d: Apply scope/options deduplication and thread-aware snapshot adapters to the extracted publisher without moving later behavior earlier.
 ---
  apps/mobile/app.config.test.ts                |  46 +-
  apps/mobile/app.config.ts                     |  93 ++-
@@ -65,24 +69,28 @@ Tests:
  apps/mobile/src/i18n/translations/ru.json     |   4 +-
  apps/mobile/src/i18n/translations/sv.json     |   4 +-
  apps/mobile/src/i18n/translations/zh.json     |   4 +-
- .../src/native/iosWidgetOpenUrl.test.ts       |  27 +
- apps/mobile/src/native/iosWidgetOpenUrl.ts    |  53 ++
- .../widgets/WorkspaceLauncherCoordinator.tsx  |  35 +-
+ .../src/native/iosWidgetOpenUrl.test.ts       |  24 +
+ apps/mobile/src/native/iosWidgetOpenUrl.ts    |  40 ++
+ apps/mobile/src/native/widgetOpenUrlToHref.ts |  14 +
+ .../WorkspaceLauncherCoordinator.test.tsx     |   2 +-
+ .../widgets/WorkspaceLauncherCoordinator.tsx  |   8 +-
  .../widgets/WorkspaceLauncherLargeWidget.tsx  | 211 ++++++
- .../widgets/WorkspaceLauncherWidget.test.tsx  |  98 ++-
+ .../widgets/WorkspaceLauncherWidget.test.tsx  | 101 ++-
  .../src/widgets/WorkspaceLauncherWidget.tsx   | 108 +++-
  .../widgets/publishWorkspaceLauncher.ios.ts   |  21 +-
- .../widgets/workspaceLauncherSnapshot.test.ts | 166 ++++-
+ .../src/widgets/workspaceLauncherPublisher.ts |  21 +-
+ .../widgets/workspaceLauncherSnapshot.test.ts | 167 ++++-
  .../src/widgets/workspaceLauncherSnapshot.ts  | 243 +++++--
  .../workspaceLauncherWidgetPresence.ts        |  10 +-
  .../src/components/WorkspacePresetDialog.tsx  |   4 +-
  packages/contracts/src/settings.test.ts       |  10 +-
  packages/contracts/src/settings.ts            |   2 +
- 34 files changed, 1771 insertions(+), 214 deletions(-)
+ 37 files changed, 1768 insertions(+), 215 deletions(-)
  create mode 100644 apps/mobile/plugins/withWorkspaceLauncherNativeWidget.cjs
  create mode 100644 apps/mobile/plugins/withWorkspaceLauncherNativeWidget.test.ts
  create mode 100644 apps/mobile/src/native/iosWidgetOpenUrl.test.ts
  create mode 100644 apps/mobile/src/native/iosWidgetOpenUrl.ts
+ create mode 100644 apps/mobile/src/native/widgetOpenUrlToHref.ts
  create mode 100644 apps/mobile/src/widgets/WorkspaceLauncherLargeWidget.tsx
 
 diff --git a/apps/mobile/app.config.test.ts b/apps/mobile/app.config.test.ts
@@ -1227,10 +1235,10 @@ index 62ea09debf5d662e0dfff5ae795e0cf7ccfc7e68..f3a06b3a7564d300e4ca94a274ea5226
 +  };
 +}
 diff --git a/apps/mobile/src/features/settings/SettingsWorkspacePresetsRouteScreen.tsx b/apps/mobile/src/features/settings/SettingsWorkspacePresetsRouteScreen.tsx
-index bc681d86834bcf1f540350534cb912881602f594..395a72aa9e7d08b7d66bf0d9f9b680230c762639 100644
+index e784f0c648aba7335ac768fcc58162259f038b79..ace307ca1a9c172f3ad68b650b9124df5631e719 100644
 --- a/apps/mobile/src/features/settings/SettingsWorkspacePresetsRouteScreen.tsx
 +++ b/apps/mobile/src/features/settings/SettingsWorkspacePresetsRouteScreen.tsx
-@@ -62,6 +62,8 @@ const WIDGET_SLOTS: ReadonlyArray<SyncedWorkspacePresetMobileWidgetSlot> = [
+@@ -63,6 +63,8 @@ const WIDGET_SLOTS: ReadonlyArray<SyncedWorkspacePresetMobileWidgetSlot> = [
    "4",
    "5",
    "6",
@@ -1384,16 +1392,13 @@ index f49ee6767340b3885844510fd6207fd04a4380d3..6183e05b99940c1e85c618c3b98ed137
  }
 diff --git a/apps/mobile/src/native/iosWidgetOpenUrl.test.ts b/apps/mobile/src/native/iosWidgetOpenUrl.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..ffece57edc8c40c02ae27bc6b464bab09f2c1600
+index 0000000000000000000000000000000000000000..c40f7741e4e62110d45a1845ad9a4d5209473fc2
 --- /dev/null
 +++ b/apps/mobile/src/native/iosWidgetOpenUrl.test.ts
-@@ -0,0 +1,27 @@
-+import { describe, expect, it, vi } from "vite-plus/test";
+@@ -0,0 +1,24 @@
++import { describe, expect, it } from "vite-plus/test";
 +
-+vi.mock("react-native", () => ({ Platform: { OS: "ios" } }));
-+vi.mock("expo", () => ({ requireOptionalNativeModule: () => null }));
-+
-+import { widgetOpenUrlToHref } from "./iosWidgetOpenUrl";
++import { widgetOpenUrlToHref } from "./widgetOpenUrlToHref";
 +
 +describe("widgetOpenUrlToHref", () => {
 +  it("turns custom-scheme widget URLs into root paths", () => {
@@ -1417,10 +1422,12 @@ index 0000000000000000000000000000000000000000..ffece57edc8c40c02ae27bc6b464bab0
 +});
 diff --git a/apps/mobile/src/native/iosWidgetOpenUrl.ts b/apps/mobile/src/native/iosWidgetOpenUrl.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..8a48816281697fd62e9fa12b7fc30deab079f112
+index 0000000000000000000000000000000000000000..422516e6184d7d77576bf51a37af0c42db4b3e5e
 --- /dev/null
 +++ b/apps/mobile/src/native/iosWidgetOpenUrl.ts
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,40 @@
++import { widgetOpenUrlToHref } from "./widgetOpenUrlToHref";
++export { widgetOpenUrlToHref } from "./widgetOpenUrlToHref";
 +import { requireOptionalNativeModule } from "expo";
 +import { Platform } from "react-native";
 +
@@ -1443,21 +1450,6 @@ index 0000000000000000000000000000000000000000..8a48816281697fd62e9fa12b7fc30dea
 +  return native.consumeInitialWidgetOpenURL();
 +}
 +
-+export function widgetOpenUrlToHref(url: string): string | null {
-+  const trimmed = url.trim();
-+  if (trimmed.length === 0) return null;
-+  if (trimmed.startsWith("/")) return trimmed;
-+  const schemeEnd = trimmed.indexOf("://");
-+  if (schemeEnd < 0) return null;
-+  const scheme = trimmed.slice(0, schemeEnd).toLowerCase();
-+  const rest = trimmed.slice(schemeEnd + 3);
-+  if (scheme === "http" || scheme === "https") {
-+    const slash = rest.indexOf("/");
-+    return slash < 0 ? "/" : rest.slice(slash);
-+  }
-+  return rest.startsWith("/") ? rest : `/${rest}`;
-+}
-+
 +export function installIosWidgetOpenURL(navigate: (href: string) => void): () => void {
 +  if (Platform.OS !== "ios" || typeof native?.addListener !== "function") {
 +    return () => {};
@@ -1474,36 +1466,44 @@ index 0000000000000000000000000000000000000000..8a48816281697fd62e9fa12b7fc30dea
 +    subscription.remove();
 +  };
 +}
+diff --git a/apps/mobile/src/native/widgetOpenUrlToHref.ts b/apps/mobile/src/native/widgetOpenUrlToHref.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5dcb3e3981bce250fb6aff436479bccf1bd0b391
+--- /dev/null
++++ b/apps/mobile/src/native/widgetOpenUrlToHref.ts
+@@ -0,0 +1,14 @@
++export function widgetOpenUrlToHref(url: string): string | null {
++  const trimmed = url.trim();
++  if (trimmed.length === 0) return null;
++  if (trimmed.startsWith("/")) return trimmed;
++  const schemeEnd = trimmed.indexOf("://");
++  if (schemeEnd < 0) return null;
++  const scheme = trimmed.slice(0, schemeEnd).toLowerCase();
++  const rest = trimmed.slice(schemeEnd + 3);
++  if (scheme === "http" || scheme === "https") {
++    const slash = rest.indexOf("/");
++    return slash < 0 ? "/" : rest.slice(slash);
++  }
++  return rest.startsWith("/") ? rest : `/${rest}`;
++}
+diff --git a/apps/mobile/src/widgets/WorkspaceLauncherCoordinator.test.tsx b/apps/mobile/src/widgets/WorkspaceLauncherCoordinator.test.tsx
+index 617097db218768bdbcdfca5b1f74e316cc82d335..0bc541403084ce2c75a5b9f418cea84c34f504a1 100644
+--- a/apps/mobile/src/widgets/WorkspaceLauncherCoordinator.test.tsx
++++ b/apps/mobile/src/widgets/WorkspaceLauncherCoordinator.test.tsx
+@@ -19,7 +19,7 @@ function snapshot(name: string, count: number): WorkspaceLauncherSnapshot {
+       threads: [],
+       projectGroupingMode: "repository",
+     },
+-    () => "t3://home",
++    { home: () => "t3://home", thread: () => "t3://thread" },
+   );
+   const tile = built.itemsByValue["preset:work"]!;
+   return {
 diff --git a/apps/mobile/src/widgets/WorkspaceLauncherCoordinator.tsx b/apps/mobile/src/widgets/WorkspaceLauncherCoordinator.tsx
-index e74fb4e7e41627a98de95e60feefe853663d84a1..14cea825fd0eaf76d0dceb37dd1d5804a44f4f10 100644
+index c575a01459047e15cddc6221c9eea0ebc5cb2caf..14405c887a6889ca1fce12a53879cfa69377f7d7 100644
 --- a/apps/mobile/src/widgets/WorkspaceLauncherCoordinator.tsx
 +++ b/apps/mobile/src/widgets/WorkspaceLauncherCoordinator.tsx
-@@ -29,16 +29,21 @@ import { createWidgetTheme } from "./widgetTheme";
- export const WORKSPACE_LAUNCHER_PUBLISH_DEBOUNCE_MS = 1500;
- 
- const snapshotAtoms = new Map<string, ReturnType<typeof makeSnapshotAtom>>();
--let lastDefinition: string | null = null;
-+let lastScopeDefinition: string | null = null;
-+let lastOptionsDefinition: string | null = null;
- let lastTimeline: string | null = null;
- 
--function presetDefinition(snapshot: WorkspaceLauncherSnapshot): string {
-+function scopeDefinition(snapshot: WorkspaceLauncherSnapshot): string {
-   return JSON.stringify([
--    snapshot.slotOptions,
-+    snapshot.slotOptions.filter((option) => !option.value.startsWith("thread:")),
-     snapshot.autoOrder.map((key) => snapshot.itemsByValue[key]?.mobileWidgetSlot ?? null),
-   ]);
- }
- 
-+function allOptionsDefinition(snapshot: WorkspaceLauncherSnapshot): string {
-+  return JSON.stringify(snapshot.slotOptions);
-+}
-+
- function makeSnapshotAtom(resolve: MessageResolver) {
-   return Atom.make((get) => {
-     const preferences = get(mobilePreferencesAtom);
-@@ -56,7 +61,13 @@ function makeSnapshotAtom(resolve: MessageResolver) {
+@@ -51,7 +51,13 @@ function makeSnapshotAtom(resolve: MessageResolver) {
          threads: get(environmentThreadShells.navigationThreadShellsAtom),
          projectGroupingMode: grouping.sidebarProjectGroupingMode,
        },
@@ -1518,39 +1518,6 @@ index e74fb4e7e41627a98de95e60feefe853663d84a1..14cea825fd0eaf76d0dceb37dd1d5804
        resolve,
      );
    }).pipe(Atom.withEquality((a, b) => JSON.stringify(a) === JSON.stringify(b)));
-@@ -87,22 +98,26 @@ function WorkspaceLauncherPublisher(props: {
-       ...snapshot,
-       theme: createWidgetTheme(themeMode, themeVariablesByAppearance),
-     };
--    const definition = presetDefinition(payload);
-+    const scopeDef = scopeDefinition(payload);
-+    const optionsDef = allOptionsDefinition(payload);
-     const timeline = JSON.stringify(payload);
--    const definitionChanged = definition !== lastDefinition;
--    if (!definitionChanged && (!installed || timeline === lastTimeline)) return;
-+    const scopeChanged = scopeDef !== lastScopeDefinition;
-+    const optionsChanged = optionsDef !== lastOptionsDefinition;
-+    if (!scopeChanged && !optionsChanged && (!installed || timeline === lastTimeline)) return;
-     const publish = () => {
--      lastDefinition = definition;
-+      lastScopeDefinition = scopeDef;
-+      lastOptionsDefinition = optionsDef;
-       if (installed) lastTimeline = timeline;
-       void publishWorkspaceLauncher(payload, { updateTimeline: installed }).catch(
-         (error: unknown) => {
--          lastDefinition = null;
-+          lastScopeDefinition = null;
-+          lastOptionsDefinition = null;
-           lastTimeline = null;
-           console.warn("Could not update workspace launcher widget", error);
-         },
-       );
-     };
--    if (definitionChanged || lastTimeline === null) {
-+    if (scopeChanged || (installed && lastTimeline === null)) {
-       publish();
-       return;
-     }
 diff --git a/apps/mobile/src/widgets/WorkspaceLauncherLargeWidget.tsx b/apps/mobile/src/widgets/WorkspaceLauncherLargeWidget.tsx
 new file mode 100644
 index 0000000000000000000000000000000000000000..01be3528cfe65177ba17fc9505ef3dad29181197
@@ -1769,22 +1736,27 @@ index 0000000000000000000000000000000000000000..01be3528cfe65177ba17fc9505ef3dad
 +
 +export default createWidget("WorkspaceLauncherLarge", renderWorkspaceLauncherLarge);
 diff --git a/apps/mobile/src/widgets/WorkspaceLauncherWidget.test.tsx b/apps/mobile/src/widgets/WorkspaceLauncherWidget.test.tsx
-index 66ee89cb3231bd1b2145d20b5e82ecf5f22fcd33..870c0d3d5a7280c044923b8b92d9932289d3b845 100644
+index 97c3e49e3c7055c576403e776788ee9f933a57b0..aab970eca304c9e2d093a0ff18844e871f566d98 100644
 --- a/apps/mobile/src/widgets/WorkspaceLauncherWidget.test.tsx
 +++ b/apps/mobile/src/widgets/WorkspaceLauncherWidget.test.tsx
-@@ -1,8 +1,9 @@
+@@ -1,10 +1,14 @@
 -import { EnvironmentId } from "@t3tools/contracts";
 +import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
- import { isValidElement, type ReactNode } from "react";
- import { describe, expect, it, vi } from "vite-plus/test";
+ import * as NodeFS from "node:fs";
+ import * as NodeModule from "node:module";
+ import * as NodeVM from "node:vm";
+ import { beforeAll, describe, expect, it } from "vite-plus/test";
  
  import { makeWorkspacePreset } from "../test-fixtures";
-+import WorkspaceLauncherLarge from "./WorkspaceLauncherLargeWidget";
- import WorkspaceLauncher from "./WorkspaceLauncherWidget";
- import {
-   buildWorkspaceLauncherSnapshot,
-@@ -46,42 +47,93 @@ function linkDestinations(node: ReactNode): string[] {
-   return [...own, ...linkDestinations(node.props.children)];
++const largeSource = NodeFS.readFileSync(
++  new URL("./WorkspaceLauncherLargeWidget.tsx", import.meta.url),
++  "utf8",
++);
+ const smallSource = NodeFS.readFileSync(
+   new URL("./WorkspaceLauncherWidget.tsx", import.meta.url),
+   "utf8",
+@@ -93,42 +97,93 @@ function linkDestinations(node: unknown): string[] {
+   return [...own, ...linkDestinations(element.props?.children)];
  }
  
 -describe("WorkspaceLauncher widget", () => {
@@ -1843,7 +1815,7 @@ index 66ee89cb3231bd1b2145d20b5e82ecf5f22fcd33..870c0d3d5a7280c044923b8b92d99322
 -    ["systemLarge", { slot1: "preset:c", slot4: "preset:a" }, 6],
 -    ["systemMedium", { slot2: "env:local" }, 4],
 -  ])("places tiles like resolveWidgetSlots (%s, %j)", (widgetFamily, configuration, maxTiles) => {
--    const tree = (WorkspaceLauncher as unknown as Render)(snapshot, {
+-    const tree = renderWidget(smallSource, snapshot, {
 -      widgetFamily,
 -      widgetRenderingMode: "fullColor",
 -      colorScheme: "light",
@@ -1863,7 +1835,7 @@ index 66ee89cb3231bd1b2145d20b5e82ecf5f22fcd33..870c0d3d5a7280c044923b8b92d99322
 +  ])(
 +    "places Small widget tiles like resolveWidgetSlots (%s, %j)",
 +    (widgetFamily, configuration, maxTiles) => {
-+      const tree = (WorkspaceLauncher as unknown as Render)(snapshot, {
++      const tree = renderWidget(smallSource, snapshot, {
 +        widgetFamily,
 +        widgetRenderingMode: "fullColor",
 +        colorScheme: "light",
@@ -1887,7 +1859,7 @@ index 66ee89cb3231bd1b2145d20b5e82ecf5f22fcd33..870c0d3d5a7280c044923b8b92d99322
 +  ])(
 +    "places Large widget tiles like resolveWidgetSlots (%s, %j)",
 +    (widgetFamily, configuration, maxTiles) => {
-+      const tree = (WorkspaceLauncherLarge as unknown as Render)(snapshot, {
++      const tree = renderWidget(largeSource, snapshot, {
 +        widgetFamily,
 +        widgetRenderingMode: "fullColor",
 +        colorScheme: "light",
@@ -2135,15 +2107,61 @@ index 239ef27fda0564527326cce5183ac99b49341f2f..25d0f1c0e4e7d0a62ddd59d9b38e1205
 +    largeWidget.updateTimeline(entry);
 +  }
  }
+diff --git a/apps/mobile/src/widgets/workspaceLauncherPublisher.ts b/apps/mobile/src/widgets/workspaceLauncherPublisher.ts
+index 2f453d079f1b780f5c8e40589616bba93272eb7f..d31dc4216e61eda5058a9692c3d6106ef932354e 100644
+--- a/apps/mobile/src/widgets/workspaceLauncherPublisher.ts
++++ b/apps/mobile/src/widgets/workspaceLauncherPublisher.ts
+@@ -9,28 +9,33 @@ export function createWorkspaceLauncherPublisher(dependencies: {
+   ) => Promise<void>;
+   readonly onError: (error: unknown) => void;
+ }) {
+-  let lastDefinition: string | null = null;
++  let lastScopeDefinition: string | null = null;
++  let lastOptionsDefinition: string | null = null;
+   let lastTimeline: string | null = null;
+   return (payload: WorkspaceLauncherSnapshot, installed: boolean, ready: boolean) => {
+     if (!installed) lastTimeline = null;
+     if (!ready) return;
+-    const definition = JSON.stringify([
+-      payload.slotOptions,
++    const scopeDef = JSON.stringify([
++      payload.slotOptions.filter((option) => !option.value.startsWith("thread:")),
+       payload.autoOrder.map((key) => payload.itemsByValue[key]?.mobileWidgetSlot ?? null),
+     ]);
++    const optionsDef = JSON.stringify(payload.slotOptions);
+     const timeline = JSON.stringify(payload);
+-    const definitionChanged = definition !== lastDefinition;
+-    if (!definitionChanged && (!installed || timeline === lastTimeline)) return;
++    const scopeChanged = scopeDef !== lastScopeDefinition;
++    const optionsChanged = optionsDef !== lastOptionsDefinition;
++    if (!scopeChanged && !optionsChanged && (!installed || timeline === lastTimeline)) return;
+     const publish = () => {
+-      lastDefinition = definition;
++      lastScopeDefinition = scopeDef;
++      lastOptionsDefinition = optionsDef;
+       if (installed) lastTimeline = timeline;
+       void dependencies.publish(payload, { updateTimeline: installed }).catch((error: unknown) => {
+-        lastDefinition = null;
++        lastScopeDefinition = null;
++        lastOptionsDefinition = null;
+         lastTimeline = null;
+         dependencies.onError(error);
+       });
+     };
+-    if (definitionChanged || lastTimeline === null) {
++    if (scopeChanged || (installed && lastTimeline === null)) {
+       publish();
+       return;
+     }
 diff --git a/apps/mobile/src/widgets/workspaceLauncherSnapshot.test.ts b/apps/mobile/src/widgets/workspaceLauncherSnapshot.test.ts
-index ffa833b6f692f577a7d1dba4e4471c80f3cf8ceb..1e231967b54e0d7bd4f96fabbc0be355e2dcb128 100644
+index e46af36e3270c11c5d4ca3a225e122f020f0673a..8f88656f685ccd1a000fa620df7cde1d9a1cac30 100644
 --- a/apps/mobile/src/widgets/workspaceLauncherSnapshot.test.ts
 +++ b/apps/mobile/src/widgets/workspaceLauncherSnapshot.test.ts
-@@ -1,12 +1,14 @@
+@@ -1,16 +1,17 @@
  import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 -import { EnvironmentId, ProjectId } from "@t3tools/contracts";
 +import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
- import { describe, expect, it, vi } from "vite-plus/test";
+ import { describe, expect, it } from "vite-plus/test";
  
  import { buildHomeProjectScopes } from "../features/home/homeThreadList";
  import { makeWorkspacePreset } from "../test-fixtures";
@@ -2155,7 +2173,11 @@ index ffa833b6f692f577a7d1dba4e4471c80f3cf8ceb..1e231967b54e0d7bd4f96fabbc0be355
    type WorkspaceLauncherThread,
  } from "./workspaceLauncherSnapshot";
  
-@@ -29,14 +31,21 @@ function makeProject(environmentId: EnvironmentId, id: string): EnvironmentProje
+-
+ const local = EnvironmentId.make("local");
+ const remote = EnvironmentId.make("remote");
+ 
+@@ -28,14 +29,21 @@ function makeProject(environmentId: EnvironmentId, id: string): EnvironmentProje
    };
  }
  
@@ -2177,7 +2199,7 @@ index ffa833b6f692f577a7d1dba4e4471c80f3cf8ceb..1e231967b54e0d7bd4f96fabbc0be355
      archivedAt: null,
      hasPendingApprovals: false,
      hasPendingUserInput: false,
-@@ -61,7 +70,7 @@ const source = {
+@@ -60,7 +68,7 @@ const source = {
    presets: [
      makeWorkspacePreset({
        id: "work",
@@ -2186,7 +2208,7 @@ index ffa833b6f692f577a7d1dba4e4471c80f3cf8ceb..1e231967b54e0d7bd4f96fabbc0be355
        environmentIds: [local],
        projectKeys: [webKey],
      }),
-@@ -73,21 +82,97 @@ const source = {
+@@ -72,21 +80,97 @@ const source = {
    ],
    projects,
    threads: [
@@ -2291,7 +2313,7 @@ index ffa833b6f692f577a7d1dba4e4471c80f3cf8ceb..1e231967b54e0d7bd4f96fabbc0be355
      expect(snapshot.autoOrder).toEqual([
        "all",
        "preset:work",
-@@ -97,16 +182,25 @@ describe("buildWorkspaceLauncherSnapshot", () => {
+@@ -96,16 +180,25 @@ describe("buildWorkspaceLauncherSnapshot", () => {
      ]);
      expect(snapshot.slotOptions.map((option) => option.value)).toEqual([
        "auto",
@@ -2322,7 +2344,7 @@ index ffa833b6f692f577a7d1dba4e4471c80f3cf8ceb..1e231967b54e0d7bd4f96fabbc0be355
      );
      expect(counts).toEqual({
        all: [3, 1, 1],
-@@ -117,10 +211,27 @@ describe("buildWorkspaceLauncherSnapshot", () => {
+@@ -116,10 +209,27 @@ describe("buildWorkspaceLauncherSnapshot", () => {
      });
    });
  
@@ -2351,7 +2373,7 @@ index ffa833b6f692f577a7d1dba4e4471c80f3cf8ceb..1e231967b54e0d7bd4f96fabbc0be355
    });
  
    it("puts the thread that needs the user ahead of work and totals", () => {
-@@ -129,14 +240,14 @@ describe("buildWorkspaceLauncherSnapshot", () => {
+@@ -128,14 +238,14 @@ describe("buildWorkspaceLauncherSnapshot", () => {
      expect(snapshot.itemsByValue["preset:work"]?.subtitle).toBe("1 machine · 1 project");
    });
  
@@ -2368,7 +2390,7 @@ index ffa833b6f692f577a7d1dba4e4471c80f3cf8ceb..1e231967b54e0d7bd4f96fabbc0be355
    });
  });
  
-@@ -149,6 +260,23 @@ describe("resolveWidgetSlots", () => {
+@@ -148,6 +258,23 @@ describe("resolveWidgetSlots", () => {
      expect(keys(undefined, 4)).toEqual(["preset:work", "preset:both", "all", "env:local"]);
    });
  
@@ -2392,7 +2414,7 @@ index ffa833b6f692f577a7d1dba4e4471c80f3cf8ceb..1e231967b54e0d7bd4f96fabbc0be355
    it("keeps chosen tiles in their slots and skips them when filling auto slots", () => {
      expect(keys({ slot1: "env:remote", slot3: "all" }, 4)).toEqual([
        "env:remote",
-@@ -159,7 +287,7 @@ describe("resolveWidgetSlots", () => {
+@@ -158,7 +285,7 @@ describe("resolveWidgetSlots", () => {
    });
  
    it("treats a removed choice as auto and stops when nothing is left", () => {
@@ -2401,7 +2423,7 @@ index ffa833b6f692f577a7d1dba4e4471c80f3cf8ceb..1e231967b54e0d7bd4f96fabbc0be355
        "preset:work",
        "preset:both",
        "all",
-@@ -175,7 +303,7 @@ describe("resolveWidgetSlots", () => {
+@@ -174,7 +301,7 @@ describe("resolveWidgetSlots", () => {
          presets: [
            makeWorkspacePreset({ id: "work", mobileWidgetSlot: "3" }),
            makeWorkspacePreset({ id: "both", mobileWidgetSlot: "hidden" }),
@@ -2842,10 +2864,10 @@ index b19c563ad0b726bb338c7c1e5591dce296449de0..a484dc3e0599945b33180ef6acaf3a30
        ...preset,
        id: `preset-${index}`,
 diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
-index 5c6d32fae0d951d2b9eef4c5df87c5cbb8c0f126..8d514e7100f49801a5faadad7f708361b71d2468 100644
+index dd379bec2c28dde6c384dfdddc1eac488ed49427..9a6486e61cf1d7d17f8d23b2916e60554525f369 100644
 --- a/packages/contracts/src/settings.ts
 +++ b/packages/contracts/src/settings.ts
-@@ -1468,6 +1468,8 @@ export const SyncedWorkspacePresetMobileWidgetSlot = Schema.Literals([
+@@ -1469,6 +1469,8 @@ export const SyncedWorkspacePresetMobileWidgetSlot = Schema.Literals([
    "4",
    "5",
    "6",

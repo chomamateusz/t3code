@@ -114,9 +114,13 @@ Tests:
 - On b6ac2449f1: the apps/server usage tests and serverSettings.test.ts (288 tests in 9 files) and packages/provider-cursor/src/server tests (158 in 16 files) pass; vp run typecheck passed in apps/server and packages/provider-cursor.
 
 Model/harness: GPT-6 / Codex; port to 965ddc1d6c: Claude Opus 5.5 / Claude Code; Cursor history floor on b6ac2449f1: Claude Opus 5.5 / Claude Code.
+
+Lint: Use Effect concurrency for filesystem assertions and remove the obsolete date diagnostic suppression.
+
+Port to ed917ee4b86d: Preserve all-time usage aggregation and age-independent retention assertions.
 ---
  apps/server/src/serverSettings.test.ts        |   2 +
- apps/server/src/usage/UsageService.test.ts    | 281 ++++++++++++++++--
+ apps/server/src/usage/UsageService.test.ts    | 280 ++++++++++++++++--
  apps/server/src/usage/UsageService.ts         | 225 +++++++++-----
  apps/server/src/usage/usageScanCache.test.ts  |  36 ++-
  apps/server/src/usage/usageScanCache.ts       |  42 ++-
@@ -124,14 +128,14 @@ Model/harness: GPT-6 / Codex; port to 965ddc1d6c: Claude Opus 5.5 / Claude Code;
  apps/web/src/components/usage/UsagePage.tsx   |  47 +--
  .../usage/usagePagePreferences.test.ts        |  52 ++++
  .../components/usage/usagePagePreferences.ts  |   2 +-
- .../src/components/usage/usageRange.test.ts   |  44 +++
+ .../src/components/usage/usageRange.test.ts   |  43 +++
  apps/web/src/components/usage/usageRange.ts   |  26 ++
  .../src/components/usage/usageShortcuts.ts    |   8 +-
  docs/user/usage.md                            |   4 +-
  packages/contracts/src/settings.ts            |   2 +-
  .../src/server/CursorUsageAccounts.ts         |   3 +-
  .../src/server/accountCache.ts                |   3 +
- 16 files changed, 657 insertions(+), 128 deletions(-)
+ 16 files changed, 655 insertions(+), 128 deletions(-)
  create mode 100644 apps/web/src/components/usage/usagePagePreferences.test.ts
  create mode 100644 apps/web/src/components/usage/usageRange.test.ts
  create mode 100644 apps/web/src/components/usage/usageRange.ts
@@ -150,7 +154,7 @@ index b6c0ff24654d82d750862e896fb92106a358c98e..467bdcd91b668cec9ab3c8c7cae9e771
    );
  
 diff --git a/apps/server/src/usage/UsageService.test.ts b/apps/server/src/usage/UsageService.test.ts
-index be0110274a20a0e5aac573b2928642c4d428b8ed..5a3fb755e207d0b6ad065b0ff6aaa773c5947e31 100644
+index be0110274a20a0e5aac573b2928642c4d428b8ed..8d61e61cdeaa06480daafbb6dd4fa07ab801e4b2 100644
 --- a/apps/server/src/usage/UsageService.test.ts
 +++ b/apps/server/src/usage/UsageService.test.ts
 @@ -143,6 +143,11 @@ const WINDOW: UsageSummaryInput = {
@@ -429,7 +433,7 @@ index be0110274a20a0e5aac573b2928642c4d428b8ed..5a3fb755e207d0b6ad065b0ff6aaa773
          assert.strictEqual(totalOutputTokens(recreated), 12);
          assert.deepStrictEqual(recreated.sources[0]?.fingerprint, first.sources[0]?.fingerprint);
  
-@@ -2433,11 +2573,109 @@ describe("UsageService", () => {
+@@ -2433,11 +2573,108 @@ describe("UsageService", () => {
          assert.strictEqual(merged.costUsd, recreated.buckets[0]?.costUsd);
  
          const outsideWindow = yield* restarted.readSummary({
@@ -457,14 +461,13 @@ index be0110274a20a0e5aac573b2928642c4d428b8ed..5a3fb755e207d0b6ad065b0ff6aaa773
 +            7,
 +          );
 +          yield* afterCorruption.awaitPersisted;
-+          const setAside = yield* Effect.promise(async () =>
-+            Promise.all(
-+              (await NodeFSP.readdir(stateDir))
-+                .filter(
-+                  (name) => name.startsWith("usage-scan-cache") && name !== SCAN_CACHE_FILE_NAME,
-+                )
-+                .map((name) => NodeFSP.readFile(NodePath.join(stateDir, name), "utf8")),
++          const cacheNames = yield* Effect.promise(() => NodeFSP.readdir(stateDir));
++          const setAside = yield* Effect.forEach(
++            cacheNames.filter(
++              (name) => name.startsWith("usage-scan-cache") && name !== SCAN_CACHE_FILE_NAME,
 +            ),
++            (name) => Effect.promise(() => NodeFSP.readFile(NodePath.join(stateDir, name), "utf8")),
++            { concurrency: 4 },
 +          );
 +          assert.deepStrictEqual(setAside.toSorted(), unreadableCaches.toSorted());
 +        }
@@ -478,15 +481,15 @@ index be0110274a20a0e5aac573b2928642c4d428b8ed..5a3fb755e207d0b6ad065b0ff6aaa773
 +            7,
 +          );
 +          yield* afterTooLong.awaitPersisted;
-+          const sizes = yield* Effect.promise(async () =>
-+            Promise.all(
-+              (await NodeFSP.readdir(stateDir))
-+                .filter((name) => name.startsWith("usage-scan-cache"))
-+                .map(async (name) => ({
-+                  current: name === SCAN_CACHE_FILE_NAME,
-+                  size: (await NodeFSP.stat(NodePath.join(stateDir, name))).size,
-+                })),
-+            ),
++          const cacheNames = yield* Effect.promise(() => NodeFSP.readdir(stateDir));
++          const sizes = yield* Effect.forEach(
++            cacheNames.filter((name) => name.startsWith("usage-scan-cache")),
++            (name) =>
++              Effect.promise(async () => ({
++                current: name === SCAN_CACHE_FILE_NAME,
++                size: (await NodeFSP.stat(NodePath.join(stateDir, name))).size,
++              })),
++            { concurrency: 4 },
 +          );
 +          assert.strictEqual(
 +            sizes.filter(({ current, size }) => !current && size === tooLongLength).length,
@@ -540,7 +543,7 @@ index be0110274a20a0e5aac573b2928642c4d428b8ed..5a3fb755e207d0b6ad065b0ff6aaa773
        }).pipe(
          Effect.scoped,
          Effect.provide(
-@@ -2463,7 +2701,8 @@ describe("UsageService", () => {
+@@ -2463,7 +2700,8 @@ describe("UsageService", () => {
    );
  
    it.effect.each([
@@ -1261,11 +1264,10 @@ index 1aeaefc43da12b6834fd5c7c89c14d238d0a2878..98bb7e393b33f2d0111cbae92d5a77e5
  export type UsagePagePreferences = typeof UsagePagePreferencesSchema.Type;
 diff --git a/apps/web/src/components/usage/usageRange.test.ts b/apps/web/src/components/usage/usageRange.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..8fc24d126da0e1f27332d54cbb0116490c59a2ee
+index 0000000000000000000000000000000000000000..0a3453add79063f561284105698851480ce6821c
 --- /dev/null
 +++ b/apps/web/src/components/usage/usageRange.test.ts
-@@ -0,0 +1,44 @@
-+// @effect-diagnostics globalDate:off -- A fixed instant keeps calendar-window assertions deterministic.
+@@ -0,0 +1,43 @@
 +import { UsageDay } from "@t3tools/contracts";
 +import { describe, expect, it, vi } from "vite-plus/test";
 +
@@ -1389,10 +1391,10 @@ index 6e422ec55ebf8bf65f97459190efb9106b614f16..328233306f4c325ff8b61bb1957542c8
  - **Custom data directories**: Honors `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `GROK_HOME`, `PI_CODING_AGENT_DIR` / `PI_CODING_AGENT_SESSION_DIR`, `OPENCODE_DATA_DIR`, `ANTIGRAVITY_DATA_DIR`, and `XDG_DATA_HOME` (Muse). Use absolute or `~/` paths. Set `T3CODE_HOST_ID` to pin a container's host identity.
  - **Exclusions**: Codex and Claude Code 2.0.63+ text-generation runs (titles, commits, PR text, review guides) are not included.
 diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
-index b1407486e135107dd977c3108833cde82ce915c5..cc562eaf71cf6ca68c2e0b2818141a78208106ce 100644
+index 1f6e82fdf70387d39c38961747a25f536e4e823d..9d5979a968d687ec01463865087bcc3994dbd1ac 100644
 --- a/packages/contracts/src/settings.ts
 +++ b/packages/contracts/src/settings.ts
-@@ -1717,7 +1717,7 @@ export const ServerSettings = Schema.Struct({
+@@ -1718,7 +1718,7 @@ export const ServerSettings = Schema.Struct({
    ),
  
    usageHistoryRetentionDays: UsageHistoryRetentionDays.pipe(

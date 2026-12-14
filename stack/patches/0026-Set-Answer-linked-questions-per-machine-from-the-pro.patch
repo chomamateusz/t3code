@@ -48,89 +48,29 @@ Tests:
   ProjectSettingsPanel.linkedQuestions.browser.test.tsx: machine submenus,
   ids, mixed checkouts, same-name machines, writes limited to one machine,
   write order after an all-machines choice.
+
+Lint: Adapt per-machine selection and concurrent writes to the extracted controller and test actual controls, disambiguation and pending-write ordering.
+
+Port to ed917ee4b86d: Introduce per-machine dispatch and its additional regressions here, retaining the existing global control boundary.
 ---
- .../Sidebar.linkedQuestions.browser.test.tsx  | 176 +++++++-------
- apps/web/src/components/Sidebar.tsx           |   7 +
- ...ingsPanel.linkedQuestions.browser.test.tsx | 106 ++++++---
- .../settings/ProjectSettingsPanel.tsx         | 121 +++++++---
+ .../Sidebar.linkedQuestions.browser.test.tsx  |   8 +
+ ...ingsPanel.linkedQuestions.browser.test.tsx |  33 ++-
+ .../settings/ProjectSettingsPanel.tsx         | 134 ++++++++---
  ...ActionMenu.linkedQuestions.browser.test.ts |  42 ++--
  .../components/threadActionMenu.logic.test.ts | 139 ++++++++---
  .../src/components/threadActionMenu.logic.ts  | 215 +++++++++++++-----
  apps/web/src/contextMenuFallback.ts           |   2 +-
- apps/web/src/hooks/useProjectGroupUpdate.ts   |  29 ++-
- 9 files changed, 571 insertions(+), 266 deletions(-)
+ .../src/hooks/projectLinkedQuestions.logic.ts |  23 +-
+ 8 files changed, 448 insertions(+), 148 deletions(-)
 
 diff --git a/apps/web/src/components/Sidebar.linkedQuestions.browser.test.tsx b/apps/web/src/components/Sidebar.linkedQuestions.browser.test.tsx
-index 7a0854253e2c9b4dce5c9a53cf80d3c9edbe2dbd..fb91a32f8da6d8cafaf9c82902a3f06108dceced 100644
+index 207f26648c672da89081603ef1a7236c13e55d9f..1470e28629b6710141cd31ad74c34317815d137b 100644
 --- a/apps/web/src/components/Sidebar.linkedQuestions.browser.test.tsx
 +++ b/apps/web/src/components/Sidebar.linkedQuestions.browser.test.tsx
-@@ -136,11 +136,12 @@ const repositoryIdentity = {
- const checkout = (
-   environmentId: EnvironmentId,
-   linkedQuestions: Project["linkedQuestions"],
-+  suffix = "",
- ): Project => ({
--  id: ProjectId.make(`demo-${environmentId}`),
-+  id: ProjectId.make(`demo-${environmentId}${suffix}`),
-   environmentId,
-   title: "demo-repo",
--  workspaceRoot: `/projects/${environmentId}/demo-repo`,
-+  workspaceRoot: `/projects/${environmentId}/demo-repo${suffix}`,
-   repositoryIdentity,
-   defaultModelSelection: null,
-   createdAt: "2026-01-01T00:00:00.000Z",
-@@ -151,90 +152,93 @@ const checkout = (
- 
- describe("sidebar project folder Answer linked questions", () => {
-   it.each([
--    ["Default (each machine's own setting)", null],
--    ["On for all machines", true],
--    ["Off for all machines", false],
--  ] as const)("clicking %s writes %s to every checkout", async (choice, enabled) => {
--    using stack = new DisposableStack();
--    const previousSettings = getClientSettings();
--    stack.defer(() => __setClientSettingsForTests(previousSettings));
--    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
--    stack.defer(() => dismissContextMenu(false));
--    transport.sent = [];
--    const checkouts = [
--      checkout(THINKCENTRE, "off"),
--      checkout(MACBOOK, null),
--      checkout(MAC_PRO, "on"),
--    ];
--    vi.mocked(readLocalApi).mockReturnValue({
--      contextMenu: { show: showContextMenuFallback },
--    } as unknown as LocalApi);
--    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(THINKCENTRE);
--    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([THINKCENTRE, MACBOOK, MAC_PRO]);
--    vi.mocked(useEnvironmentIdentities).mockReturnValue([
--      { environmentId: THINKCENTRE, label: "thinkcentre-m700" },
--      { environmentId: MACBOOK, label: "MacBook Pro" },
--      { environmentId: MAC_PRO, label: "MacBook Pro" },
--    ] as never);
--    vi.mocked(useProjects).mockReturnValue(checkouts);
--    vi.mocked(readProjects).mockReturnValue(checkouts);
--    vi.mocked(useQuietThreadShells).mockReturnValue([
--      makeThreadFixture({
--        environmentId: MACBOOK,
--        id: ThreadId.make("macbook-thread"),
--        projectId: checkouts[1]!.id,
--        title: "MacBook work",
--      }),
--    ]);
--    vi.mocked(useThreadRouteTarget).mockReturnValue(null);
--    vi.mocked(useHandleNewThread).mockReturnValue({
--      activeDraftThread: null,
--      activeThread: null,
--      defaultProjectRef: null,
--      defaultProjectFallbackReady: true,
--      handleNewThread: vi.fn().mockResolvedValue(null),
--      routeDraftId: null,
--      routeThreadRef: null,
--    });
-+    ["Default (each machine's own setting)", null, null, null],
-+    ["On for all machines", true, null, null],
-+    ["Off for all machines", false, null, null],
+@@ -46,6 +46,14 @@ describe("sidebar project folder Answer linked questions", () => {
+     ["Default (each machine's own setting)", null, null, null],
+     ["On for all machines", true, null, null],
+     ["Off for all machines", false, null, null],
 +    [
 +      "Default (off, from MacBook Pro)",
 +      null,
@@ -139,259 +79,38 @@ index 7a0854253e2c9b4dce5c9a53cf80d3c9edbe2dbd..fb91a32f8da6d8cafaf9c82902a3f061
 +    ],
 +    ["On", true, "MacBook Pro · 8b7d4e2f: differs by checkout", MACBOOK],
 +    ["Off", false, "MacBook Pro · c1d2e3f4: on (project)", MAC_PRO],
-+  ] as const)(
-+    "clicking %s writes %s to the selected checkouts",
-+    async (choice, enabled, machine, environmentId) => {
-+      using stack = new DisposableStack();
-+      const previousSettings = getClientSettings();
-+      stack.defer(() => __setClientSettingsForTests(previousSettings));
-+      __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
-+      stack.defer(() => dismissContextMenu(false));
-+      transport.sent = [];
-+      const checkouts = [
-+        checkout(THINKCENTRE, "off"),
-+        checkout(MACBOOK, null),
-+        checkout(MAC_PRO, "on"),
-+        checkout(MACBOOK, "off", "-second"),
-+      ];
-+      vi.mocked(readLocalApi).mockReturnValue({
-+        contextMenu: { show: showContextMenuFallback },
-+      } as unknown as LocalApi);
-+      vi.mocked(usePrimaryEnvironmentId).mockReturnValue(THINKCENTRE);
-+      vi.mocked(useConnectedEnvironmentIds).mockReturnValue([THINKCENTRE, MACBOOK, MAC_PRO]);
-+      vi.mocked(useEnvironmentIdentities).mockReturnValue([
-+        { environmentId: THINKCENTRE, label: "thinkcentre-m700" },
-+        { environmentId: MACBOOK, label: "MacBook Pro" },
-+        { environmentId: MAC_PRO, label: "MacBook Pro" },
-+      ] as never);
-+      vi.mocked(useProjects).mockReturnValue(checkouts);
-+      vi.mocked(readProjects).mockReturnValue(checkouts);
-+      vi.mocked(useQuietThreadShells).mockReturnValue([
-+        makeThreadFixture({
-+          environmentId: MACBOOK,
-+          id: ThreadId.make("macbook-thread"),
-+          projectId: checkouts[1]!.id,
-+          title: "MacBook work",
-+        }),
-+      ]);
-+      vi.mocked(useThreadRouteTarget).mockReturnValue(null);
-+      vi.mocked(useHandleNewThread).mockReturnValue({
-+        activeDraftThread: null,
-+        activeThread: null,
-+        defaultProjectRef: null,
-+        defaultProjectFallbackReady: true,
-+        handleNewThread: vi.fn().mockResolvedValue(null),
-+        routeDraftId: null,
-+        routeThreadRef: null,
-+      });
- 
--    await using screen = await render(
--      <SidebarProvider>
--        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
--      </SidebarProvider>,
--    );
--    const folder = screen.getByTestId("sidebar-project-folder").first();
--    await expect.element(folder).toBeInTheDocument();
--    await userEvent.click(folder, { button: "right" });
--    await expect
--      .poll(() =>
--        [...document.querySelectorAll('[data-context-menu="true"] button')].map(
--          (button) => button.textContent,
--        ),
--      )
--      .toContain("Answer linked questions");
--    await userEvent.hover(page.getByRole("menuitem", { name: "Answer linked questions" }));
--    const submenu = () =>
--      document.querySelector<HTMLElement>('[data-context-menu="true"][data-level="1"]');
--    await expect.poll(submenu).not.toBeNull();
--    const rows = [...submenu()!.querySelectorAll<HTMLButtonElement>("button")];
--    expect(rows.filter((row) => row.disabled).map((row) => row.textContent)).toEqual([
--      "thinkcentre-m700: off (project) → on after Default",
--      "MacBook Pro · 8b7d4e2f: off (machine)",
--      "MacBook Pro · c1d2e3f4: on (project)",
--    ]);
--    await userEvent.click(rows.find((row) => row.textContent === choice)!);
--
--    await expect
--      .poll(() =>
--        transport.sent
--          .filter(({ command }) => command === projectEnvironment.setLinkedQuestions)
--          .map(({ value }) => value),
--      )
--      .toEqual(
--        checkouts.map((project) => ({
--          environmentId: project.environmentId,
--          input: { projectId: project.id, enabled },
--        })),
-+      await using screen = await render(
-+        <SidebarProvider>
-+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
-+        </SidebarProvider>,
-       );
--  });
-+      const folder = screen.getByTestId("sidebar-project-folder").first();
-+      await expect.element(folder).toBeInTheDocument();
-+      await userEvent.click(folder, { button: "right" });
-+      await userEvent.hover(page.getByRole("menuitem", { name: "Answer linked questions" }));
-+      if (machine) await userEvent.hover(page.getByRole("menuitem", { name: machine }));
-+      await userEvent.click(
-+        page
-+          .getByRole("menu", { name: machine ?? "Answer linked questions", exact: true })
-+          .getByRole("menuitemradio", { name: choice, exact: true }),
-+      );
-+
-+      await expect
-+        .poll(() =>
-+          transport.sent
-+            .filter(({ command }) => command === projectEnvironment.setLinkedQuestions)
-+            .map(({ value }) => value),
-+        )
-+        .toEqual(
-+          checkouts
-+            .filter((project) => environmentId === null || project.environmentId === environmentId)
-+            .map((project) => ({
-+              environmentId: project.environmentId,
-+              input: { projectId: project.id, enabled },
-+            })),
-+        );
-+    },
-+  );
- });
-diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
-index 189e173541d0f177297b4aa85e6b10b1e7e779fb..4aa6bd41778afb2728396e60366ab98c721b5d3d 100644
---- a/apps/web/src/components/Sidebar.tsx
-+++ b/apps/web/src/components/Sidebar.tsx
-@@ -225,6 +225,7 @@ import {
-   joinMenuGroups,
-   isThreadTriageAction,
-   linkedQuestionsEnabledFor,
-+  readLinkedQuestionsMachineChoice,
-   threadActionRequiresOperate,
-   threadLinkedQuestionsEnabledFor,
- } from "./threadActionMenu.logic";
-@@ -1652,6 +1653,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
-           case "project-settings":
-             openProjectSettings(group);
-             return;
-+          default: {
-+            const choice = readLinkedQuestionsMachineChoice(clicked.value, linkedQuestionsMenu);
-+            if (choice) {
-+              void setProjectGroupLinkedQuestions(group, choice.enabled, choice.environmentId);
-+            }
-+          }
-         }
-       })();
-     },
+   ] as const)(
+     "clicking %s writes %s to the selected checkouts",
+     async (choice, enabled, machine, environmentId) => {
 diff --git a/apps/web/src/components/settings/ProjectSettingsPanel.linkedQuestions.browser.test.tsx b/apps/web/src/components/settings/ProjectSettingsPanel.linkedQuestions.browser.test.tsx
-index f170715faf38a9a3e005a9b31b2fea780ca824db..e665452adf13751ef5dcdd1ed1ac238c954c8dd8 100644
+index 5795f94baa0aac9b89470560d7387b23c0a73657..eb5d3b9112fd7413f04142485eb21fa450765352 100644
 --- a/apps/web/src/components/settings/ProjectSettingsPanel.linkedQuestions.browser.test.tsx
 +++ b/apps/web/src/components/settings/ProjectSettingsPanel.linkedQuestions.browser.test.tsx
-@@ -34,6 +34,7 @@ type Transported = { readonly environmentId: EnvironmentId; readonly input: unkn
- const state = vi.hoisted(() => ({
-   projects: [] as Project[],
-   sent: [] as Array<{ readonly command: unknown; readonly value: Transported }>,
-+  thinkcentreWriteHold: undefined as Promise<void> | undefined,
- }));
- 
- vi.mock(import("@t3tools/client-runtime/state/session"), async (original) => {
-@@ -114,6 +115,9 @@ vi.mock(import("~/state/use-atom-command"), async (original) => ({
-   ...(await original()),
-   useAtomCommand: ((command: unknown) => async (value: Transported) => {
-     state.sent.push({ command, value });
-+    if (command === projectEnvironment.setLinkedQuestions && value.environmentId === THINKCENTRE) {
-+      await state.thinkcentreWriteHold;
-+    }
-     return AsyncResult.success(undefined);
-   }) as never,
- }));
-@@ -153,11 +157,12 @@ const environments = [
- const checkout = (
-   environmentId: EnvironmentId,
-   linkedQuestions: Project["linkedQuestions"],
-+  suffix = "",
- ): Project => ({
--  id: ProjectId.make(`project-${environmentId}`),
-+  id: ProjectId.make(`project-${environmentId}${suffix}`),
-   environmentId,
-   title: "Shared repo",
--  workspaceRoot: `/work/${environmentId}`,
-+  workspaceRoot: `/work/${environmentId}${suffix}`,
-   repositoryIdentity: {
-     canonicalKey: "github.com/example/shared-repo",
-     locator: {
-@@ -210,36 +215,83 @@ async function mountPanel() {
+@@ -62,8 +62,8 @@ async function mountPanel() {
+   return render(
+     <ProjectLinkedQuestionsControl
+       menu={controller.projectGroupLinkedQuestionsMenu(group)}
+-      onChange={(enabled) =>
+-        void controller.setProjectGroupLinkedQuestions(group, enabled)
++      onChange={(enabled, environmentId) =>
++        void controller.setProjectGroupLinkedQuestions(group, enabled, environmentId)
+       }
+     />,
    );
- }
- 
-+function setup(thinkcentreWriteHold?: Promise<void>) {
-+  state.sent = [];
-+  state.projects = [
-+    checkout(THINKCENTRE, "off"),
-+    checkout(MACBOOK, null),
-+    checkout(MACBOOK, "off", "-second"),
-+  ];
-+  state.thinkcentreWriteHold = thinkcentreWriteHold;
-+}
-+
-+function linkedQuestionsWrites(environmentId?: EnvironmentId) {
-+  return state.sent
-+    .filter(
-+      ({ command, value }) =>
-+        command === projectEnvironment.setLinkedQuestions &&
-+        (environmentId === undefined || value.environmentId === environmentId),
-+    )
-+    .map(({ value }) => value);
-+}
-+
- describe("project settings Answer linked questions", () => {
-   it.each([
--    ["Default (each machine's own setting)", null],
--    ["On for all machines", true],
--    ["Off for all machines", false],
--  ] as const)("choosing %s writes %s to every checkout", async (choice, enabled) => {
--    state.sent = [];
--    state.projects = [checkout(THINKCENTRE, "off"), checkout(MACBOOK, null)];
--    await using screen = await mountPanel();
--    const select = page.getByRole("combobox", { name: "Answer linked questions" });
--    await expect.element(select).toHaveTextContent("Differs by machine");
--    expect(
--      [...screen.container.querySelectorAll('[aria-label="Current value on each machine"] li')].map(
--        (row) => row.textContent,
--      ),
--    ).toEqual(["thinkcentre-m700: off (project) → on after Default", "MacBook Pro: off (machine)"]);
--    await userEvent.click(select);
--    await userEvent.click(page.getByRole("option", { name: choice }));
-+    ["Default (each machine's own setting)", null, null, null],
-+    ["On for all machines", true, null, null],
-+    ["Off for all machines", false, null, null],
+@@ -90,6 +90,9 @@ describe("project settings Answer linked questions", () => {
+     ["Default (each machine's own setting)", null, null, null],
+     ["On for all machines", true, null, null],
+     ["Off for all machines", false, null, null],
 +    ["Default (off, from MacBook Pro)", null, "MacBook Pro", MACBOOK],
 +    ["On", true, "MacBook Pro", MACBOOK],
 +    ["Off", false, "MacBook Pro", MACBOOK],
-+  ] as const)(
-+    "choosing %s writes %s to the selected checkouts",
-+    async (choice, enabled, machine, environmentId) => {
-+      setup();
-+      await using _screen = await mountPanel();
-+      const select = page.getByRole("combobox", { name: machine ?? "Answer linked questions" });
-+      await expect
-+        .element(select)
-+        .toHaveTextContent(machine ? "Differs by checkout" : "Differs by machine");
-+      await userEvent.click(select);
-+      await userEvent.click(page.getByRole("option", { name: choice }));
-+
-+      await expect
-+        .poll(() => linkedQuestionsWrites())
-+        .toEqual(
-+          state.projects
-+            .filter((project) => environmentId === null || project.environmentId === environmentId)
-+            .map((project) => ({
-+              environmentId: project.environmentId,
-+              input: { projectId: project.id, enabled },
-+            })),
-+        );
-+    },
-+  );
-+
+   ] as const)(
+     "choosing %s writes %s to the selected checkouts",
+     async (choice, enabled, machine, environmentId) => {
+@@ -115,4 +118,30 @@ describe("project settings Answer linked questions", () => {
+     },
+   );
+ 
 +  it("keeps a later machine choice when an all-machines write is pending", async () => {
 +    const thinkcentreWrite = Promise.withResolvers<void>();
 +    setup(thinkcentreWrite.promise);
@@ -405,31 +124,22 @@ index f170715faf38a9a3e005a9b31b2fea780ca824db..e665452adf13751ef5dcdd1ed1ac238c
 +    } finally {
 +      thinkcentreWrite.resolve();
 +    }
- 
++
 +    const macbookProjects = state.projects.filter((project) => project.environmentId === MACBOOK);
-     await expect
--      .poll(() =>
--        state.sent
--          .filter(({ command }) => command === projectEnvironment.setLinkedQuestions)
--          .map(({ value }) => value),
--      )
++    await expect
 +      .poll(() => linkedQuestionsWrites(MACBOOK))
-       .toEqual(
--        state.projects.map((project) => ({
--          environmentId: project.environmentId,
--          input: { projectId: project.id, enabled },
--        })),
++      .toEqual(
 +        [false, true].flatMap((enabled) =>
 +          macbookProjects.map((project) => ({
 +            environmentId: MACBOOK,
 +            input: { projectId: project.id, enabled },
 +          })),
 +        ),
-       );
-   });
++      );
++  });
  });
 diff --git a/apps/web/src/components/settings/ProjectSettingsPanel.tsx b/apps/web/src/components/settings/ProjectSettingsPanel.tsx
-index d2b25dc6c6c268c34859be60ec88ef12a946f11c..18c9c3a1dc66d3a3c61b932e6572795a49b61afa 100644
+index ae2735040a88529849f653c8e80326169990b9e3..6b2c905df7dc80379f7cbe51d5cf2dd0a9b35617 100644
 --- a/apps/web/src/components/settings/ProjectSettingsPanel.tsx
 +++ b/apps/web/src/components/settings/ProjectSettingsPanel.tsx
 @@ -38,7 +38,12 @@ import { useEnvironments, usePrimaryEnvironmentId } from "../../state/environmen
@@ -446,7 +156,7 @@ index d2b25dc6c6c268c34859be60ec88ef12a946f11c..18c9c3a1dc66d3a3c61b932e6572795a
  import { ProjectFavicon } from "../ProjectFavicon";
  import { closeThreadRemoteTerminals } from "../terminal/remoteTerminalClose";
  import { Alert, AlertDescription } from "../ui/alert";
-@@ -156,24 +161,61 @@ function CheckoutGroupingSelect({ member }: { member: SidebarProjectGroupMember
+@@ -156,6 +161,45 @@ function CheckoutGroupingSelect({ member }: { member: SidebarProjectGroupMember
    );
  }
  
@@ -492,13 +202,32 @@ index d2b25dc6c6c268c34859be60ec88ef12a946f11c..18c9c3a1dc66d3a3c61b932e6572795a
  function ProjectLinkedQuestionsRow({
    group,
  }: {
-   readonly group: { readonly memberProjects: ReadonlyArray<SidebarProjectGroupMember> };
+@@ -163,20 +207,32 @@ function ProjectLinkedQuestionsRow({
  }) {
-   const gt = useGT();
-+  const m = useMessages();
    const { projectGroupLinkedQuestionsMenu, setProjectGroupLinkedQuestions } =
      useProjectLinkedQuestions();
-   const menu = projectGroupLinkedQuestionsMenu(group);
+-  return <ProjectLinkedQuestionsControl menu={projectGroupLinkedQuestionsMenu(group)} onChange={(enabled) => void setProjectGroupLinkedQuestions(group, enabled)} />;
++  const menu = projectGroupLinkedQuestionsMenu(group);
++  return (
++    <ProjectLinkedQuestionsControl
++      menu={menu}
++      onChange={(enabled, environmentId) =>
++        void setProjectGroupLinkedQuestions(group, enabled, environmentId)
++      }
++    />
++  );
+ }
+ 
+-export function ProjectLinkedQuestionsControl({menu,onChange}: {readonly menu: import("../threadActionMenu.logic").LinkedQuestionsMenu | null; readonly onChange: (enabled: boolean | null, environmentId?: EnvironmentId) => void}) {
++export function ProjectLinkedQuestionsControl({
++  menu,
++  onChange,
++}: {
++  readonly menu: LinkedQuestionsMenu | null;
++  readonly onChange: (enabled: boolean | null, environmentId?: EnvironmentId) => void;
++}) {
+   const gt = useGT();
++  const m = useMessages();
    if (!menu) return null;
 -  const choices = linkedQuestionsChoices(menu);
 -  const selected = choices.find((candidate) => candidate.checked);
@@ -514,7 +243,7 @@ index d2b25dc6c6c268c34859be60ec88ef12a946f11c..18c9c3a1dc66d3a3c61b932e6572795a
        description={gt`Threads in this project answer questions from linked machines unless a thread says otherwise.`}
        status={
          current.length > 0 ? (
-@@ -185,30 +227,49 @@ function ProjectLinkedQuestionsRow({
+@@ -188,27 +244,47 @@ export function ProjectLinkedQuestionsControl({menu,onChange}: {readonly menu: i
          ) : null
        }
        control={
@@ -523,10 +252,7 @@ index d2b25dc6c6c268c34859be60ec88ef12a946f11c..18c9c3a1dc66d3a3c61b932e6572795a
 -          onValueChange={(value) => {
 -            const picked = choices.find((candidate) => candidate.choice === value);
 -            if (!picked) return;
--            void setProjectGroupLinkedQuestions(
--              group,
--              picked.choice === "default" ? null : picked.choice === "on",
--            );
+-            onChange(picked.choice === "default" ? null : picked.choice === "on");
 -          }}
 -        >
 -          <SelectTrigger size="sm" aria-label={gt`Answer linked questions`}>
@@ -543,7 +269,7 @@ index d2b25dc6c6c268c34859be60ec88ef12a946f11c..18c9c3a1dc66d3a3c61b932e6572795a
 +        <ProjectLinkedQuestionsSelect
 +          menu={menu}
 +          label={label}
-+          onChange={(enabled) => void setProjectGroupLinkedQuestions(group, enabled)}
++          onChange={(enabled) => onChange(enabled)}
 +        />
        }
 -    />
@@ -573,9 +299,7 @@ index d2b25dc6c6c268c34859be60ec88ef12a946f11c..18c9c3a1dc66d3a3c61b932e6572795a
 +                    menu={menu}
 +                    label={name}
 +                    size="compact"
-+                    onChange={(enabled) =>
-+                      void setProjectGroupLinkedQuestions(group, enabled, environmentId)
-+                    }
++                    onChange={(enabled) => onChange(enabled, environmentId)}
 +                  />
 +                </div>
 +              </div>
@@ -1244,49 +968,50 @@ index df24f5ec1bf7552574fcf1fd44419cacd0545469..c903f9e55f46f9b9cf057700c0c0b665
            label.className = "min-w-0 flex-1 whitespace-normal wrap-anywhere";
            label.style.cssText = "white-space:normal;overflow-wrap:anywhere;";
          } else {
-diff --git a/apps/web/src/hooks/useProjectGroupUpdate.ts b/apps/web/src/hooks/useProjectGroupUpdate.ts
-index 5bc012f74b3b70958379399f9f1d9b1e45c933a7..88f371b7d4450249256194a6d88d4219f96166a3 100644
---- a/apps/web/src/hooks/useProjectGroupUpdate.ts
-+++ b/apps/web/src/hooks/useProjectGroupUpdate.ts
-@@ -1,5 +1,9 @@
- import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
--import { AuthOrchestrationOperateScope, type ProjectIconOverride } from "@t3tools/contracts";
-+import {
-+  AuthOrchestrationOperateScope,
-+  type EnvironmentId,
-+  type ProjectIconOverride,
-+} from "@t3tools/contracts";
+diff --git a/apps/web/src/hooks/projectLinkedQuestions.logic.ts b/apps/web/src/hooks/projectLinkedQuestions.logic.ts
+index 366ca5c3d924f1503b4fec64cd77cf825043004d..8d61e80ce69209ea207c357c9592f88e1423d0f7 100644
+--- a/apps/web/src/hooks/projectLinkedQuestions.logic.ts
++++ b/apps/web/src/hooks/projectLinkedQuestions.logic.ts
+@@ -4,6 +4,7 @@ import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
  import {
-   isAtomCommandInterrupted,
-   mapAtomCommandResult,
-@@ -166,17 +170,20 @@ export function useProjectLinkedQuestions() {
+   projectLinkedQuestionsMenu,
+   linkedQuestionsEnabledFor,
++  readLinkedQuestionsMachineChoice,
+   type LinkedQuestionsMenu,
+ } from "../components/threadActionMenu.logic";
+ import type { SidebarProjectGroupMember } from "../sidebarProjectGrouping";
+@@ -41,11 +42,20 @@ export function createProjectLinkedQuestions(dependencies: {
    const setProjectGroupLinkedQuestions = async (
      group: LinkedQuestionsGroup,
      enabled: boolean | null,
 +    environmentId?: EnvironmentId,
    ) => {
 -    for (const member of group.memberProjects) {
--      const result = await setLinkedQuestions({
--        environmentId: member.environmentId,
--        input: { projectId: member.id, enabled },
--      });
--      if (result._tag === "Failure") {
--        reportProjectFailure(m(msg("Failed to update linked questions")), result);
--        return;
--      }
+-      const result = await dependencies.write({environmentId: member.environmentId, input:{projectId:member.id,enabled}});
+-      if (result._tag === "Failure") { dependencies.onFailure(result); return; }
 -    }
 +    const results = await Promise.all(
 +      group.memberProjects
 +        .filter((member) => environmentId === undefined || member.environmentId === environmentId)
 +        .map((member) =>
-+          setLinkedQuestions({
++          dependencies.write({
 +            environmentId: member.environmentId,
 +            input: { projectId: member.id, enabled },
 +          }),
 +        ),
 +    );
 +    const failure = results.find((result) => result._tag === "Failure");
-+    if (failure) reportProjectFailure(m(msg("Failed to update linked questions")), failure);
++    if (failure) dependencies.onFailure(failure);
    };
-   return {
-     projectGroupLinkedQuestionsMenu,
+   return { projectGroupLinkedQuestionsMenu, setProjectGroupLinkedQuestions };
+ }
+@@ -64,5 +74,8 @@ export function applyProjectLinkedQuestionsChoice(
+     void write(group, linkedQuestionsEnabledFor(value));
+     return true;
+   }
+-  return false;
++  const choice = readLinkedQuestionsMachineChoice(value, menu);
++  if (!choice) return false;
++  void write(group, choice.enabled, choice.environmentId);
++  return true;
+ }
