@@ -1,0 +1,858 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mateusz Choma <chomamateusz@gmail.com>
+Date: Sat, 19 Dec 2026 12:21:12 +0100
+Subject: =?UTF-8?q?=F0=9F=96=A5=EF=B8=8F=20Mark=20terminals=20by=20machine?=
+ =?UTF-8?q?=20and=20open=20this=20device's=20or=20the=20thread's=20termina?=
+ =?UTF-8?q?l=20in=20one=20step?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The thread's terminal drawer shows where each terminal runs, and a terminal on
+this device or on the thread's machine no longer needs the machine menu.
+
+- This device: the environment on the machine the client runs on (the
+  desktop app's local backend, or a loopback server in a browser). A browser
+  opened from another machine has no "this device", so the server it reaches
+  shows its machine name instead of Local.
+- Badges: when the client knows more than one environment, or the drawer
+  holds a terminal from another machine, every drawer tab and the
+  single-terminal toolbar show Local (this device), Thread (the thread's
+  machine), both at once, or the other machine's name, truncated when long.
+  The tab sidebar widens while badges are shown.
+- Button: when the thread runs on another machine and this device can take
+  a terminal (connected, terminal access), a laptop button beside New
+  Terminal (and in the empty drawer) opens a terminal on this device; New
+  Terminal then says it opens on the thread's machine. The machine menu tags
+  this device as well as the thread's machine.
+- Shortcuts: new commands terminal.toggleThisDevice and
+  terminal.toggleThreadMachine (no default keys). Each shows that machine's
+  newest terminal, opens one when it has none, and hides the drawer when that
+  machine's terminal is already in front. They pass through a focused
+  terminal like terminal.toggle and stay blocked by open layers. A repeat
+  press while a terminal on another machine is still starting does not start
+  a second one. Without a this-device environment the command does nothing.
+
+Files:
+- packages/contracts: keybindings.ts (two commands).
+- apps/web: components/terminal/{terminalMachine,TerminalMachineBadges,
+  NewTerminalMachineMenu}, ThreadTerminalDrawer, PersistentThreadTerminals,
+  chat/{useChatTerminalActions,useChatShortcuts}, files/BrowserDocumentFrame,
+  settings/KeybindingsSettings.logic, state/clientHostEnvironment,
+  keybindings.ts.
+- docs/user: terminal.md.
+
+Tests:
+- apps/web/src/components/terminal/terminalMachine.test.ts: toggle resolution
+  and badge selection (9 passed).
+- keybindings (web, contracts, shared), KeybindingsSettings.logic and
+  ThreadTerminalDrawer browser tests: 65 passed.
+- check:changed: format, lint, typecheck, unused patches and react compiler
+  passed. Knip, i18n, two useChatShortcuts Mod+G find tests and seven server
+  tests fail identically on the unchanged series.
+---
+ .../components/PersistentThreadTerminals.tsx  |  75 +++++++++----
+ .../src/components/ThreadTerminalDrawer.tsx   |  76 ++++++++++---
+ .../src/components/chat/useChatShortcuts.ts   |   4 +-
+ .../components/chat/useChatTerminalActions.ts |  64 ++++++++++-
+ .../components/files/BrowserDocumentFrame.tsx |   2 +
+ .../settings/KeybindingsSettings.logic.ts     |   2 +
+ .../terminal/NewTerminalMachineMenu.tsx       |  25 +++--
+ .../terminal/TerminalMachineBadges.tsx        |  29 +++++
+ .../terminal/terminalMachine.test.ts          | 102 ++++++++++++++++++
+ .../components/terminal/terminalMachine.ts    |  45 ++++++++
+ apps/web/src/keybindings.ts                   |   6 +-
+ apps/web/src/state/clientHostEnvironment.ts   |  18 +++-
+ docs/user/terminal.md                         |   4 +-
+ packages/contracts/src/keybindings.ts         |   2 +
+ 14 files changed, 410 insertions(+), 44 deletions(-)
+ create mode 100644 apps/web/src/components/terminal/TerminalMachineBadges.tsx
+ create mode 100644 apps/web/src/components/terminal/terminalMachine.test.ts
+ create mode 100644 apps/web/src/components/terminal/terminalMachine.ts
+
+diff --git a/apps/web/src/components/PersistentThreadTerminals.tsx b/apps/web/src/components/PersistentThreadTerminals.tsx
+index f8a38555c581dffff132a2970408907dc4df9925..f48ed2b0e315c5a0616ae8f48069c7b694206fe1 100644
+--- a/apps/web/src/components/PersistentThreadTerminals.tsx
++++ b/apps/web/src/components/PersistentThreadTerminals.tsx
+@@ -23,6 +23,7 @@ import {
+ } from "../rightPanelStore";
+ import { useProject, useQuietThreadShell } from "../state/entities";
+ import { useEnvironmentScope } from "../state/session";
++import { useThisDeviceEnvironmentId } from "../state/clientHostEnvironment";
+ import { useEnvironments } from "../state/environments";
+ import { useKnownTerminalSessions, useTerminalDrawerSessions } from "../state/terminalSessions";
+ import {
+@@ -33,6 +34,7 @@ import {
+ import { resolveEnvironmentOptionLabel } from "./BranchToolbar.logic";
+ import { drawerServerTerminalIds } from "./PersistentThreadTerminals.logic";
+ import { NewTerminalMachineMenu } from "./terminal/NewTerminalMachineMenu";
++import { type TerminalMachineBadge, terminalMachineBadges } from "./terminal/terminalMachine";
+ import { useThreadTerminalActions } from "./terminal/useThreadTerminalActions";
+ import type { RemoteTerminalPresentation } from "./ThreadTerminalDrawer";
+ import { resolveTerminalWorktreePath } from "./ChatView.logic";
+@@ -137,21 +139,23 @@ export const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerm
+     selectThreadRemoteTerminals(state.remoteTerminalsByThreadKey, threadRef),
+   );
+   const { environments } = useEnvironments();
++  const thisDeviceEnvironmentId = useThisDeviceEnvironmentId();
++  const canOperateThisDevice = useEnvironmentScope(
++    thisDeviceEnvironmentId,
++    AuthTerminalOperateScope,
++  );
++  const thisDeviceEnvironment = environments.find(
++    (environment) => environment.environmentId === thisDeviceEnvironmentId,
++  );
++  const canOpenOnThisDevice =
++    thisDeviceEnvironmentId !== null &&
++    thisDeviceEnvironmentId !== threadRef.environmentId &&
++    thisDeviceEnvironment?.connection.phase === "connected" &&
++    thisDeviceEnvironment.serverConfig !== null &&
++    canOperateThisDevice;
+   const remoteTerminalsById = new Map<string, RemoteTerminalPresentation>();
+   for (const [terminalId, remote] of Object.entries(remoteTerminals)) {
+-    const environment = environments.find(
+-      (candidate) => candidate.environmentId === remote.environmentId,
+-    );
+-    remoteTerminalsById.set(terminalId, {
+-      environmentId: remote.environmentId,
+-      environmentLabel: environment
+-        ? resolveEnvironmentOptionLabel({
+-            isPrimary: environment.entry.target._tag === "PrimaryConnectionTarget",
+-            environmentId: remote.environmentId,
+-            runtimeLabel: environment.label,
+-          })
+-        : remote.environmentId,
+-    });
++    remoteTerminalsById.set(terminalId, { environmentId: remote.environmentId });
+     // The open sent only a cwd. Attach sends the same, so a session it recreates matches.
+     terminalLaunchLocationsById.set(terminalId, { cwd: remote.cwd, worktreePath: null });
+   }
+@@ -160,6 +164,39 @@ export const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerm
+     remoteTerminals,
+     clientIds: terminalUiState.terminalIds,
+   });
++  const drawerTerminalIds = canOperateTerminal
++    ? terminalUiState.terminalIds
++    : serverOrderedTerminalIds;
++  const hasOtherEnvironment = environments.some(
++    (environment) => environment.environmentId !== threadRef.environmentId,
++  );
++  const machineBadgesById = new Map<string, readonly TerminalMachineBadge[]>();
++  if (hasOtherEnvironment || Object.keys(remoteTerminals).length > 0) {
++    for (const terminalId of drawerTerminalIds) {
++      const environmentId = remoteTerminals[terminalId]?.environmentId ?? threadRef.environmentId;
++      const environment = environments.find(
++        (candidate) => candidate.environmentId === environmentId,
++      );
++      machineBadgesById.set(
++        terminalId,
++        terminalMachineBadges({
++          terminalEnvironmentId: environmentId,
++          threadEnvironmentId: threadRef.environmentId,
++          thisDeviceEnvironmentId,
++          machineLabel: environment
++            ? resolveEnvironmentOptionLabel(
++                {
++                  isPrimary: environmentId === thisDeviceEnvironmentId,
++                  environmentId,
++                  runtimeLabel: environment.label,
++                },
++                messages,
++              )
++            : environmentId,
++        }),
++      );
++    }
++  }
+   const storeSetTerminalHeight = useTerminalUiStateStore((state) => state.setTerminalHeight);
+   const storeSplitTerminal = useTerminalUiStateStore((state) => state.splitTerminal);
+   const storeSplitTerminalVertical = useTerminalUiStateStore(
+@@ -291,9 +328,7 @@ export const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerm
+             height={terminalUiState.terminalHeight}
+             composerHeight={composerHeight}
+             // Known-session order is MRU and changes on focus; persisted store order keeps sidebar labels stable.
+-            terminalIds={
+-              canOperateTerminal ? terminalUiState.terminalIds : serverOrderedTerminalIds
+-            }
++            terminalIds={drawerTerminalIds}
+             activeTerminalId={terminalUiState.activeTerminalId}
+             terminalGroups={terminalUiState.terminalGroups}
+             activeTerminalGroupId={terminalUiState.activeTerminalGroupId}
+@@ -312,10 +347,12 @@ export const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerm
+             terminalLabelsById={terminalLabelsById}
+             terminalLaunchLocationsById={terminalLaunchLocationsById}
+             remoteTerminalsById={remoteTerminalsById}
++            machineBadgesById={machineBadgesById}
++            onNewTerminalOnThisDevice={
++              canOpenOnThisDevice ? () => createRemoteTerminal(thisDeviceEnvironmentId) : undefined
++            }
+             newTerminalMachineMenu={
+-              environments.some(
+-                (environment) => environment.environmentId !== threadRef.environmentId,
+-              ) ? (
++              hasOtherEnvironment ? (
+                 <NewTerminalMachineMenu
+                   threadEnvironmentId={threadRef.environmentId}
+                   canOpenOnThreadEnvironment={canOperateTerminal}
+diff --git a/apps/web/src/components/ThreadTerminalDrawer.tsx b/apps/web/src/components/ThreadTerminalDrawer.tsx
+index b1e335d7d878ec24cadc5180609a050ec29940b4..fd549f988face0073c6a8cb3b18a269018d339b1 100644
+--- a/apps/web/src/components/ThreadTerminalDrawer.tsx
++++ b/apps/web/src/components/ThreadTerminalDrawer.tsx
+@@ -17,6 +17,7 @@ import {
+   type TerminalSessionState,
+ } from "@t3tools/client-runtime/state/terminal";
+ import {
++  LaptopIcon,
+   Plus,
+   Square,
+   SquareSplitHorizontal,
+@@ -81,6 +82,8 @@ import {
+   terminalDeleteShortcutData,
+   terminalNavigationShortcutData,
+ } from "../keybindings";
++import type { TerminalMachineBadge } from "./terminal/terminalMachine";
++import { TerminalMachineBadges } from "./terminal/TerminalMachineBadges";
+ import {
+   DEFAULT_THREAD_TERMINAL_HEIGHT,
+   MAX_TERMINALS_PER_GROUP,
+@@ -1461,13 +1464,18 @@ interface ThreadTerminalDrawerProps {
+   remoteTerminalsById?: ReadonlyMap<string, RemoteTerminalPresentation>;
+   /** The chevron half of the new terminal button, shown when another environment exists. */
+   newTerminalMachineMenu?: ReactNode;
++  /** Which machine each terminal runs on, set when the client knows more than one. */
++  machineBadgesById?: ReadonlyMap<string, readonly TerminalMachineBadge[]>;
++  /** Set when this device is not the thread's machine. */
++  onNewTerminalOnThisDevice?: (() => void) | undefined;
+ }
+ 
+ export interface RemoteTerminalPresentation {
+   readonly environmentId: EnvironmentId;
+-  readonly environmentLabel: string;
+ }
+ 
++const NO_MACHINE_BADGES: ReadonlyMap<string, readonly TerminalMachineBadge[]> = new Map();
++
+ const NO_REMOTE_TERMINALS: ReadonlyMap<string, RemoteTerminalPresentation> = new Map();
+ 
+ interface TerminalActionButtonProps {
+@@ -1611,7 +1619,7 @@ function TerminalSidebarGroup({
+   terminalLabelById,
+   closeShortcutLabel,
+   canCloseTerminal,
+-  remoteTerminalsById,
++  machineBadgesById,
+   onActiveTerminalChange,
+   onCloseTerminal,
+ }: {
+@@ -1621,7 +1629,7 @@ function TerminalSidebarGroup({
+   terminalLabelById: ReadonlyMap<string, string>;
+   closeShortcutLabel: string | undefined;
+   canCloseTerminal: (terminalId: string) => boolean;
+-  remoteTerminalsById: ReadonlyMap<string, RemoteTerminalPresentation>;
++  machineBadgesById: ReadonlyMap<string, readonly TerminalMachineBadge[]>;
+   onActiveTerminalChange: (terminalId: string) => void;
+   onCloseTerminal: (terminalId: string) => void;
+ }) {
+@@ -1669,7 +1677,7 @@ function TerminalSidebarGroup({
+             isActive && closeShortcutLabel
+               ? gt`Close ${{ terminal: terminalLabel }} (${{ shortcut: closeShortcutLabel }})`
+               : gt`Close ${{ terminal: terminalLabel }}`;
+-          const environmentLabel = remoteTerminalsById.get(terminalId)?.environmentLabel;
++          const machineBadges = machineBadgesById.get(terminalId);
+           return (
+             <div
+               key={terminalId}
+@@ -1700,9 +1708,9 @@ function TerminalSidebarGroup({
+                 onClick={() => onActiveTerminalChange(terminalId)}
+               >
+                 <span className="truncate">{terminalLabel}</span>
+-                {environmentLabel ? (
+-                  <span className="ml-auto max-w-1/2 shrink-0 truncate text-muted-foreground/70 text-3xs">
+-                    {environmentLabel}
++                {machineBadges ? (
++                  <span className="ml-auto flex min-w-0 max-w-3/5 shrink-0 items-center justify-end gap-0.5">
++                    <TerminalMachineBadges badges={machineBadges} />
+                   </span>
+                 ) : null}
+               </button>
+@@ -1744,6 +1752,8 @@ export default function ThreadTerminalDrawer({
+   terminalLaunchLocationsById,
+   remoteTerminalsById = NO_REMOTE_TERMINALS,
+   newTerminalMachineMenu,
++  machineBadgesById = NO_MACHINE_BADGES,
++  onNewTerminalOnThisDevice,
+ }: ThreadTerminalDrawerProps) {
+   const view = useOwnerWindow();
+   const gt = useGT();
+@@ -1924,9 +1934,15 @@ export default function ThreadTerminalDrawer({
+     : splitVerticalShortcutLabel
+       ? gt`Split Terminal Vertically (${{ shortcut: splitVerticalShortcutLabel }})`
+       : gt`Split Terminal Vertically`;
+-  const newTerminalActionLabel = newShortcutLabel
+-    ? gt`New Terminal (${{ shortcut: newShortcutLabel }})`
+-    : gt`New Terminal`;
++  const newTerminalActionLabel = !onNewTerminalOnThisDevice
++    ? newShortcutLabel
++      ? gt`New Terminal (${{ shortcut: newShortcutLabel }})`
++      : gt`New Terminal`
++    : newShortcutLabel
++      ? gt`New Terminal on This Thread's Machine (${{ shortcut: newShortcutLabel }})`
++      : gt`New Terminal on This Thread's Machine`;
++  const newTerminalOnThisDeviceLabel = gt`New Terminal on This Device`;
++  const activeMachineBadges = machineBadgesById.get(resolvedActiveTerminalId);
+   const closeTerminalActionLabel = closeShortcutLabel
+     ? gt`Close Terminal (${{ shortcut: closeShortcutLabel }})`
+     : gt`Close Terminal`;
+@@ -2088,6 +2104,12 @@ export default function ThreadTerminalDrawer({
+             >
+               {newTerminalActionLabel}
+             </Button>
++            {onNewTerminalOnThisDevice ? (
++              <Button size="xs" variant="outline" onClick={onNewTerminalOnThisDevice}>
++                <LaptopIcon />
++                <T>New Terminal on This Device</T>
++              </Button>
++            ) : null}
+             {newTerminalMachineMenu}
+           </div>
+         </div>
+@@ -2110,7 +2132,12 @@ export default function ThreadTerminalDrawer({
+       {resizeHandle}
+ 
+       {!hasTerminalSidebar && (
+-        <div className="pointer-events-none absolute right-2 top-2 z-20">
++        <div className="pointer-events-none absolute right-2 top-2 z-20 flex items-center gap-1">
++          {activeMachineBadges ? (
++            <div className="pointer-events-auto flex min-w-0 max-w-40 items-center gap-0.5">
++              <TerminalMachineBadges badges={activeMachineBadges} />
++            </div>
++          ) : null}
+           <div className="pointer-events-auto inline-flex items-center overflow-hidden rounded-md border border-border/80 bg-background shadow-xs">
+             <TerminalActionButton
+               disabled={!canSplitActiveTerminal}
+@@ -2147,6 +2174,15 @@ export default function ThreadTerminalDrawer({
+               >
+                 <Plus className="size-3.25" />
+               </TerminalActionButton>
++              {onNewTerminalOnThisDevice ? (
++                <TerminalActionButton
++                  className="p-1 text-foreground/90 transition-colors hover:bg-accent"
++                  onClick={onNewTerminalOnThisDevice}
++                  label={newTerminalOnThisDeviceLabel}
++                >
++                  <LaptopIcon className="size-3.25" />
++                </TerminalActionButton>
++              ) : null}
+               {newTerminalMachineMenu}
+             </div>
+             <div className="h-4 w-px bg-border/80" />
+@@ -2189,7 +2225,12 @@ export default function ThreadTerminalDrawer({
+           </div>
+ 
+           {hasTerminalSidebar && (
+-            <aside className="flex w-36 min-w-36 flex-col border border-border/70 bg-muted/10">
++            <aside
++              className={cn(
++                "flex flex-col border border-border/70 bg-muted/10",
++                machineBadgesById.size > 0 ? "w-52 min-w-52" : "w-36 min-w-36",
++              )}
++            >
+               <div className="flex h-[22px] items-stretch justify-end border-b border-border/70">
+                 {/* Sits above the taller touch resize handle so its buttons keep their taps. */}
+                 <div className="inline-flex h-full items-stretch any-pointer-coarse:relative any-pointer-coarse:z-30">
+@@ -2225,6 +2266,15 @@ export default function ThreadTerminalDrawer({
+                   >
+                     <Plus className="size-3.25" />
+                   </TerminalActionButton>
++                  {onNewTerminalOnThisDevice ? (
++                    <TerminalActionButton
++                      className="inline-flex h-full items-center border-l border-border/70 px-1 text-foreground/90 transition-colors hover:bg-accent/70"
++                      onClick={onNewTerminalOnThisDevice}
++                      label={newTerminalOnThisDeviceLabel}
++                    >
++                      <LaptopIcon className="size-3.25" />
++                    </TerminalActionButton>
++                  ) : null}
+                   {newTerminalMachineMenu}
+                   <TerminalActionButton
+                     disabled={!canCloseActiveTerminal}
+@@ -2247,7 +2297,7 @@ export default function ThreadTerminalDrawer({
+                     terminalLabelById={terminalLabelById}
+                     closeShortcutLabel={closeShortcutLabel}
+                     canCloseTerminal={canCloseTerminal}
+-                    remoteTerminalsById={remoteTerminalsById}
++                    machineBadgesById={machineBadgesById}
+                     onActiveTerminalChange={onActiveTerminalChange}
+                     onCloseTerminal={confirmCloseTerminal}
+                   />
+diff --git a/apps/web/src/components/chat/useChatShortcuts.ts b/apps/web/src/components/chat/useChatShortcuts.ts
+index 98cd27fc813531128851ca8ca1faa873e64eff1b..891c3e687a16b47ae166c3daf9566798f483f96c 100644
+--- a/apps/web/src/components/chat/useChatShortcuts.ts
++++ b/apps/web/src/components/chat/useChatShortcuts.ts
+@@ -219,7 +219,9 @@ export function useChatShortcuts(input: ChatShortcutsInput) {
+       command === "rightPanel.close" ||
+       command === "rightPanel.toggle" ||
+       command === "rightPanel.toggleMaximized" ||
+-      command === "terminal.toggle";
++      command === "terminal.toggle" ||
++      command === "terminal.toggleThisDevice" ||
++      command === "terminal.toggleThreadMachine";
+     if (isBlockedByOpenLayer && doc.querySelector(OPEN_LAYER) !== null) return;
+     if (command === "thread.stop" && deferEscapeStop(event, doc)) return;
+     const run =
+diff --git a/apps/web/src/components/chat/useChatTerminalActions.ts b/apps/web/src/components/chat/useChatTerminalActions.ts
+index 99ecce8dd6f9ff1f2f52f1561cbac93db998b92e..6b22db9f07bf3b7fd551e045b3691a115abb2edb 100644
+--- a/apps/web/src/components/chat/useChatTerminalActions.ts
++++ b/apps/web/src/components/chat/useChatTerminalActions.ts
+@@ -20,7 +20,7 @@ import {
+   type ThreadId,
+ } from "@t3tools/contracts";
+ import { projectScriptTerminalInput } from "@t3tools/shared/projectScripts";
+-import { type SetStateAction } from "react";
++import { type SetStateAction, useRef } from "react";
+ import {
+   isAtomCommandInterrupted,
+   squashAtomCommandFailure,
+@@ -54,6 +54,8 @@ import {
+ } from "../ChatView.logic";
+ import { useLocalStorage } from "~/hooks/useLocalStorage";
+ import { previewEnvironment } from "../../state/preview";
++import { readThisDeviceEnvironmentId } from "../../state/clientHostEnvironment";
++import { resolveTerminalMachineToggle } from "../terminal/terminalMachine";
+ import { readEnvironmentScope } from "../../state/session";
+ import { useAtomCommand } from "../../state/use-atom-command";
+ import type { ChatShortcutCommands } from "./useChatShortcuts";
+@@ -435,9 +437,62 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
+     });
+   };
+   const requestClosePanelTerminalStable = useStableCallback(requestClosePanelTerminal);
++  const pendingMachineLaunchesRef = useRef(new Set<string>());
+   const openTerminalIfClosed = () => {
+     if (!terminalUiState.terminalOpen) setTerminalOpen(true);
+   };
++  // Hides the drawer when it already shows the target machine's terminal; false leaves the key alone.
++  const toggleTerminalOnMachine = (target: EnvironmentId): boolean => {
++    if (!activeThreadRef) return false;
++    const onThreadMachine = target === activeThreadRef.environmentId;
++    if (!readEnvironmentScope(target, AuthTerminalOperateScope)) {
++      if (!onThreadMachine || !terminalUiState.terminalOpen) return false;
++      setTerminalOpen(false);
++      return true;
++    }
++    const toggle = resolveTerminalMachineToggle({
++      terminalOpen: terminalUiState.terminalOpen,
++      activeTerminalId: terminalUiState.activeTerminalId,
++      terminalIds: terminalUiState.terminalIds,
++      environmentOf: (terminalId) =>
++        terminalActions.remoteTerminalFor(terminalId)?.environmentId ??
++        activeThreadRef.environmentId,
++      target,
++    });
++    if (toggle.kind === "close") {
++      setTerminalOpen(false);
++    } else if (toggle.kind === "activate") {
++      storeEnsureTerminal(activeThreadRef, toggle.terminalId, { open: true, active: true });
++      focusActiveDrawerTerminal(activeThreadRef);
++    } else if (
++      onThreadMachine &&
++      !terminalUiState.terminalOpen &&
++      terminalUiState.terminalIds.length === 0
++    ) {
++      toggleTerminalVisibility();
++    } else if (onThreadMachine) {
++      openTerminalIfClosed();
++      createNewTerminal();
++    } else {
++      const launchKey = `${activeThreadRef.environmentId}/${activeThreadRef.threadId}/${target}`;
++      const pending = pendingMachineLaunchesRef.current;
++      if (pending.has(launchKey)) return true;
++      pending.add(launchKey);
++      void terminalActions
++        .launchRemoteTerminal({
++          environmentId: target,
++          place: (terminalId, remote) => {
++            storeNewTerminal(activeThreadRef, terminalId, remote);
++            storeSetTerminalOpen(activeThreadRef, true);
++          },
++        })
++        .then((launched) => {
++          if (launched) focusTerminal(activeThreadRef, launched.terminalId);
++        })
++        .finally(() => pending.delete(launchKey));
++    }
++    return true;
++  };
+   // A focused right-panel terminal takes the split/new/close chords; otherwise they act on the drawer.
+   const shortcuts = {
+     "terminal.toggle": () => {
+@@ -449,6 +504,13 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
+         return false;
+       toggleTerminalVisibility();
+     },
++    "terminal.toggleThisDevice": () => {
++      const thisDeviceEnvironmentId = readThisDeviceEnvironmentId();
++      if (thisDeviceEnvironmentId === null) return false;
++      return toggleTerminalOnMachine(thisDeviceEnvironmentId);
++    },
++    "terminal.toggleThreadMachine": () =>
++      activeThreadRef ? toggleTerminalOnMachine(activeThreadRef.environmentId) : false,
+     "terminal.previous": ({ terminalFocusOwner }) => {
+       if (!activeThreadRef || !terminalFocusOwner) return false;
+       return cycleThreadTerminal(activeThreadRef, terminalFocusOwner, "previous");
+diff --git a/apps/web/src/components/files/BrowserDocumentFrame.tsx b/apps/web/src/components/files/BrowserDocumentFrame.tsx
+index 9a0b7d58db88893547848d5f940e99d0629e7816..301d65366e5bd8d9029df7d949a854daf6104f03 100644
+--- a/apps/web/src/components/files/BrowserDocumentFrame.tsx
++++ b/apps/web/src/components/files/BrowserDocumentFrame.tsx
+@@ -69,6 +69,8 @@ const HTML_RENDER_SHORTCUT_COMMANDS: ReadonlySet<KeybindingCommand> = new Set([
+   "rightPanel.toggleMaximized",
+   "threadPanel.toggle",
+   "terminal.toggle",
++  "terminal.toggleThisDevice",
++  "terminal.toggleThreadMachine",
+   "preview.toggle",
+   "navigation.back",
+   "navigation.forward",
+diff --git a/apps/web/src/components/settings/KeybindingsSettings.logic.ts b/apps/web/src/components/settings/KeybindingsSettings.logic.ts
+index 4ef690e753f8445a422bea90dff4d29db8fe9273..a696278b28221f2cf9329623b7fa287e1f6965f8 100644
+--- a/apps/web/src/components/settings/KeybindingsSettings.logic.ts
++++ b/apps/web/src/components/settings/KeybindingsSettings.logic.ts
+@@ -505,6 +505,8 @@ const COMMAND_LABELS: Partial<Record<KeybindingCommand, string>> = {
+   "navigation.back": msg("Navigation: Back"),
+   "navigation.forward": msg("Navigation: Forward"),
+   "terminal.toggle": msg("Terminal: Toggle"),
++  "terminal.toggleThisDevice": msg("Terminal: Toggle on This Device"),
++  "terminal.toggleThreadMachine": msg("Terminal: Toggle on Thread's Machine"),
+   "terminal.split": msg("Terminal: Split"),
+   "terminal.splitVertical": msg("Terminal: Split Vertical"),
+   "terminal.new": msg("Terminal: New"),
+diff --git a/apps/web/src/components/terminal/NewTerminalMachineMenu.tsx b/apps/web/src/components/terminal/NewTerminalMachineMenu.tsx
+index eeaaea2de689e42e4dd97f47156fba88f717e2e8..b6ea55fb1b81516d593d8abeb76cadbb0c46aec5 100644
+--- a/apps/web/src/components/terminal/NewTerminalMachineMenu.tsx
++++ b/apps/web/src/components/terminal/NewTerminalMachineMenu.tsx
+@@ -6,6 +6,7 @@ import { ChevronDownIcon } from "lucide-react";
+ import { resolveEnvironmentOptionLabel } from "../BranchToolbar.logic";
+ import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
+ import { Menu, MenuGroup, MenuGroupLabel, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
++import { useThisDeviceEnvironmentId } from "../../state/clientHostEnvironment";
+ import { useEnvironments } from "../../state/environments";
+ import { useEnvironmentsWithScope } from "../../state/session";
+ 
+@@ -28,17 +29,18 @@ export function NewTerminalMachineMenu({
+   const messages = useMessages();
+   const { environments } = useEnvironments();
+   const operable = useEnvironmentsWithScope(environments, AuthTerminalOperateScope);
++  const thisDeviceEnvironmentId = useThisDeviceEnvironmentId();
+ 
+   const options = environments
+     .map((environment) => {
+       const isThreadEnvironment = environment.environmentId === threadEnvironmentId;
+-      const isPrimary = environment.entry.target._tag === "PrimaryConnectionTarget";
+       return {
+         environmentId: environment.environmentId,
+         isThreadEnvironment,
++        isThisDevice: environment.environmentId === thisDeviceEnvironmentId,
+         label: resolveEnvironmentOptionLabel(
+           {
+-            isPrimary,
++            isPrimary: environment.environmentId === thisDeviceEnvironmentId,
+             environmentId: environment.environmentId,
+             runtimeLabel: environment.label,
+           },
+@@ -98,11 +100,20 @@ export function NewTerminalMachineMenu({
+                 <span className="shrink-0 text-muted-foreground text-xs">
+                   {option.unavailableReason}
+                 </span>
+-              ) : option.isThreadEnvironment ? (
+-                <span className="shrink-0 text-muted-foreground text-xs">
+-                  <T>This thread</T>
+-                </span>
+-              ) : null}
++              ) : (
++                <>
++                  {option.isThisDevice ? (
++                    <span className="shrink-0 text-muted-foreground text-xs">
++                      <T>This device</T>
++                    </span>
++                  ) : null}
++                  {option.isThreadEnvironment ? (
++                    <span className="shrink-0 text-muted-foreground text-xs">
++                      <T>This thread</T>
++                    </span>
++                  ) : null}
++                </>
++              )}
+             </MenuItem>
+           ))}
+         </MenuGroup>
+diff --git a/apps/web/src/components/terminal/TerminalMachineBadges.tsx b/apps/web/src/components/terminal/TerminalMachineBadges.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..945f513aaceabb9421b76636cb5f341305196c05
+--- /dev/null
++++ b/apps/web/src/components/terminal/TerminalMachineBadges.tsx
+@@ -0,0 +1,29 @@
++import { useGT } from "gt-react";
++
++import { Badge } from "../ui/badge";
++import type { TerminalMachineBadge } from "./terminalMachine";
++
++export function TerminalMachineBadges({ badges }: { badges: readonly TerminalMachineBadge[] }) {
++  const gt = useGT();
++  return badges.map((badge) =>
++    badge.kind === "thisDevice" ? (
++      <Badge key="thisDevice" size="sm" variant="info" title={gt`Runs on this device`}>
++        {gt({ context: "terminal machine badge" })`Local`}
++      </Badge>
++    ) : badge.kind === "thread" ? (
++      <Badge key="thread" size="sm" variant="success" title={gt`Runs on this thread's machine`}>
++        {gt({ context: "terminal machine badge" })`Thread`}
++      </Badge>
++    ) : (
++      <Badge
++        key="machine"
++        size="sm"
++        variant="warning"
++        title={badge.label}
++        className="min-w-0 shrink"
++      >
++        <span className="truncate">{badge.label}</span>
++      </Badge>
++    ),
++  );
++}
+diff --git a/apps/web/src/components/terminal/terminalMachine.test.ts b/apps/web/src/components/terminal/terminalMachine.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b42aa3a987ed04a50926a0c9c925dd4d80345cba
+--- /dev/null
++++ b/apps/web/src/components/terminal/terminalMachine.test.ts
+@@ -0,0 +1,102 @@
++import { EnvironmentId } from "@t3tools/contracts";
++import { describe, expect, it } from "vite-plus/test";
++
++import { resolveTerminalMachineToggle, terminalMachineBadges } from "./terminalMachine";
++
++const laptop = EnvironmentId.make("environment-laptop");
++const server = EnvironmentId.make("environment-server");
++const environmentOf = (terminalId: string) => (terminalId.startsWith("remote") ? laptop : server);
++
++describe("resolveTerminalMachineToggle", () => {
++  it.each([
++    {
++      name: "hides an open drawer that shows the target's terminal",
++      terminalOpen: true,
++      activeTerminalId: "remote-1",
++      target: laptop,
++      expected: { kind: "close" },
++    },
++    {
++      name: "shows the active terminal of a hidden drawer when it is on the target",
++      terminalOpen: false,
++      activeTerminalId: "remote-1",
++      target: laptop,
++      expected: { kind: "activate", terminalId: "remote-1" },
++    },
++    {
++      name: "switches an open drawer to the target's newest terminal",
++      terminalOpen: true,
++      activeTerminalId: "remote-1",
++      target: server,
++      expected: { kind: "activate", terminalId: "term-2" },
++    },
++    {
++      name: "switches from the thread's terminal to this device's",
++      terminalOpen: true,
++      activeTerminalId: "term-1",
++      target: laptop,
++      expected: { kind: "activate", terminalId: "remote-1" },
++    },
++  ])("$name", ({ terminalOpen, activeTerminalId, target, expected }) => {
++    expect(
++      resolveTerminalMachineToggle({
++        terminalOpen,
++        activeTerminalId,
++        terminalIds: ["term-1", "remote-1", "term-2"],
++        environmentOf,
++        target,
++      }),
++    ).toEqual(expected);
++  });
++
++  it("asks for a new terminal when the target has none", () => {
++    expect(
++      resolveTerminalMachineToggle({
++        terminalOpen: true,
++        activeTerminalId: "term-1",
++        terminalIds: ["term-1"],
++        environmentOf,
++        target: laptop,
++      }),
++    ).toEqual({ kind: "create" });
++  });
++});
++
++describe("terminalMachineBadges", () => {
++  const other = EnvironmentId.make("environment-other");
++  it.each([
++    {
++      name: "marks this device and the thread at once",
++      terminal: laptop,
++      thread: laptop,
++      expected: [{ kind: "thisDevice" }, { kind: "thread" }],
++    },
++    {
++      name: "marks only this device",
++      terminal: laptop,
++      thread: server,
++      expected: [{ kind: "thisDevice" }],
++    },
++    {
++      name: "marks only the thread's machine",
++      terminal: server,
++      thread: server,
++      expected: [{ kind: "thread" }],
++    },
++    {
++      name: "names any other machine",
++      terminal: other,
++      thread: server,
++      expected: [{ kind: "machine", label: "Other" }],
++    },
++  ])("$name", ({ terminal, thread, expected }) => {
++    expect(
++      terminalMachineBadges({
++        terminalEnvironmentId: terminal,
++        threadEnvironmentId: thread,
++        thisDeviceEnvironmentId: laptop,
++        machineLabel: "Other",
++      }),
++    ).toEqual(expected);
++  });
++});
+diff --git a/apps/web/src/components/terminal/terminalMachine.ts b/apps/web/src/components/terminal/terminalMachine.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..17a1766c626c68c23b9d2208d6cdff35640679ba
+--- /dev/null
++++ b/apps/web/src/components/terminal/terminalMachine.ts
+@@ -0,0 +1,45 @@
++import type { EnvironmentId } from "@t3tools/contracts";
++
++export type TerminalMachineBadge =
++  | { readonly kind: "thisDevice" }
++  | { readonly kind: "thread" }
++  | { readonly kind: "machine"; readonly label: string };
++
++export function terminalMachineBadges(input: {
++  readonly terminalEnvironmentId: EnvironmentId;
++  readonly threadEnvironmentId: EnvironmentId;
++  readonly thisDeviceEnvironmentId: EnvironmentId | null;
++  readonly machineLabel: string;
++}): TerminalMachineBadge[] {
++  const badges: TerminalMachineBadge[] = [];
++  if (input.terminalEnvironmentId === input.thisDeviceEnvironmentId)
++    badges.push({ kind: "thisDevice" });
++  if (input.terminalEnvironmentId === input.threadEnvironmentId) badges.push({ kind: "thread" });
++  return badges.length > 0 ? badges : [{ kind: "machine", label: input.machineLabel }];
++}
++
++export type TerminalMachineToggle =
++  | { readonly kind: "close" }
++  | { readonly kind: "activate"; readonly terminalId: string }
++  | { readonly kind: "create" };
++
++/**
++ * A machine shortcut hides the drawer when it already shows that machine's terminal, else shows
++ * the machine's newest terminal, else asks for a new one there.
++ */
++export function resolveTerminalMachineToggle(input: {
++  readonly terminalOpen: boolean;
++  readonly activeTerminalId: string;
++  readonly terminalIds: readonly string[];
++  readonly environmentOf: (terminalId: string) => EnvironmentId;
++  readonly target: EnvironmentId;
++}): TerminalMachineToggle {
++  const onTarget = input.terminalIds.filter((id) => input.environmentOf(id) === input.target);
++  if (onTarget.includes(input.activeTerminalId)) {
++    return input.terminalOpen
++      ? { kind: "close" }
++      : { kind: "activate", terminalId: input.activeTerminalId };
++  }
++  const newest = onTarget.at(-1);
++  return newest === undefined ? { kind: "create" } : { kind: "activate", terminalId: newest };
++}
+diff --git a/apps/web/src/keybindings.ts b/apps/web/src/keybindings.ts
+index a57eb88f439436f3f96d4a7b5228951efdbd96c4..26240e9ec7505b86741515b5072fed75a7674d0d 100644
+--- a/apps/web/src/keybindings.ts
++++ b/apps/web/src/keybindings.ts
+@@ -502,7 +502,11 @@ export function isTerminalToggleShortcut(
+   keybindings: ResolvedKeybindingsConfig,
+   options?: ShortcutMatchOptions,
+ ): boolean {
+-  return matchesCommandShortcut(event, keybindings, "terminal.toggle", options);
++  return (
++    matchesCommandShortcut(event, keybindings, "terminal.toggle", options) ||
++    matchesCommandShortcut(event, keybindings, "terminal.toggleThisDevice", options) ||
++    matchesCommandShortcut(event, keybindings, "terminal.toggleThreadMachine", options)
++  );
+ }
+ 
+ export function isTerminalSplitShortcut(
+diff --git a/apps/web/src/state/clientHostEnvironment.ts b/apps/web/src/state/clientHostEnvironment.ts
+index e99c49a39f4fcd438391632ee5c7089a232f1100..33f61d33b07571ad8535ee861b6f1fd2a19651eb 100644
+--- a/apps/web/src/state/clientHostEnvironment.ts
++++ b/apps/web/src/state/clientHostEnvironment.ts
+@@ -4,7 +4,8 @@ import { useAtomValue } from "@effect/atom-react";
+ import { Atom } from "effect/reactivity";
+ import { isLoopbackHostname } from "../environments/primary/target";
+ import { environmentPresentations } from "./presentation";
+-import { hostEnvironmentIdAtom } from "./primaryEnvironment";
++import { appAtomRegistry } from "../rpc/atomRegistry";
++import { hostEnvironmentIdAtom, localEnvironmentIdAtom } from "./primaryEnvironment";
+ 
+ export function isClientHostEnvironment(
+   environmentId: EnvironmentId,
+@@ -38,3 +39,18 @@ export const clientHostEnvironmentAtom = Atom.family((environmentId: Environment
+ export function useIsClientHostEnvironment(environmentId: EnvironmentId | null): boolean {
+   return useAtomValue(clientHostEnvironmentAtom(environmentId));
+ }
++
++const thisDeviceEnvironmentIdAtom = Atom.make((get) => {
++  const environmentId = get(localEnvironmentIdAtom);
++  return environmentId !== null && get(clientHostEnvironmentAtom(environmentId))
++    ? environmentId
++    : null;
++});
++
++export function useThisDeviceEnvironmentId(): EnvironmentId | null {
++  return useAtomValue(thisDeviceEnvironmentIdAtom);
++}
++
++export function readThisDeviceEnvironmentId(): EnvironmentId | null {
++  return appAtomRegistry.get(thisDeviceEnvironmentIdAtom);
++}
+diff --git a/docs/user/terminal.md b/docs/user/terminal.md
+index b3e34f3ca9feb6533272d304b841eddcb2531395..891a0b1eb5bfbe2a46ac69bb20c5ac86df3e4a7f 100644
+--- a/docs/user/terminal.md
++++ b/docs/user/terminal.md
+@@ -31,7 +31,9 @@ On iOS/iPadOS, long-press the terminal to paste or choose **Select Text**.
+ 
+ A thread's terminal drawer can also open terminals on your other connected environments: click the arrow beside the drawer's **New Terminal** button and choose a machine. The button itself still opens a terminal on the thread's machine.
+ 
+-- **Tabs**: The tab shows which machine the terminal runs on, and a split from it opens on the same machine.
++- **This device**: When the thread runs on another machine, the laptop button beside **New Terminal** opens a terminal on the device you are using.
++- **Tabs**: Each tab is marked **Local** (this device), **Thread** (the thread's machine), both, or with the machine's name. A split opens on the same machine.
++- **Shortcuts**: Bind `terminal.toggleThisDevice` and `terminal.toggleThreadMachine` in [keybindings](keybindings.md). Each shows that machine's newest terminal, opens one if there is none, and hides the drawer when that machine's terminal is already in front.
+ - **Folder**: The terminal starts in the thread's folder when that path exists on the other machine, and in that server's own folder otherwise.
+ - **Lifetime**: The tab stays until you close it or its shell exits, even while that machine is offline. Closing the tab, or archiving or deleting the thread from this client, ends the terminal on the other machine, as soon as that machine is reachable again if it is offline.
+ 
+diff --git a/packages/contracts/src/keybindings.ts b/packages/contracts/src/keybindings.ts
+index 15b2ba46659a05ebf898d912c56fd446dff853ab..ce04d23195344184969486112d21b128b3c5a20c 100644
+--- a/packages/contracts/src/keybindings.ts
++++ b/packages/contracts/src/keybindings.ts
+@@ -65,6 +65,8 @@ export const STATIC_KEYBINDING_COMMANDS = [
+   "navigation.back",
+   "navigation.forward",
+   "terminal.toggle",
++  "terminal.toggleThisDevice",
++  "terminal.toggleThreadMachine",
+   "terminal.split",
+   "terminal.splitVertical",
+   "terminal.new",
