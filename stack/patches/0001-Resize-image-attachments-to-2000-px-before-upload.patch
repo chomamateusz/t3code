@@ -84,6 +84,8 @@ Tests:
 Model/harness: GPT-6 / Codex; port to 965ddc1d6c: Claude Opus 5.5 / Claude Code.
 
 Port to a53baa8e05: Preserve upstream resize-disable options while checking decoded dimensions and reusing bitmaps in the worker and byte-budget fallback; retain upstream re-paste coverage with decodable PNGs and fork import/size coverage. imageCompression.ts (fitImageFileWithinLimits's signature and its runInImageWorker call), imageCompression.worker.ts (the "fit" ImageWorkerTask member) and the cached-copy File and fetch Response fixtures in useComposerContextImport.browser.test.tsx are written in the formatter's layout; the morning carry left them on single long lines. No behaviour change.
+
+Port to 3419a689e7: imageCompression.test.ts conflicted where upstream 7a10ddfcba (#56013, PNG cICP over an earlier iCCP chunk) turned the readImageColorSpace fixture into a shared iccProfile() builder with PNG chunk cases; the JPEG fill-byte and ICC-chunk-order cases this commit adds now use upstream's displayP3Profile. useComposerContextImport.browser.test.tsx conflicted only in imports: upstream da1c492a3c (#58484) moved formatInlineContextReference to @t3tools/client-runtime/composer-editor/inline-context-references, kept beside this commit's composerTargetKey import.
 ---
  .../useComposerContextImport.browser.test.tsx | 464 ++++++++++++++++--
  .../chat/useComposerContextImport.ts          |  32 +-
@@ -91,16 +93,16 @@ Port to a53baa8e05: Preserve upstream resize-disable options while checking deco
  .../src/components/preview/PreviewView.tsx    |   2 +-
  apps/web/src/lib/imageCanvas.ts               |  60 ++-
  .../src/lib/imageCompression.browser.test.ts  | 171 ++++++-
- apps/web/src/lib/imageCompression.test.ts     | 399 ++++++++++++++-
+ apps/web/src/lib/imageCompression.test.ts     | 377 +++++++++++++-
  apps/web/src/lib/imageCompression.ts          |  85 ++--
  apps/web/src/lib/imageCompression.worker.ts   |  42 +-
  apps/web/src/lib/previewAnnotation.test.ts    |  55 ++-
  apps/web/src/lib/previewAnnotation.ts         |  15 +-
  docs/user/composer.md                         |   2 +-
- 12 files changed, 1208 insertions(+), 137 deletions(-)
+ 12 files changed, 1186 insertions(+), 137 deletions(-)
 
 diff --git a/apps/web/src/components/chat/useComposerContextImport.browser.test.tsx b/apps/web/src/components/chat/useComposerContextImport.browser.test.tsx
-index eb74f9deac8e9d3bbaf1576cdc74e8b3e32cc26a..76ff60988ffc03bb120501886b25c98203bc6ea1 100644
+index 64859ea43a9cc8c0d5016a36d6afdb629bac0c1d..ad0cd554964c079a293ba827b6c500e4bec21eba 100644
 --- a/apps/web/src/components/chat/useComposerContextImport.browser.test.tsx
 +++ b/apps/web/src/components/chat/useComposerContextImport.browser.test.tsx
 @@ -1,5 +1,6 @@
@@ -116,7 +118,7 @@ index eb74f9deac8e9d3bbaf1576cdc74e8b3e32cc26a..76ff60988ffc03bb120501886b25c982
  import { act, render, stubGlobal } from "../../../test/render";
 -import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
 +import { composerTargetKey, DraftId, useComposerDraftStore } from "../../composerDraftStore";
- import { formatInlineContextReference } from "../../lib/composerContextReferences";
+ import { formatInlineContextReference } from "@t3tools/client-runtime/composer-editor/inline-context-references";
  import { rememberCopiedComposerAttachments } from "../../lib/copiedComposerAttachments";
  import {
 @@ -32,6 +33,11 @@ import { appAtomRegistry } from "../../rpc/atomRegistry";
@@ -687,7 +689,7 @@ index eb74f9deac8e9d3bbaf1576cdc74e8b3e32cc26a..76ff60988ffc03bb120501886b25c982
 +  },
 +);
 diff --git a/apps/web/src/components/chat/useComposerContextImport.ts b/apps/web/src/components/chat/useComposerContextImport.ts
-index 8a523ae5b7530a9a74f4bbbf08aefbcb3b279e79..59e2f19530e98f0d0a4cec586d6d2eae75237d7d 100644
+index 564ee324af1a77e45e10bd4e5a02ffc29edae33d..5f121a64861bab4f86df4f278ae25d9e923245be 100644
 --- a/apps/web/src/components/chat/useComposerContextImport.ts
 +++ b/apps/web/src/components/chat/useComposerContextImport.ts
 @@ -16,6 +16,7 @@ import {
@@ -707,7 +709,7 @@ index 8a523ae5b7530a9a74f4bbbf08aefbcb3b279e79..59e2f19530e98f0d0a4cec586d6d2eae
  
  const isUnreachable = Schema.is(
    Schema.Union([ConnectionTransientError, ConnectionBlockedError, EnvironmentRpcUnavailableError]),
-@@ -248,19 +251,38 @@ export function useComposerContextImport(input: {
+@@ -243,19 +246,38 @@ export function useComposerContextImport(input: {
          return;
        }
        file = new File([blob], record.name, { type: record.mimeType || blob.type });
@@ -749,7 +751,7 @@ index 8a523ae5b7530a9a74f4bbbf08aefbcb3b279e79..59e2f19530e98f0d0a4cec586d6d2eae
            }
          : null;
      const ownsAttachment = () => {
-@@ -276,8 +298,8 @@ export function useComposerContextImport(input: {
+@@ -271,8 +293,8 @@ export function useComposerContextImport(input: {
            draft?.previewAnnotations.some((annotation) => annotation.id === localId))
        );
      };
@@ -761,10 +763,10 @@ index 8a523ae5b7530a9a74f4bbbf08aefbcb3b279e79..59e2f19530e98f0d0a4cec586d6d2eae
      const serialized = stagedImage ? await serializeComposerImages([stagedImage], []) : [];
      if (stagedImage && !ownsAttachment()) return;
 diff --git a/apps/web/src/components/desktop/SnapShotCoordinator.browser.test.ts b/apps/web/src/components/desktop/SnapShotCoordinator.browser.test.ts
-index fde50d6f76adacaae1aa4967d7faf867ed0f5e20..f5abf3bb5bd319f5a404ebb24cd9b5b330519f60 100644
+index b0dd7cc0f6aaf5e7261cd5b04e4e1028f06f9953..8dee7555ccadc1c7c73c9b0d94a9310e10d1f1f8 100644
 --- a/apps/web/src/components/desktop/SnapShotCoordinator.browser.test.ts
 +++ b/apps/web/src/components/desktop/SnapShotCoordinator.browser.test.ts
-@@ -91,9 +91,9 @@ describe("open question delivery", () => {
+@@ -94,9 +94,9 @@ describe("open question delivery", () => {
      id: "12345678-1234-1234-1234-123456789abc",
      name: "window.png",
      mimeType: "image/png" as const,
@@ -776,7 +778,7 @@ index fde50d6f76adacaae1aa4967d7faf867ed0f5e20..f5abf3bb5bd319f5a404ebb24cd9b5b3
      source: {
        kind: "snap-shot" as const,
        capturedAt: "2026-09-01T00:00:00.000Z",
-@@ -139,9 +139,9 @@ describe("durable snapshot delivery", () => {
+@@ -142,9 +142,9 @@ describe("durable snapshot delivery", () => {
          id: "12345678-1234-1234-1234-123456789abc",
          name: "window.png",
          mimeType: "image/png" as const,
@@ -788,7 +790,7 @@ index fde50d6f76adacaae1aa4967d7faf867ed0f5e20..f5abf3bb5bd319f5a404ebb24cd9b5b3
          source: {
            kind: "snap-shot" as const,
            capturedAt: "2026-09-01T00:00:00.000Z",
-@@ -165,7 +165,15 @@ describe("durable snapshot delivery", () => {
+@@ -168,7 +168,15 @@ describe("durable snapshot delivery", () => {
              type: "image",
              ...capture,
              previewUrl: capture.dataUrl,
@@ -806,10 +808,10 @@ index fde50d6f76adacaae1aa4967d7faf867ed0f5e20..f5abf3bb5bd319f5a404ebb24cd9b5b3
            void store.syncPersistedAttachments(target, [capture]);
          }
 diff --git a/apps/web/src/components/preview/PreviewView.tsx b/apps/web/src/components/preview/PreviewView.tsx
-index 2767e067d3ca3cbc915da307beae5b7b14dc05e6..e8a5fcf769052f76056118ed28ed15d6de23447b 100644
+index b564c4f3b09df2fbf481fae9cfeeeca3626f4246..28070531ad9b2bba7d1b4bfd14c4cc1e072f85ff 100644
 --- a/apps/web/src/components/preview/PreviewView.tsx
 +++ b/apps/web/src/components/preview/PreviewView.tsx
-@@ -848,7 +848,7 @@ export function PreviewView({
+@@ -846,7 +846,7 @@ export function PreviewView({
        const { annotation: picked, submission, screenshotFailed = false } = result;
        // Send annotations even if the optional crop fails or stalls; drop failed screenshots so prompts cannot
        // claim an attachment.
@@ -819,7 +821,7 @@ index 2767e067d3ca3cbc915da307beae5b7b14dc05e6..e8a5fcf769052f76056118ed28ed15d6
        const annotation = capture.status === "failed" ? { ...picked, screenshot: null } : picked;
        if (capture.status === "captured") await readComposerImageBytes(capture.file);
 diff --git a/apps/web/src/lib/imageCanvas.ts b/apps/web/src/lib/imageCanvas.ts
-index a2c3e98cb655ddb431bd3b1f56f6a684c47ba12f..22303f3eb2f1db0b6564b234080218efdbae3d38 100644
+index 02f309348a4a86c88877eb2884acde4104039435..7e415aee8fe0e632c05a751a2309f3d917e8a341 100644
 --- a/apps/web/src/lib/imageCanvas.ts
 +++ b/apps/web/src/lib/imageCanvas.ts
 @@ -1,8 +1,4 @@
@@ -831,7 +833,7 @@ index a2c3e98cb655ddb431bd3b1f56f6a684c47ba12f..22303f3eb2f1db0b6564b234080218ef
  
  // Canvas work shared by the main thread and imageCompression.worker.ts, so it imports no UI code.
  
-@@ -218,31 +214,51 @@ export const encodeCanvasOnThisThread: EncodeCanvas = async (
+@@ -242,31 +238,51 @@ export const encodeCanvasOnThisThread: EncodeCanvas = async (
    return blob?.type === mimeType ? blob : null;
  };
  
@@ -1104,10 +1106,10 @@ index 379a2ff8f505d9c4e524fb67ecf649b9ecc3d677..fa6992bfa06d655ee7963e3c3cd8277e
    });
  });
 diff --git a/apps/web/src/lib/imageCompression.test.ts b/apps/web/src/lib/imageCompression.test.ts
-index b28467c59cd0458f37b76e536394641a6b6253c4..0587e9ff18b1a75c90514bbd2fee77e6117dce8b 100644
+index fab3f45c2b3703796c0005ff913797505fa80a8f..e714dee720be0ba842d52102105ca154f9c13236 100644
 --- a/apps/web/src/lib/imageCompression.test.ts
 +++ b/apps/web/src/lib/imageCompression.test.ts
-@@ -3,21 +3,25 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
+@@ -4,9 +4,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
  import {
    compressImageForStash,
    compressImageToByteLimit,
@@ -1120,11 +1122,7 @@ index b28467c59cd0458f37b76e536394641a6b6253c4..0587e9ff18b1a75c90514bbd2fee77e6
  } from "./imageCompression";
  
  import type { SnapShotSource } from "@t3tools/contracts";
- import { hydrateImagesFromPersisted } from "../composerDraftStore";
-+import { readImageColorSpace } from "./imageCanvas";
- import { resizeSnapShotSource } from "./snapShotSource";
- 
- const mocks = vi.hoisted(() => ({
+@@ -18,8 +21,8 @@ const mocks = vi.hoisted(() => ({
    heicTo: vi.fn(),
  }));
  
@@ -1135,7 +1133,7 @@ index b28467c59cd0458f37b76e536394641a6b6253c4..0587e9ff18b1a75c90514bbd2fee77e6
  }));
  
  const originalCreateImageBitmap = globalThis.createImageBitmap;
-@@ -158,6 +162,44 @@ describe("compressImageForStash", () => {
+@@ -160,6 +163,44 @@ describe("compressImageForStash", () => {
      });
    });
  
@@ -1180,7 +1178,7 @@ index b28467c59cd0458f37b76e536394641a6b6253c4..0587e9ff18b1a75c90514bbd2fee77e6
    it("re-encodes an oversized image to WebP within the budget", async () => {
      const { close, fillRect } = stubCanvasPipeline(() => 120_000);
  
-@@ -201,6 +243,94 @@ describe("compressImageForStash", () => {
+@@ -203,6 +244,94 @@ describe("compressImageForStash", () => {
      expect(close).toHaveBeenCalled();
    });
  
@@ -1275,7 +1273,7 @@ index b28467c59cd0458f37b76e536394641a6b6253c4..0587e9ff18b1a75c90514bbd2fee77e6
    it("compressImageToByteLimit refuses sources above the decode-safety ceiling", async () => {
      const bitmapSpy = vi.fn();
      vi.stubGlobal("createImageBitmap", bitmapSpy);
-@@ -215,7 +345,61 @@ describe("compressImageForStash", () => {
+@@ -217,7 +346,61 @@ describe("compressImageForStash", () => {
    });
  });
  
@@ -1337,7 +1335,7 @@ index b28467c59cd0458f37b76e536394641a6b6253c4..0587e9ff18b1a75c90514bbd2fee77e6
    it("converts a HEIC photo with a missing MIME type into a named JPEG", async () => {
      const original = makeHeicFile({
        name: "IMG_1234.HEIC",
-@@ -238,6 +422,86 @@ describe("HEIC attachment preparation", () => {
+@@ -240,6 +423,86 @@ describe("HEIC attachment preparation", () => {
      expect(result.ok && result.file.lastModified).toBe(123);
      expect(result.ok && result.recompressed).toBe(true);
    });
@@ -1424,7 +1422,7 @@ index b28467c59cd0458f37b76e536394641a6b6253c4..0587e9ff18b1a75c90514bbd2fee77e6
  });
  
  describe("attachment max edge", () => {
-@@ -402,6 +666,71 @@ describe("attachment max edge", () => {
+@@ -404,6 +667,71 @@ describe("attachment max edge", () => {
          : { ok: false, reason: "unreadable" },
      );
    });
@@ -1496,7 +1494,7 @@ index b28467c59cd0458f37b76e536394641a6b6253c4..0587e9ff18b1a75c90514bbd2fee77e6
  });
  
  describe("snapshot coordinates after compression", () => {
-@@ -431,7 +760,7 @@ describe("snapshot coordinates after compression", () => {
+@@ -433,7 +761,7 @@ describe("snapshot coordinates after compression", () => {
      },
    };
  
@@ -1505,30 +1503,10 @@ index b28467c59cd0458f37b76e536394641a6b6253c4..0587e9ff18b1a75c90514bbd2fee77e6
      "rescales the source and restores it with the compressed %s image",
      async (path) => {
        stubCanvasPipeline(() => 100);
-@@ -478,3 +807,67 @@ describe("snapshot coordinates after compression", () => {
-     },
-   );
- });
-+
-+describe("readImageColorSpace", () => {
-+  function displayP3IccProfile(): Uint8Array {
-+    const primaries = [
-+      [0x7258595a, 0.5151, 0.2412, -0.0011],
-+      [0x6758595a, 0.292, 0.6922, 0.0419],
-+      [0x6258595a, 0.1571, 0.0666, 0.7841],
-+    ];
-+    const profile = new DataView(new ArrayBuffer(132 + primaries.length * 32));
-+    profile.setUint32(128, primaries.length);
-+    primaries.forEach(([signature, ...xyz], index) => {
-+      const tag = 132 + primaries.length * 12 + index * 20;
-+      profile.setUint32(132 + index * 12, signature!);
-+      profile.setUint32(136 + index * 12, tag);
-+      profile.setUint32(140 + index * 12, 20);
-+      profile.setUint32(tag, 0x58595a20);
-+      xyz.forEach((value, axis) => profile.setInt32(tag + 8 + axis * 4, Math.round(value * 65536)));
-+    });
-+    return new Uint8Array(profile.buffer);
-+  }
+@@ -555,4 +883,47 @@ describe("readImageColorSpace", () => {
+   ] as const)("resolves PNG %s as %s", async (_, expected, chunks) => {
+     await expect(readImageColorSpace(pngFrom(...chunks))).resolves.toBe(expected);
+   });
 +
 +  function jpegIccSegment(sequence: number, count: number, chunk: Uint8Array): number[] {
 +    const payload = [
@@ -1547,7 +1525,7 @@ index b28467c59cd0458f37b76e536394641a6b6253c4..0587e9ff18b1a75c90514bbd2fee77e6
 +        0xff,
 +        0xd8,
 +        ...prefix,
-+        ...jpegIccSegment(1, 1, displayP3IccProfile()),
++        ...jpegIccSegment(1, 1, displayP3Profile),
 +        0xff,
 +        0xd9,
 +      ]),
@@ -1560,7 +1538,7 @@ index b28467c59cd0458f37b76e536394641a6b6253c4..0587e9ff18b1a75c90514bbd2fee77e6
 +  });
 +
 +  it("assembles JPEG ICC profile chunks by sequence number, not file order", async () => {
-+    const profile = displayP3IccProfile();
++    const profile = displayP3Profile;
 +    const first = jpegIccSegment(1, 2, profile.subarray(0, 120));
 +    const second = jpegIccSegment(2, 2, profile.subarray(120));
 +    const jpegFrom = (...segments: number[][]) =>
@@ -1572,9 +1550,9 @@ index b28467c59cd0458f37b76e536394641a6b6253c4..0587e9ff18b1a75c90514bbd2fee77e6
 +    await expect(readImageColorSpace(jpegFrom(stray, second, first))).resolves.toBe("display-p3");
 +    await expect(readImageColorSpace(jpegFrom(second))).resolves.toBe("srgb");
 +  });
-+});
+ });
 diff --git a/apps/web/src/lib/imageCompression.ts b/apps/web/src/lib/imageCompression.ts
-index d64144d692132b8155a44517f430954f029a60b3..27b5ec6ce1085d4dca939c78ab0299b9306e3e41 100644
+index df05bb271de40b183140e302fc3041c81e255050..57319e81c2b76b419bc6c4d180386eff1dceafe0 100644
 --- a/apps/web/src/lib/imageCompression.ts
 +++ b/apps/web/src/lib/imageCompression.ts
 @@ -12,7 +12,8 @@ import {
@@ -1901,7 +1879,7 @@ index 8f8b944e2fa1ce73444ca9f27e41d37da76b07af..fdd8b9af2e1ca40c29b5d3eb0885a10e
      return { status: "failed" };
    }
 diff --git a/docs/user/composer.md b/docs/user/composer.md
-index d41aac57c0d7fe10581fbcac151e6c903f27203b..0019fee39211658c4fd8778eaba8ff93a2706f72 100644
+index 1e42bb06669d4994d6574fbdb4dd6efd8a90d068..072a3f9db0d89c797c0a23841e9edf160d81d7d1 100644
 --- a/docs/user/composer.md
 +++ b/docs/user/composer.md
 @@ -25,7 +25,7 @@ Attach up to **100 files** per message:

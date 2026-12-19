@@ -12,6 +12,8 @@ Workspace presets now live in server settings as well as on each client, so desk
 Saving or editing a preset now has a Mobile (iOS) section that picks its home screen widget tile (Auto, Tile 1-6, Hidden) and pins it to iOS Quick Actions. Edit preset replaces Rename in Manage presets, which also shows each preset's tile and Quick Action status.
 
 Audit R1 fixes folded in: monotonic nextSyncedWorkspacePresetTimestamp across Desktop/Web save/update/rename, atomic save with mobileWidgetSlot and pinToMobileQuickActions, connected+writable server sync filter, top-50 deletion inference + tombstone cap (200 max) with ForwardCompatibleArray decode, normalization-loop guard, and filter-only Option A drift label.
+
+Port to 3419a689e7: the server preset sync starts in the main-window-only block of startAppServices, next to upstream's reordered startup calls; the synced preset schema sits beside upstream's Codex MCP tool approval contract; and the preset mobile detail resolves through mSource after upstream removed the global m. ManagedPolicy.test.ts's baseline check needs every manageable setting in apps/server/src/policy/fixtures/current.json, so the fixture lists workspacePresets with its empty default.
 ---
  apps/desktop/src/app/DesktopLifecycle.test.ts |   1 +
  .../src/backend/DesktopBackendPool.test.ts    |   1 +
@@ -24,6 +26,7 @@ Audit R1 fixes folded in: monotonic nextSyncedWorkspacePresetTimestamp across De
  .../src/window/DesktopApplicationMenu.test.ts |   3 +
  apps/desktop/src/window/DesktopWindow.test.ts |  75 ++++-
  apps/desktop/src/window/DesktopWindow.ts      |  82 ++++-
+ apps/server/src/policy/fixtures/current.json  |   1 +
  apps/web/src/appInit.tsx                      |   2 +
  .../src/components/WorkspacePresetDialog.tsx  | 104 +++++-
  .../sidebar/SidebarPresetRow.browser.test.tsx |  40 ++-
@@ -37,16 +40,16 @@ Audit R1 fixes folded in: monotonic nextSyncedWorkspacePresetTimestamp across De
  .../src/state/workspacePresetsSync.ts         | 307 ++++++++++++++++++
  packages/contracts/src/ipc.ts                 |  19 +-
  packages/contracts/src/settings.test.ts       |  40 +++
- packages/contracts/src/settings.ts            |  45 +++
+ packages/contracts/src/settings.ts            |  44 +++
  packages/shared/src/serverSettings.test.ts    |  21 ++
  packages/shared/src/serverSettings.ts         |   1 +
- 27 files changed, 1400 insertions(+), 106 deletions(-)
+ 28 files changed, 1400 insertions(+), 106 deletions(-)
  create mode 100644 apps/web/src/workspacePresetsServerSync.ts
  create mode 100644 packages/client-runtime/src/state/workspacePresetsSync.test.ts
  create mode 100644 packages/client-runtime/src/state/workspacePresetsSync.ts
 
 diff --git a/apps/desktop/src/app/DesktopLifecycle.test.ts b/apps/desktop/src/app/DesktopLifecycle.test.ts
-index 5f348fd05af456dcd42ddfd6380ee17c8cbde0f7..5628fdd513e3f9f44c310250dc75b1ad29f3dc52 100644
+index 6e76c3e1338dc00c852871151929ba847a1508b0..e1206efa21955ae32e8eab0833b6875a98995e73 100644
 --- a/apps/desktop/src/app/DesktopLifecycle.test.ts
 +++ b/apps/desktop/src/app/DesktopLifecycle.test.ts
 @@ -114,6 +114,7 @@ function layerDesktopWindow(
@@ -58,10 +61,10 @@ index 5f348fd05af456dcd42ddfd6380ee17c8cbde0f7..5628fdd513e3f9f44c310250dc75b1ad
      applyWorkspacePreset: () => Effect.die("unexpected applyWorkspacePreset"),
      onWorkspacePresetsChange: () => () => undefined,
 diff --git a/apps/desktop/src/backend/DesktopBackendPool.test.ts b/apps/desktop/src/backend/DesktopBackendPool.test.ts
-index c657d05f79b98d9c01444f7f5025dabbbda56b38..0b2cd6f4d47d9a17f420218c6fdd166a3311675f 100644
+index b41174bf7e0c4eb8c654bfda24650e1f9e710a0a..2f3cbc2b413b54deede2a49e21bd85498d86d81f 100644
 --- a/apps/desktop/src/backend/DesktopBackendPool.test.ts
 +++ b/apps/desktop/src/backend/DesktopBackendPool.test.ts
-@@ -234,6 +234,7 @@ function layerPool(
+@@ -238,6 +238,7 @@ function layerPool(
            saveWorkspacePreset: () => Effect.die("unexpected saveWorkspacePreset"),
            updateWorkspacePreset: () => Effect.die("unexpected updateWorkspacePreset"),
            renameWorkspacePreset: () => Effect.die("unexpected renameWorkspacePreset"),
@@ -147,10 +150,10 @@ index 02abd13e17ce028d54e57aa786c9c77a32424465..a74d34ae5b824fa2167db385596b036b
    isSecondaryWindow: process.argv.includes(SECONDARY_WINDOW_ARGUMENT),
    getPrimaryPasteEnabled: () => primaryPasteEnabled,
 diff --git a/apps/desktop/src/settings/DesktopAppSettings.test.ts b/apps/desktop/src/settings/DesktopAppSettings.test.ts
-index 7fd704737417ae75273574ea4199ee5b185d8e69..9e093064e138a715c50c7f322faf515e44966b4e 100644
+index f68cd9919b3fc1e0281f7a481b299aaf52c09d33..becf8568822a5dbb732d88687f5707d12bd7e2dd 100644
 --- a/apps/desktop/src/settings/DesktopAppSettings.test.ts
 +++ b/apps/desktop/src/settings/DesktopAppSettings.test.ts
-@@ -588,6 +588,9 @@ describe("DesktopSettings", () => {
+@@ -607,6 +607,9 @@ describe("DesktopSettings", () => {
              filter: windowFilter,
            },
            secondaryWindows: threadWindows,
@@ -160,7 +163,7 @@ index 7fd704737417ae75273574ea4199ee5b185d8e69..9e093064e138a715c50c7f322faf515e
          };
          const updated = yield* settings.updateWorkspacePresetsState(() => ({
            presets: [preset],
-@@ -599,6 +602,15 @@ describe("DesktopSettings", () => {
+@@ -618,6 +621,15 @@ describe("DesktopSettings", () => {
            activePresetId: preset.id,
          }));
          assert.isFalse(duplicate.changed);
@@ -177,7 +180,7 @@ index 7fd704737417ae75273574ea4199ee5b185d8e69..9e093064e138a715c50c7f322faf515e
          const reloaded = yield* settings.load;
          assert.deepEqual(reloaded.threadWindows, threadWindows);
 diff --git a/apps/desktop/src/settings/DesktopAppSettings.ts b/apps/desktop/src/settings/DesktopAppSettings.ts
-index 0338114f6015c6ce8df0edb8f7e3a91e77a93a1b..172d57ca88b26071c72e057b8317ef89795b95fa 100644
+index 7fbfa0e3d130e81053725e64a0d33e6a256a2cdb..242e4a21f26c865b20c04f0af7670277f8440c1b 100644
 --- a/apps/desktop/src/settings/DesktopAppSettings.ts
 +++ b/apps/desktop/src/settings/DesktopAppSettings.ts
 @@ -4,6 +4,7 @@ import {
@@ -222,7 +225,7 @@ index 0338114f6015c6ce8df0edb8f7e3a91e77a93a1b..172d57ca88b26071c72e057b8317ef89
        a.secondaryWindows.length !== b.secondaryWindows.length ||
        !a.secondaryWindows.every((win, winIndex) => {
 diff --git a/apps/desktop/src/window/DesktopApplicationMenu.test.ts b/apps/desktop/src/window/DesktopApplicationMenu.test.ts
-index 8a07fa7f1eca1e221f4aab3f810cdd1397e5bfc5..90b9847fe9a46ecffd00f434aa78daeb1853cbd0 100644
+index 37b2cabc8ca732444e7b125b1eb61768a333d164..3c0fdcca314f575dec824f178fb11cf2e59d7818 100644
 --- a/apps/desktop/src/window/DesktopApplicationMenu.test.ts
 +++ b/apps/desktop/src/window/DesktopApplicationMenu.test.ts
 @@ -118,6 +118,7 @@ const layerDesktopWindow = (selectedAction: Deferred.Deferred<string>) =>
@@ -233,7 +236,7 @@ index 8a07fa7f1eca1e221f4aab3f810cdd1397e5bfc5..90b9847fe9a46ecffd00f434aa78daeb
      deleteWorkspacePreset: () => Effect.die("unexpected deleteWorkspacePreset"),
      applyWorkspacePreset: () => Effect.die("unexpected applyWorkspacePreset"),
      onWorkspacePresetsChange: () => () => undefined,
-@@ -496,6 +497,8 @@ describe("DesktopApplicationMenu", () => {
+@@ -527,6 +528,8 @@ describe("DesktopApplicationMenu", () => {
                  saveWorkspacePreset: () => Effect.die("unexpected saveWorkspacePreset"),
                  updateWorkspacePreset: () => Effect.die("unexpected updateWorkspacePreset"),
                  renameWorkspacePreset: () => Effect.die("unexpected renameWorkspacePreset"),
@@ -243,10 +246,10 @@ index 8a07fa7f1eca1e221f4aab3f810cdd1397e5bfc5..90b9847fe9a46ecffd00f434aa78daeb
                  applyWorkspacePreset: (_senderId, input) =>
                    Effect.sync(() => {
 diff --git a/apps/desktop/src/window/DesktopWindow.test.ts b/apps/desktop/src/window/DesktopWindow.test.ts
-index 320a51447ff6c7fcdb8eb53981b9c4b711aad721..f331c09100812cd26c891c0b5b8bbe3b4fdb929b 100644
+index f913e91b1d339a0b01f3811b15a65f3a72ad33b0..e1dc2386394a0fddaac832493f1292ff5e645fa1 100644
 --- a/apps/desktop/src/window/DesktopWindow.test.ts
 +++ b/apps/desktop/src/window/DesktopWindow.test.ts
-@@ -2807,11 +2807,84 @@ describe("DesktopWindow", () => {
+@@ -2049,11 +2049,84 @@ describe("DesktopWindow", () => {
            });
            assert.equal(renamed.presets.find((p) => p.id === flowPresetId)?.name, "Renamed flow");
  
@@ -333,7 +336,7 @@ index 320a51447ff6c7fcdb8eb53981b9c4b711aad721..f331c09100812cd26c891c0b5b8bbe3b
        }),
    );
 diff --git a/apps/desktop/src/window/DesktopWindow.ts b/apps/desktop/src/window/DesktopWindow.ts
-index 846af035f004bf55a7c5cb0296fb021c4e06b425..a56e5cc8fc83cedaa0dfaf39f25f91d26ab622ba 100644
+index e0cc05c54491a57cd03b0ff01a3bf85b68a2ad00..334d6e14973333dfb43e6ff9c45bed3be82b533a 100644
 --- a/apps/desktop/src/window/DesktopWindow.ts
 +++ b/apps/desktop/src/window/DesktopWindow.ts
 @@ -15,6 +15,7 @@ import * as Electron from "electron";
@@ -357,7 +360,7 @@ index 846af035f004bf55a7c5cb0296fb021c4e06b425..a56e5cc8fc83cedaa0dfaf39f25f91d2
  
  import * as DesktopAssets from "../app/DesktopAssets.ts";
  import * as DesktopClerk from "../app/DesktopClerk.ts";
-@@ -193,6 +200,9 @@ export class DesktopWindow extends Context.Service<
+@@ -194,6 +201,9 @@ export class DesktopWindow extends Context.Service<
      readonly deleteWorkspacePreset: (
        input: DeleteWorkspacePresetInput,
      ) => Effect.Effect<WorkspacePresetsState, DesktopAppSettings.DesktopSettingsWriteError>;
@@ -367,7 +370,7 @@ index 846af035f004bf55a7c5cb0296fb021c4e06b425..a56e5cc8fc83cedaa0dfaf39f25f91d2
      readonly applyWorkspacePreset: (
        senderId: number | null,
        input: ApplyWorkspacePresetInput,
-@@ -1923,14 +1933,8 @@ export const make = Effect.gen(function* () {
+@@ -1937,14 +1947,8 @@ export const make = Effect.gen(function* () {
      ) {
        return yield* getWorkspacePresetsState;
      }
@@ -384,7 +387,7 @@ index 846af035f004bf55a7c5cb0296fb021c4e06b425..a56e5cc8fc83cedaa0dfaf39f25f91d2
      let saved = false;
      yield* desktopSettings.updateWorkspacePresetsState((current) => {
        if (current.presets.length >= MAX_WORKSPACE_PRESETS) {
-@@ -1938,12 +1942,38 @@ export const make = Effect.gen(function* () {
+@@ -1952,12 +1956,38 @@ export const make = Effect.gen(function* () {
          return current;
        }
        saved = true;
@@ -427,7 +430,7 @@ index 846af035f004bf55a7c5cb0296fb021c4e06b425..a56e5cc8fc83cedaa0dfaf39f25f91d2
        };
      });
      return saved ? yield* notifyWorkspacePresetsState : yield* getWorkspacePresetsState;
-@@ -1968,7 +1998,7 @@ export const make = Effect.gen(function* () {
+@@ -1982,7 +2012,7 @@ export const make = Effect.gen(function* () {
      ) {
        return yield* getWorkspacePresetsState;
      }
@@ -436,7 +439,7 @@ index 846af035f004bf55a7c5cb0296fb021c4e06b425..a56e5cc8fc83cedaa0dfaf39f25f91d2
      let changed = false;
      yield* desktopSettings.updateWorkspacePresetsState((current) => {
        const currentTarget = current.presets.find((preset) => preset.id === input.id);
-@@ -1977,6 +2007,10 @@ export const make = Effect.gen(function* () {
+@@ -1991,6 +2021,10 @@ export const make = Effect.gen(function* () {
          return current;
        }
        changed = true;
@@ -447,7 +450,7 @@ index 846af035f004bf55a7c5cb0296fb021c4e06b425..a56e5cc8fc83cedaa0dfaf39f25f91d2
        const resolvedLayout = input.includeWindowLayout ?? currentTarget.includeWindowLayout;
        const updatedPreset: WorkspacePreset = {
          ...currentTarget,
-@@ -2003,7 +2037,7 @@ export const make = Effect.gen(function* () {
+@@ -2017,7 +2051,7 @@ export const make = Effect.gen(function* () {
      if (name === null) {
        return yield* getWorkspacePresetsState;
      }
@@ -456,7 +459,7 @@ index 846af035f004bf55a7c5cb0296fb021c4e06b425..a56e5cc8fc83cedaa0dfaf39f25f91d2
      let changed = false;
      yield* desktopSettings.updateWorkspacePresetsState((current) => {
        if (!current.presets.some((preset) => preset.id === input.id)) {
-@@ -2011,6 +2045,10 @@ export const make = Effect.gen(function* () {
+@@ -2025,6 +2059,10 @@ export const make = Effect.gen(function* () {
          return current;
        }
        changed = true;
@@ -467,7 +470,7 @@ index 846af035f004bf55a7c5cb0296fb021c4e06b425..a56e5cc8fc83cedaa0dfaf39f25f91d2
        return {
          presets: current.presets.map((preset) =>
            preset.id === input.id ? { ...preset, name, updatedAt } : preset,
-@@ -2039,6 +2077,21 @@ export const make = Effect.gen(function* () {
+@@ -2053,6 +2091,21 @@ export const make = Effect.gen(function* () {
      return changed ? yield* notifyWorkspacePresetsState : yield* getWorkspacePresetsState;
    });
  
@@ -489,7 +492,7 @@ index 846af035f004bf55a7c5cb0296fb021c4e06b425..a56e5cc8fc83cedaa0dfaf39f25f91d2
    const applyWorkspacePreset = Effect.fn("DesktopWindow.applyWorkspacePreset")(function* (
      senderId: number | null,
      input: ApplyWorkspacePresetInput,
-@@ -2523,6 +2576,7 @@ export const make = Effect.gen(function* () {
+@@ -2537,6 +2590,7 @@ export const make = Effect.gen(function* () {
      updateWorkspacePreset,
      renameWorkspacePreset,
      deleteWorkspacePreset,
@@ -497,26 +500,38 @@ index 846af035f004bf55a7c5cb0296fb021c4e06b425..a56e5cc8fc83cedaa0dfaf39f25f91d2
      applyWorkspacePreset,
      onWorkspacePresetsChange: (listener) => {
        workspacePresetsListeners.add(listener);
+diff --git a/apps/server/src/policy/fixtures/current.json b/apps/server/src/policy/fixtures/current.json
+index 46ce5b01b11836925a54ddc7a457fdc0fb087fe9..5d667cf26b9141d9a20b5c6beb2851d5dcf80d8d 100644
+--- a/apps/server/src/policy/fixtures/current.json
++++ b/apps/server/src/policy/fixtures/current.json
+@@ -146,6 +146,7 @@
+     "usagePriceOverrides": { "value": {}, "locked": true },
+     "workflowSkippedRunsKept": { "value": 500, "locked": true },
+     "workflowsEnabled": { "value": false, "locked": true },
++    "workspacePresets": { "value": [], "locked": true },
+     "worktreeCleanup": { "value": { "mode": "off" }, "locked": true },
+     "worktreeSubmodules": { "value": "recursive", "locked": true },
+     "worktreesDirectory": { "value": "", "locked": true }
 diff --git a/apps/web/src/appInit.tsx b/apps/web/src/appInit.tsx
-index a1c87802723ab9486c3fb878ecd12886ef895e51..7385fc2511013d9239ea95c4752127fcc57df580 100644
+index 03a0e0f4eaaf72799987c60b06a8f5bdd9a8c38c..8cc8e2975d9b4aa678a288ba98c969e722a66fcf 100644
 --- a/apps/web/src/appInit.tsx
 +++ b/apps/web/src/appInit.tsx
-@@ -76,6 +76,7 @@ import { registerOpenFavoriteEditorCommand } from "./components/chat/OpenInPicke
- import { environmentThreadShells, threadEnvironment } from "./state/threads";
+@@ -75,6 +75,7 @@ import {
+ } from "./state/threads";
  import { resolveActiveThreadRouteRef, resolveThreadRouteTarget } from "./threadRoutes";
  import { startWorkspacePresetsSync } from "./workspacePresetsStore";
 +import { startWorkspacePresetsServerSync } from "./workspacePresetsServerSync";
  
  /** Writes appearance settings onto the document, touching only the groups that changed. */
  function startClientAppearance(): void {
-@@ -346,6 +347,7 @@ export function startAppServices(): AppRouter {
+@@ -359,6 +360,7 @@ export function startAppServices(): AppRouter {
    startWorkspacePresetsSync();
  
    if (!isSecondaryWindow) {
 +    startWorkspacePresetsServerSync();
-     startAgentOpenedPreviews();
-     if (isElectron) startElectronBrowserHost();
-     startPreviewTitleRecording();
+     startThreadVisitedMigration(appAtomRegistry);
+     startSshPasswordPromptQueue();
+   }
 diff --git a/apps/web/src/components/WorkspacePresetDialog.tsx b/apps/web/src/components/WorkspacePresetDialog.tsx
 index fd0eb8417a8ce382c62aeee16bb25ad0d9f68993..1bcb8c0ebfe8288f617b021c4a5771f545defb04 100644
 --- a/apps/web/src/components/WorkspacePresetDialog.tsx
@@ -1225,7 +1240,7 @@ index 9b9e4002b05bfac05745ccce65dfbe61b6f28a83..f9f8b128496c5991b396df75217d4cba
      const pushed: WorkspacePresetsState = {
        ...desktopState,
 diff --git a/apps/web/src/workspacePresetsStore.ts b/apps/web/src/workspacePresetsStore.ts
-index 95f840d18c06b68c599b2dc7f4d2dfd2b79ef7e6..d70f53c17ca24d5acb4b820a70510dbb7ca8a121 100644
+index 38c467b44fa0d663d4987d6a6854c8b0153f376b..f63dacbb0fdc5ff69e8ae969fd58db7d3132fbe3 100644
 --- a/apps/web/src/workspacePresetsStore.ts
 +++ b/apps/web/src/workspacePresetsStore.ts
 @@ -1,11 +1,21 @@
@@ -1254,7 +1269,7 @@ index 95f840d18c06b68c599b2dc7f4d2dfd2b79ef7e6..d70f53c17ca24d5acb4b820a70510dbb
 +  upsertSyncedWorkspacePreset,
 +} from "@t3tools/client-runtime/state/workspace-presets-sync";
 +import * as Schema from "effect/Schema";
- import { msg, part, plural } from "gt-react";
+ import { msg, mSource, part, plural } from "gt-react";
  import { create } from "zustand";
  
 @@ -98,6 +108,8 @@ export function normalizeWorkspacePresetName(raw: unknown): string | null {
@@ -1334,7 +1349,7 @@ index 95f840d18c06b68c599b2dc7f4d2dfd2b79ef7e6..d70f53c17ca24d5acb4b820a70510dbb
  
 +export function formatWorkspacePresetMobileDetail(
 +  preset: Pick<WorkspacePreset, "mobileWidgetSlot" | "pinToMobileQuickActions">,
-+  resolve: MessageResolver = m,
++  resolve: MessageResolver = mSource,
 +): string | null {
 +  const slot = preset.mobileWidgetSlot ?? "auto";
 +  const parts: string[] = [];
@@ -1509,10 +1524,10 @@ index 95f840d18c06b68c599b2dc7f4d2dfd2b79ef7e6..d70f53c17ca24d5acb4b820a70510dbb
      };
      writeStoredWebWorkspacePresetsState(nextState);
 diff --git a/docs/user/thread-sidebar.md b/docs/user/thread-sidebar.md
-index 338ce07608eaefbefc7b38673cbed9a27e7e9d0a..88ffa59298f20aca33f2515613f26a9a1fd58ad9 100644
+index 3673420391d48ba491f990878abebd7e05a28dd6..135419579ef2af292a5a42ab074deab5b16aa655 100644
 --- a/docs/user/thread-sidebar.md
 +++ b/docs/user/thread-sidebar.md
-@@ -92,7 +92,9 @@ Use the preset selector at the top of the sidebar (above the machine filter), th
+@@ -96,7 +96,9 @@ Use the preset selector at the top of the sidebar (above the machine filter), th
  - **What presets save**: Each preset records your selected machines, Show/Hide project filter mode and keys, and sidebar open/closed state. In the desktop app, **Include window layout** (on by default) also records the main window's size and position plus every open secondary thread window with its route, bounds, maximized state, sidebar state, and own machine/project filters.
  - **Switching presets**: Choosing a preset keeps the main window on its active thread while restoring its sidebar state, filters, and bounds. On desktop with window layout enabled, matching secondary windows are updated in place, extra ones are closed, and missing ones reopen at their saved bounds.
  - **Filters only**: In the desktop **Manage presets** submenu, **Apply filters only** applies the preset's saved filter and sidebar state to the focused window without changing open windows. If you turn **Include window layout** off when saving, the preset only applies filters on web and desktop.
@@ -1524,10 +1539,10 @@ index 338ce07608eaefbefc7b38673cbed9a27e7e9d0a..88ffa59298f20aca33f2515613f26a9a
  ### Group threads by project (beta)
  
 diff --git a/packages/client-runtime/package.json b/packages/client-runtime/package.json
-index 80c0cc1b3de82499b7e6592f1faee9a5a541ad88..00b6280cb5e6f725821e806a75bdc33183a2044b 100644
+index 670f6ffd2e90daa84a96baed517b83fbbdde2842..de8b0bddd66fed203bccd622b869c6b8c4ac3d9d 100644
 --- a/packages/client-runtime/package.json
 +++ b/packages/client-runtime/package.json
-@@ -271,6 +271,10 @@
+@@ -288,6 +288,10 @@
        "types": "./src/relay/index.ts",
        "default": "./src/relay/index.ts"
      },
@@ -2097,7 +2112,7 @@ index 0000000000000000000000000000000000000000..4a68beb7d83fcb31a4a04547a5b5e415
 +    : { ...preset, environmentScopeKeys, projectScopeKeys, projectExcludeKeys };
 +}
 diff --git a/packages/contracts/src/ipc.ts b/packages/contracts/src/ipc.ts
-index f028fa24c62941e13e16e2dae10190c8eeeaa2bd..aba031663bf03ffc2bc4cfc8aaa559a7d3e25e55 100644
+index fd7a012eac09855fd6a96e457e710c3ee88b9138..6dea3620036c79f22f8c5112d20980ce63ca4c89 100644
 --- a/packages/contracts/src/ipc.ts
 +++ b/packages/contracts/src/ipc.ts
 @@ -13,7 +13,13 @@ import type {
@@ -2115,7 +2130,7 @@ index f028fa24c62941e13e16e2dae10190c8eeeaa2bd..aba031663bf03ffc2bc4cfc8aaa559a7
  import type { EditorId } from "./editor.ts";
  import { KeybindingShortcut, type PreviewForwardedShortcut } from "./keybindings.ts";
  
-@@ -1170,6 +1176,9 @@ export const WorkspacePresetSchema = Schema.Struct({
+@@ -1172,6 +1178,9 @@ export const WorkspacePresetSchema = Schema.Struct({
    includeWindowLayout: Schema.Boolean,
    mainWindow: WorkspaceWindowPresetSchema,
    secondaryWindows: Schema.Array(WorkspaceWindowPresetSchema),
@@ -2125,7 +2140,7 @@ index f028fa24c62941e13e16e2dae10190c8eeeaa2bd..aba031663bf03ffc2bc4cfc8aaa559a7
  });
  export type WorkspacePreset = typeof WorkspacePresetSchema.Type;
  
-@@ -1184,6 +1193,8 @@ export const SaveWorkspacePresetInputSchema = Schema.Struct({
+@@ -1186,6 +1195,8 @@ export const SaveWorkspacePresetInputSchema = Schema.Struct({
    name: TrimmedNonEmptyString.check(Schema.isMaxLength(80)),
    includeWindowLayout: Schema.Boolean,
    callerViewState: DesktopWindowViewStateSchema,
@@ -2134,7 +2149,7 @@ index f028fa24c62941e13e16e2dae10190c8eeeaa2bd..aba031663bf03ffc2bc4cfc8aaa559a7
  });
  export type SaveWorkspacePresetInput = typeof SaveWorkspacePresetInputSchema.Type;
  
-@@ -1211,6 +1222,11 @@ export const ApplyWorkspacePresetInputSchema = Schema.Struct({
+@@ -1213,6 +1224,11 @@ export const ApplyWorkspacePresetInputSchema = Schema.Struct({
  });
  export type ApplyWorkspacePresetInput = typeof ApplyWorkspacePresetInputSchema.Type;
  
@@ -2146,7 +2161,7 @@ index f028fa24c62941e13e16e2dae10190c8eeeaa2bd..aba031663bf03ffc2bc4cfc8aaa559a7
  export interface DesktopWorkspacePresetsBridge {
    getInitialWindowViewState: () => DesktopWindowViewState | null;
    getWindowViewState: () => Promise<DesktopWindowViewState | null>;
-@@ -1223,6 +1239,7 @@ export interface DesktopWorkspacePresetsBridge {
+@@ -1225,6 +1241,7 @@ export interface DesktopWorkspacePresetsBridge {
    rename: (input: RenameWorkspacePresetInput) => Promise<WorkspacePresetsState>;
    delete: (input: DeleteWorkspacePresetInput) => Promise<WorkspacePresetsState>;
    apply: (input: ApplyWorkspacePresetInput) => Promise<WorkspacePresetsState>;
@@ -2155,7 +2170,7 @@ index f028fa24c62941e13e16e2dae10190c8eeeaa2bd..aba031663bf03ffc2bc4cfc8aaa559a7
  
  export interface DesktopBridge {
 diff --git a/packages/contracts/src/settings.test.ts b/packages/contracts/src/settings.test.ts
-index bcef6c33d676ecef04f537951c6e21ae4ad21761..b19c563ad0b726bb338c7c1e5591dce296449de0 100644
+index a84a889f243f3014ac7220f5c2baf641831b609b..ea006a7c688d5479c27aa77ba106cb5033b7dcf6 100644
 --- a/packages/contracts/src/settings.test.ts
 +++ b/packages/contracts/src/settings.test.ts
 @@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
@@ -2176,7 +2191,7 @@ index bcef6c33d676ecef04f537951c6e21ae4ad21761..b19c563ad0b726bb338c7c1e5591dce2
    resolveIdleCompaction,
    resolveProjectProviderInstanceEnabled,
    resolveProviderInstanceEnabled,
-@@ -333,6 +336,43 @@ describe("requiredScopesForProjectMutation", () => {
+@@ -395,6 +398,43 @@ describe("requiredScopesForProjectMutation", () => {
    });
  });
  
@@ -2221,7 +2236,7 @@ index bcef6c33d676ecef04f537951c6e21ae4ad21761..b19c563ad0b726bb338c7c1e5591dce2
    it("distinguishes unmigrated lists from deliberately cleared lists", () => {
      expect(decodeServerSettings({})).toMatchObject({
 diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
-index fbc0c3a5e34903da0c10a5118f909b851e802ba9..0a66450cb92c847eee6bf96cad43060c9e25c61f 100644
+index 01e49eed986f1c270ac5150024249a7cc542c8f7..29bc9a4f99fa26ccbc22405feb0d01b3ea30359d 100644
 --- a/packages/contracts/src/settings.ts
 +++ b/packages/contracts/src/settings.ts
 @@ -17,6 +17,7 @@ import * as Struct from "effect/Struct";
@@ -2232,10 +2247,10 @@ index fbc0c3a5e34903da0c10a5118f909b851e802ba9..0a66450cb92c847eee6bf96cad43060c
    ForwardCompatibleNullable,
    CliArgsString,
    ForwardCompatibleOptional,
-@@ -1461,6 +1462,45 @@ export const CloudSpeechCredentials = Schema.Struct({
-   elevenlabs: CloudSpeechCredential,
- });
- 
+@@ -1477,6 +1478,44 @@ export type CodexMcpToolApproval = typeof CodexMcpToolApproval.Type;
+ export function codexMcpToolApprovalKey(approval: CodexMcpToolApproval): string {
+   return JSON.stringify([approval.projectId, approval.instanceId, approval.server, approval.tool]);
+ }
 +export const SyncedWorkspacePresetMobileWidgetSlot = Schema.Literals([
 +  "auto",
 +  "hidden",
@@ -2274,12 +2289,11 @@ index fbc0c3a5e34903da0c10a5118f909b851e802ba9..0a66450cb92c847eee6bf96cad43060c
 +export const SyncedWorkspacePresets = Schema.Array(SyncedWorkspacePreset).check(
 +  Schema.isMaxLength(MAX_SYNCED_WORKSPACE_PRESETS),
 +);
-+
+ 
  export const ServerSettings = Schema.Struct({
    // Null means unmigrated; empty is authoritative and must not resurrect cleared preferences.
-   favorites: Schema.NullOr(ModelFavorites).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
-@@ -1754,6 +1794,10 @@ export const ServerSettings = Schema.Struct({
-   mcpServers: McpServers.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+@@ -1777,6 +1816,10 @@ export const ServerSettings = Schema.Struct({
+   ),
    /** Skill names hidden from every agent on this environment. */
    disabledSkills: DisabledSkills.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
 +  /** One unreadable preset must not reject the whole settings file. */
@@ -2289,7 +2303,7 @@ index fbc0c3a5e34903da0c10a5118f909b851e802ba9..0a66450cb92c847eee6bf96cad43060c
  });
  export type ServerSettings = typeof ServerSettings.Type;
  
-@@ -2427,6 +2471,7 @@ export const ServerSettingsPatch = Schema.Struct({
+@@ -2501,6 +2544,7 @@ export const ServerSettingsPatch = Schema.Struct({
      Schema.Struct({ projectId: ProjectId, name: McpServerName }),
    ),
    disabledSkills: Schema.optionalKey(DisabledSkills),
@@ -2330,10 +2344,10 @@ index b307813b3a9813f0e6e91a8b7e0569ab9b39ef73..f215c2360314080894675f6e2d839366
      const enabled = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
        storageCleanup: { worktreeAfterDays: 8, worktreeOnMerge: true, logsAfterDays: 30 },
 diff --git a/packages/shared/src/serverSettings.ts b/packages/shared/src/serverSettings.ts
-index 85fe77d8056ed3273de61a6d7d332637c5066ba6..8b116f86e9bf25a4b5806c141be9811ae5909736 100644
+index 433a5d302f73186874b1effa0d6920c455322f61..b9ba75ef68156824161d8de6f326af2a9a022fa9 100644
 --- a/packages/shared/src/serverSettings.ts
 +++ b/packages/shared/src/serverSettings.ts
-@@ -703,6 +703,7 @@ export function applyServerSettingsPatch(
+@@ -719,6 +719,7 @@ export function applyServerSettingsPatch(
        ? { mcpServers: mergeSettingsEntries(current.mcpServers, mcpServersPatch) }
        : {}),
      ...(patch.disabledSkills !== undefined ? { disabledSkills: patch.disabledSkills } : {}),

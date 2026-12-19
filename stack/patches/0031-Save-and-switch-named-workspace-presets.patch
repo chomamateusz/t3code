@@ -24,6 +24,7 @@ packages/contracts:
 apps/desktop:
 - apps/desktop/src/app/DesktopLifecycle.test.ts
 - apps/desktop/src/backend/DesktopBackendPool.test.ts
+- apps/desktop/src/electron/ElectronProtocol.test.ts
 - apps/desktop/src/ipc/DesktopIpcHandlers.ts
 - apps/desktop/src/ipc/channels.ts
 - apps/desktop/src/ipc/methods/localEnvironment.test.ts
@@ -70,6 +71,8 @@ Tests:
 - apps/web/src/uiStateStore.test.ts
 - apps/web/src/components/Sidebar.logic.test.ts
 - apps/web/src/components/sidebar/SidebarPresetRow.browser.test.tsx
+
+Port to 3419a689e7: uiStateStore keeps upstream's merge-on-write persistence (decodePersistedState, boolean persistState, the debouncer that merges pending edits into the latest stored snapshot); persistState gains the preserveSidebarFilters option, and the initial desktop window filter is overlaid once when the store is created instead of inside readPersistedState, so the merge never reads a window overlay back as stored state. The Window menu keeps upstream's platform-specific Minimize and macOS-only Zoom and adds the Workspace Presets submenu after them. AppSidebarLayout keeps upstream's data-window-fullscreen attribute. The DesktopWindow test drops the splash-scenario helper upstream removed. workspacePresetsStore resolves its summary with mSource after upstream removed the global m. ElectronProtocol.test is listed under Files.
 ---
  apps/desktop/src/app/DesktopLifecycle.test.ts |  13 +
  .../src/backend/DesktopBackendPool.test.ts    |  13 +
@@ -83,12 +86,12 @@ Tests:
  .../src/settings/DesktopAppSettings.ts        | 228 +++++-
  .../desktop/src/updates/updatesTestHarness.ts |   1 +
  .../src/window/DesktopApplicationMenu.test.ts | 175 +++++
- .../src/window/DesktopApplicationMenu.ts      |  51 +-
- apps/desktop/src/window/DesktopWindow.test.ts | 732 ++++++++++++++++--
+ .../src/window/DesktopApplicationMenu.ts      |  55 +-
+ apps/desktop/src/window/DesktopWindow.test.ts | 731 ++++++++++++++++--
  apps/desktop/src/window/DesktopWindow.ts      | 710 ++++++++++++++++-
  .../src/window/WorkspacePresets.test.ts       | 113 +++
  apps/desktop/src/window/WorkspacePresets.ts   | 126 +++
- apps/web/src/appInit.tsx                      |   2 +
+ apps/web/src/appInit.tsx                      |   3 +
  apps/web/src/components/AppSidebarLayout.tsx  | 132 +++-
  apps/web/src/components/CommandPalette.tsx    |  14 +-
  .../CommandPaletteWorkspacePresetItems.tsx    | 101 +++
@@ -102,12 +105,12 @@ Tests:
  .../web/src/components/sidebar/routeReveal.ts |  11 +
  apps/web/src/routes/__root.tsx                |   2 +
  apps/web/src/uiStateStore.test.ts             |  82 ++
- apps/web/src/uiStateStore.ts                  | 172 +++-
+ apps/web/src/uiStateStore.ts                  | 158 +++-
  apps/web/src/workspacePresetsStore.test.ts    | 293 +++++++
  apps/web/src/workspacePresetsStore.ts         | 488 ++++++++++++
  docs/user/thread-sidebar.md                   |   9 +
  packages/contracts/src/ipc.ts                 |  95 +++
- 36 files changed, 4663 insertions(+), 106 deletions(-)
+ 36 files changed, 4657 insertions(+), 102 deletions(-)
  create mode 100644 apps/desktop/src/ipc/methods/workspacePresets.ts
  create mode 100644 apps/desktop/src/window/WorkspacePresets.test.ts
  create mode 100644 apps/desktop/src/window/WorkspacePresets.ts
@@ -120,7 +123,7 @@ Tests:
  create mode 100644 apps/web/src/workspacePresetsStore.ts
 
 diff --git a/apps/desktop/src/app/DesktopLifecycle.test.ts b/apps/desktop/src/app/DesktopLifecycle.test.ts
-index 14523aa0d20df31d1af510620e6dd22fcf3f213d..5f348fd05af456dcd42ddfd6380ee17c8cbde0f7 100644
+index 0450b71df548f4498537a4cc720ea7122c3c2984..6e76c3e1338dc00c852871151929ba847a1508b0 100644
 --- a/apps/desktop/src/app/DesktopLifecycle.test.ts
 +++ b/apps/desktop/src/app/DesktopLifecycle.test.ts
 @@ -104,6 +104,19 @@ function layerDesktopWindow(
@@ -144,10 +147,10 @@ index 14523aa0d20df31d1af510620e6dd22fcf3f213d..5f348fd05af456dcd42ddfd6380ee17c
      pasteAsText: Effect.void,
      flushMainWindowBounds: input.flushMainWindowBounds ?? Effect.void,
 diff --git a/apps/desktop/src/backend/DesktopBackendPool.test.ts b/apps/desktop/src/backend/DesktopBackendPool.test.ts
-index 4f65936c1d1b380a2f3e13c616efa29def4cb9f2..c657d05f79b98d9c01444f7f5025dabbbda56b38 100644
+index 90782a775ab93f251e258bd20c1d18854be0a7b2..b41174bf7e0c4eb8c654bfda24650e1f9e710a0a 100644
 --- a/apps/desktop/src/backend/DesktopBackendPool.test.ts
 +++ b/apps/desktop/src/backend/DesktopBackendPool.test.ts
-@@ -224,6 +224,19 @@ function layerPool(
+@@ -228,6 +228,19 @@ function layerPool(
            handleBackendReady: () => options.onReady ?? Effect.void,
            handleBackendNotReady: Effect.void,
            openThreadWindow: () => Effect.void,
@@ -500,7 +503,7 @@ index 4da1cd68d812b3bd580da187bbe736a2915c3a40..02abd13e17ce028d54e57aa786c9c77a
    getPrimaryPasteEnabled: () => primaryPasteEnabled,
    getSystemLocale: () => {
 diff --git a/apps/desktop/src/settings/DesktopAppSettings.test.ts b/apps/desktop/src/settings/DesktopAppSettings.test.ts
-index ac5d2fc39ae8267e6144ace4b872f502d9f3b7aa..7fd704737417ae75273574ea4199ee5b185d8e69 100644
+index 604e13b6859137d9c2923a61a9456c3eaaf904b7..f68cd9919b3fc1e0281f7a481b299aaf52c09d33 100644
 --- a/apps/desktop/src/settings/DesktopAppSettings.test.ts
 +++ b/apps/desktop/src/settings/DesktopAppSettings.test.ts
 @@ -242,6 +242,8 @@ describe("DesktopSettings", () => {
@@ -530,7 +533,7 @@ index ac5d2fc39ae8267e6144ace4b872f502d9f3b7aa..7fd704737417ae75273574ea4199ee5b
            serverExposureMode: "local-only",
            tailscaleServeEnabled: false,
            tailscaleServePort: 443,
-@@ -545,4 +551,149 @@ describe("DesktopSettings", () => {
+@@ -564,4 +570,149 @@ describe("DesktopSettings", () => {
        }),
      ),
    );
@@ -681,7 +684,7 @@ index ac5d2fc39ae8267e6144ace4b872f502d9f3b7aa..7fd704737417ae75273574ea4199ee5b
 +  );
  });
 diff --git a/apps/desktop/src/settings/DesktopAppSettings.ts b/apps/desktop/src/settings/DesktopAppSettings.ts
-index c02c124cd93990d8b3a8f93efd9b5aa7eec2fef4..0338114f6015c6ce8df0edb8f7e3a91e77a93a1b 100644
+index 2e28ce138f7b4622a8279f6ba5fdab17daa2842d..7fbfa0e3d130e81053725e64a0d33e6a256a2cdb 100644
 --- a/apps/desktop/src/settings/DesktopAppSettings.ts
 +++ b/apps/desktop/src/settings/DesktopAppSettings.ts
 @@ -3,6 +3,9 @@ import {
@@ -972,7 +975,7 @@ index c02c124cd93990d8b3a8f93efd9b5aa7eec2fef4..0338114f6015c6ce8df0edb8f7e3a91e
    if (settings.mainWindowBounds !== null) {
      document.mainWindowBounds = settings.mainWindowBounds;
    }
-@@ -493,6 +674,35 @@ function setThreadWindows(
+@@ -495,6 +676,35 @@ function setThreadWindows(
    };
  }
  
@@ -1008,7 +1011,7 @@ index c02c124cd93990d8b3a8f93efd9b5aa7eec2fef4..0338114f6015c6ce8df0edb8f7e3a91e
  function setMainWindowRoute(settings: DesktopSettings, route: string | null): DesktopSettings {
    const normalized = route === null ? null : normalizeRestorableWindowRoute(route);
    return settings.mainWindowRoute === normalized
-@@ -756,6 +966,9 @@ export const make = Effect.gen(function* () {
+@@ -758,6 +968,9 @@ export const make = Effect.gen(function* () {
      setThreadWindows: Effect.fn("desktop.settings.setThreadWindows")((windows, lastBounds) =>
        persist((settings) => setThreadWindows(settings, windows, lastBounds)),
      ),
@@ -1018,7 +1021,7 @@ index c02c124cd93990d8b3a8f93efd9b5aa7eec2fef4..0338114f6015c6ce8df0edb8f7e3a91e
      setMainWindowBounds: Effect.fn("desktop.settings.setMainWindowBounds")(
        function* (bounds, isMaximized) {
          yield* Effect.annotateCurrentSpan({
-@@ -851,6 +1064,9 @@ export const layerTest = (initialSettings: DesktopSettings = DEFAULT_DESKTOP_SET
+@@ -853,6 +1066,9 @@ export const layerTest = (initialSettings: DesktopSettings = DEFAULT_DESKTOP_SET
          setThreadWindows: Effect.fn("DesktopAppSettings.setThreadWindows")((windows, lastBounds) =>
            update((settings) => setThreadWindows(settings, windows, lastBounds)),
          ),
@@ -1029,10 +1032,10 @@ index c02c124cd93990d8b3a8f93efd9b5aa7eec2fef4..0338114f6015c6ce8df0edb8f7e3a91e
            function (bounds, isMaximized) {
              return update((settings) => setMainWindowBounds(settings, bounds, isMaximized));
 diff --git a/apps/desktop/src/updates/updatesTestHarness.ts b/apps/desktop/src/updates/updatesTestHarness.ts
-index ee2fe2acb54c4726abae2ad98bd0c653602ec118..0f71b9279819db90348b1e31f82bc63f723bf340 100644
+index c2287ed9c942d26bebada57d927d7f6e4d0449ca..651c1190cffe5a9e24ff6a011cc3af414a97a87f 100644
 --- a/apps/desktop/src/updates/updatesTestHarness.ts
 +++ b/apps/desktop/src/updates/updatesTestHarness.ts
-@@ -245,6 +245,7 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
+@@ -247,6 +247,7 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
            load: Effect.sync(() => testSettings),
            setRendererCacheVersion: () => Effect.die("unexpected renderer cache version update"),
            setThreadWindows: () => Effect.die("unexpected thread windows update"),
@@ -1041,7 +1044,7 @@ index ee2fe2acb54c4726abae2ad98bd0c653602ec118..0f71b9279819db90348b1e31f82bc63f
            setMainWindowRoute: () => Effect.die("unexpected main window route update"),
            setServerExposureMode: () => Effect.die("unexpected server exposure update"),
 diff --git a/apps/desktop/src/window/DesktopApplicationMenu.test.ts b/apps/desktop/src/window/DesktopApplicationMenu.test.ts
-index 76e0437f822472394b891b2303caea2c15f0b523..8a07fa7f1eca1e221f4aab3f810cdd1397e5bfc5 100644
+index 487c0b6b90a0b30f96f646299d82efa6e973cc8a..37b2cabc8ca732444e7b125b1eb61768a333d164 100644
 --- a/apps/desktop/src/window/DesktopApplicationMenu.test.ts
 +++ b/apps/desktop/src/window/DesktopApplicationMenu.test.ts
 @@ -108,6 +108,19 @@ const layerDesktopWindow = (selectedAction: Deferred.Deferred<string>) =>
@@ -1064,7 +1067,7 @@ index 76e0437f822472394b891b2303caea2c15f0b523..8a07fa7f1eca1e221f4aab3f810cdd13
      flushThreadWindowBounds: Effect.void,
      pasteAsText: Deferred.succeed(selectedAction, "paste-as-text").pipe(Effect.asVoid),
      flushMainWindowBounds: Effect.void,
-@@ -406,4 +419,166 @@ describe("DesktopApplicationMenu", () => {
+@@ -437,4 +450,166 @@ describe("DesktopApplicationMenu", () => {
        assert.include(`${dialog.title ?? ""} ${dialog.message} ${dialog.detail ?? ""}`, "0.1.7");
      }),
    );
@@ -1232,7 +1235,7 @@ index 76e0437f822472394b891b2303caea2c15f0b523..8a07fa7f1eca1e221f4aab3f810cdd13
 +  );
  });
 diff --git a/apps/desktop/src/window/DesktopApplicationMenu.ts b/apps/desktop/src/window/DesktopApplicationMenu.ts
-index c99c8ff1486c5534ce0e845c8ee7b2123a81e26b..7e95702b9f2482cc5ee85b764ff0e046d74bb570 100644
+index f4a53869f2b9faee1b6a8941e49b902cb4e80ae7..cfd3eb0bf6186e8401bfab374a13b3997c827d74 100644
 --- a/apps/desktop/src/window/DesktopApplicationMenu.ts
 +++ b/apps/desktop/src/window/DesktopApplicationMenu.ts
 @@ -79,6 +79,13 @@ const runFocusedAppContentsCommand = Effect.fn("desktop.menu.runFocusedAppConten
@@ -1249,7 +1252,7 @@ index c99c8ff1486c5534ce0e845c8ee7b2123a81e26b..7e95702b9f2482cc5ee85b764ff0e046
  const trackLabel = (channel: DesktopUpdateChannel) =>
    channel === "nightly"
      ? m(msg({ context: "release track" })`Nightly`)
-@@ -203,11 +210,14 @@ export const make = Effect.gen(function* () {
+@@ -207,11 +214,14 @@ export const make = Effect.gen(function* () {
    const settings = yield* DesktopAppSettings.DesktopAppSettings;
    const environment = yield* DesktopEnvironment.DesktopEnvironment;
    const electronApp = yield* ElectronApp.ElectronApp;
@@ -1264,7 +1267,7 @@ index c99c8ff1486c5534ce0e845c8ee7b2123a81e26b..7e95702b9f2482cc5ee85b764ff0e046
  
    const runMenuEffect = <E>(
      action: string,
-@@ -240,6 +250,28 @@ export const make = Effect.gen(function* () {
+@@ -244,6 +254,28 @@ export const make = Effect.gen(function* () {
      const settingsClick = () => {
        runMenuEffect("open-settings", dispatchMenuAction("open-settings"));
      };
@@ -1293,19 +1296,23 @@ index c99c8ff1486c5534ce0e845c8ee7b2123a81e26b..7e95702b9f2482cc5ee85b764ff0e046
      const pasteAsTextClick = (
        _item: Electron.MenuItem,
        _window: Electron.BaseWindow | undefined,
-@@ -451,6 +483,11 @@ export const make = Effect.gen(function* () {
-             role: "zoom",
-             label: m(msg({ context: "Window menu item, resizes the window" })`Zoom`),
-           },
+@@ -464,6 +496,15 @@ export const make = Effect.gen(function* () {
+                   role: "zoom" as const,
+                   label: m(msg({ context: "Window menu item, resizes the window" })`Zoom`),
+                 },
++              ]
++            : []),
 +          { type: "separator" },
 +          {
 +            label: m(msg("Workspace Presets")),
 +            submenu: workspacePresetItems,
 +          },
-           ...(environment.platform === "darwin"
-             ? [
++          ...(environment.platform === "darwin"
++            ? [
                  { type: "separator" as const },
-@@ -487,14 +524,22 @@ export const make = Effect.gen(function* () {
+                 { role: "front" as const, label: m(msg("Bring All to Front")) },
+               ]
+@@ -498,14 +539,22 @@ export const make = Effect.gen(function* () {
  
    yield* frontend.onChange(() => runFork(configure));
    let rebuildsOnLocaleChange = false;
@@ -1332,7 +1339,7 @@ index c99c8ff1486c5534ce0e845c8ee7b2123a81e26b..7e95702b9f2482cc5ee85b764ff0e046
        ),
      ),
 diff --git a/apps/desktop/src/window/DesktopWindow.test.ts b/apps/desktop/src/window/DesktopWindow.test.ts
-index 0b0630eba806255d3703f717f1a6da429296ab15..320a51447ff6c7fcdb8eb53981b9c4b711aad721 100644
+index 771f94aab959e75204c6d9dc34699dbd3728cc5e..f913e91b1d339a0b01f3811b15a65f3a72ad33b0 100644
 --- a/apps/desktop/src/window/DesktopWindow.test.ts
 +++ b/apps/desktop/src/window/DesktopWindow.test.ts
 @@ -1,3 +1,4 @@
@@ -1340,15 +1347,15 @@ index 0b0630eba806255d3703f717f1a6da429296ab15..320a51447ff6c7fcdb8eb53981b9c4b7
  import * as NodeServices from "@effect/platform-node/NodeServices";
  import { assert, describe, it } from "@effect/vitest";
  import * as Deferred from "effect/Deferred";
-@@ -11,6 +12,7 @@ import * as Option from "effect/Option";
- import * as Queue from "effect/Queue";
+@@ -9,6 +10,7 @@ import * as Layer from "effect/Layer";
+ import * as Option from "effect/Option";
  import * as Ref from "effect/Ref";
  import * as Schema from "effect/Schema";
 +import * as Semaphore from "effect/Semaphore";
  import * as TestClock from "effect/testing/TestClock";
  
  import * as Electron from "electron";
-@@ -178,6 +180,7 @@ function makeFakeBrowserWindow() {
+@@ -181,6 +183,7 @@ function makeFakeBrowserWindow() {
      }),
      restore: vi.fn(),
      setBackgroundColor: vi.fn(),
@@ -1356,7 +1363,7 @@ index 0b0630eba806255d3703f717f1a6da429296ab15..320a51447ff6c7fcdb8eb53981b9c4b7
      setAutoHideCursor: vi.fn(),
      setFullScreen: vi.fn(),
      setOpacity: vi.fn(),
-@@ -185,6 +188,7 @@ function makeFakeBrowserWindow() {
+@@ -188,6 +191,7 @@ function makeFakeBrowserWindow() {
      setTitleBarOverlay: vi.fn(),
      setWindowButtonPosition: vi.fn(),
      show: vi.fn(),
@@ -1364,7 +1371,7 @@ index 0b0630eba806255d3703f717f1a6da429296ab15..320a51447ff6c7fcdb8eb53981b9c4b7
      webContents,
    };
  
-@@ -198,6 +202,8 @@ function makeFakeBrowserWindow() {
+@@ -201,6 +205,8 @@ function makeFakeBrowserWindow() {
      isMinimized: window.isMinimized,
      loadURL: window.loadURL,
      maximize: window.maximize,
@@ -1373,7 +1380,7 @@ index 0b0630eba806255d3703f717f1a6da429296ab15..320a51447ff6c7fcdb8eb53981b9c4b7
      openDevTools: webContents.openDevTools,
      reload: webContents.reload,
      reloadIgnoringCache: webContents.reloadIgnoringCache,
-@@ -211,6 +217,7 @@ function makeFakeBrowserWindow() {
+@@ -214,6 +220,7 @@ function makeFakeBrowserWindow() {
      setAutoHideCursor: window.setAutoHideCursor,
      setFullScreen: window.setFullScreen,
      setOpacity: window.setOpacity,
@@ -1381,7 +1388,7 @@ index 0b0630eba806255d3703f717f1a6da429296ab15..320a51447ff6c7fcdb8eb53981b9c4b7
      webContentsListeners,
      webContentsOnce: webContents.once,
      windowListeners,
-@@ -295,6 +302,7 @@ function layerTest(input: {
+@@ -291,6 +298,7 @@ function layerTest(input: {
    readonly mainWindowRouteUpdates?: (string | null)[];
    readonly threadWindowsUpdates?: (readonly DesktopAppSettings.PersistedThreadWindow[])[];
    readonly onDesktopSettingsChange?: (settings: DesktopAppSettings.DesktopSettings) => void;
@@ -1389,7 +1396,7 @@ index 0b0630eba806255d3703f717f1a6da429296ab15..320a51447ff6c7fcdb8eb53981b9c4b7
    readonly beforeMainWindowBoundsUpdate?: (
      bounds: DesktopAppSettings.DesktopWindowBounds,
    ) => Effect.Effect<void>;
-@@ -319,76 +327,106 @@ function layerTest(input: {
+@@ -315,76 +323,106 @@ function layerTest(input: {
    readonly previewPasskeyBridgeEnabled?: boolean;
  }) {
    let desktopSettings = input.desktopSettings ?? DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS;
@@ -1566,7 +1573,7 @@ index 0b0630eba806255d3703f717f1a6da429296ab15..320a51447ff6c7fcdb8eb53981b9c4b7
  
    const layerElectronWindow = Layer.succeed(ElectronWindow.ElectronWindow, {
      create: (options) =>
-@@ -490,6 +528,7 @@ function layerTest(input: {
+@@ -486,6 +524,7 @@ function layerTest(input: {
                input.previewZoomReapplies?.push(input.window.webContents.getZoomLevel());
              }),
          }),
@@ -1574,15 +1581,7 @@ index 0b0630eba806255d3703f717f1a6da429296ab15..320a51447ff6c7fcdb8eb53981b9c4b7
        ),
      ),
      Layer.merge(DesktopState.layer),
-@@ -594,6 +633,7 @@ const makeSplashScenario = (createOutcomes: readonly (Electron.BrowserWindow | n
-           layerElectronTheme,
-           Layer.succeed(ElectronWindow.ElectronWindow, electronWindowShape),
-           Layer.succeed(DesktopPrimaryPaste.DesktopPrimaryPaste, { enabled: true }),
-+          NodeCrypto.layer,
-           Layer.mock(PreviewPasskeys.PreviewPasskeys)({
-             bridgeEnabled: false,
-             installSessionHandlers: () => {},
-@@ -2570,6 +2610,558 @@ describe("DesktopWindow", () => {
+@@ -1813,6 +1852,558 @@ describe("DesktopWindow", () => {
        }),
    );
  
@@ -2142,7 +2141,7 @@ index 0b0630eba806255d3703f717f1a6da429296ab15..320a51447ff6c7fcdb8eb53981b9c4b7
      "notifies all live thread windows on resume without revealing or reopening main (main open: %s)",
      (mainOpen) =>
 diff --git a/apps/desktop/src/window/DesktopWindow.ts b/apps/desktop/src/window/DesktopWindow.ts
-index 004ce80e04a3655369fb6a841c0eb9debbd293ba..846af035f004bf55a7c5cb0296fb021c4e06b425 100644
+index fd763514d0e2d23a5fd21669aca27d1fc6ec42d7..e0cc05c54491a57cd03b0ff01a3bf85b68a2ad00 100644
 --- a/apps/desktop/src/window/DesktopWindow.ts
 +++ b/apps/desktop/src/window/DesktopWindow.ts
 @@ -1,5 +1,6 @@
@@ -2186,7 +2185,7 @@ index 004ce80e04a3655369fb6a841c0eb9debbd293ba..846af035f004bf55a7c5cb0296fb021c
  } from "../ipc/channels.ts";
  import {
    PASSKEY_BRIDGE_ARGUMENT,
-@@ -67,6 +80,15 @@ import {
+@@ -68,6 +81,15 @@ import {
  } from "./ThreadWindows.ts";
  import { resolveSpellCheckerLanguages } from "./SpellCheckerLanguages.ts";
  import { holdBackgroundThrottlingOff } from "./backgroundThrottling.ts";
@@ -2202,7 +2201,7 @@ index 004ce80e04a3655369fb6a841c0eb9debbd293ba..846af035f004bf55a7c5cb0296fb021c
  
  const WINDOWS_TITLEBAR_HEIGHT = 40;
  
-@@ -149,6 +171,36 @@ export class DesktopWindow extends Context.Service<
+@@ -150,6 +172,36 @@ export class DesktopWindow extends Context.Service<
    DesktopWindow,
    {
      readonly openThreadWindow: (ref: ThreadWindowRef) => Effect.Effect<void, DesktopWindowError>;
@@ -2239,7 +2238,7 @@ index 004ce80e04a3655369fb6a841c0eb9debbd293ba..846af035f004bf55a7c5cb0296fb021c
      readonly createMain: Effect.Effect<Electron.BrowserWindow, DesktopWindowError>;
      readonly ensureMain: Effect.Effect<Electron.BrowserWindow, DesktopWindowError>;
      readonly revealOrCreateMain: Effect.Effect<Electron.BrowserWindow, DesktopWindowError>;
-@@ -487,6 +539,7 @@ export const make = Effect.gen(function* () {
+@@ -488,6 +540,7 @@ export const make = Effect.gen(function* () {
    const clientSettings = yield* DesktopClientSettings.DesktopClientSettings;
    const electronApp = yield* ElectronApp.ElectronApp;
    const rendererHistory = yield* DesktopRendererHistory.DesktopRendererHistory;
@@ -2247,7 +2246,7 @@ index 004ce80e04a3655369fb6a841c0eb9debbd293ba..846af035f004bf55a7c5cb0296fb021c
    const backendReadyRef = yield* Ref.make(false);
    let backendHasStarted = false;
    let mainClosedDuringStartup = false;
-@@ -502,23 +555,33 @@ export const make = Effect.gen(function* () {
+@@ -503,23 +556,33 @@ export const make = Effect.gen(function* () {
    let flushMainWindowBounds: Effect.Effect<void> = Effect.void;
    interface SecondaryWindowEntry {
      route: string;
@@ -2282,7 +2281,7 @@ index 004ce80e04a3655369fb6a841c0eb9debbd293ba..846af035f004bf55a7c5cb0296fb021c
    const threadWindowMutex = yield* Semaphore.make(1);
    const headerPolicySessions = new WeakSet<Electron.Session>();
    // A thread pop-out is an empty window the main renderer draws into, so it shares that page's
-@@ -1215,6 +1278,8 @@ export const make = Effect.gen(function* () {
+@@ -1226,6 +1289,8 @@ export const make = Effect.gen(function* () {
      if (yield* Ref.get(desktopState.quitting)) return Option.none();
      yield* previewManager.getBrowserSession();
      const persistedSettings = yield* desktopSettings.get;
@@ -2291,7 +2290,7 @@ index 004ce80e04a3655369fb6a841c0eb9debbd293ba..846af035f004bf55a7c5cb0296fb021c
      const persistedBounds = persistedSettings.mainWindowBounds;
      const displayBoundsResult = yield* Effect.sync(() => {
        try {
-@@ -1390,7 +1455,7 @@ export const make = Effect.gen(function* () {
+@@ -1404,7 +1469,7 @@ export const make = Effect.gen(function* () {
        getApplicationUrl: () => buildAppWindowUrl(baseUrl, currentMainRoute),
        beforeReveal: () => {
          pendingMainReveals.delete(window);
@@ -2300,7 +2299,7 @@ index 004ce80e04a3655369fb6a841c0eb9debbd293ba..846af035f004bf55a7c5cb0296fb021c
        },
        afterReveal: dismissConnectingSplash,
      });
-@@ -1444,16 +1509,179 @@ export const make = Effect.gen(function* () {
+@@ -1458,16 +1523,179 @@ export const make = Effect.gen(function* () {
          route: entry.route,
          bounds,
          isMaximized,
@@ -2481,7 +2480,7 @@ index 004ce80e04a3655369fb6a841c0eb9debbd293ba..846af035f004bf55a7c5cb0296fb021c
    const createSecondaryWindow = Effect.fn("desktop.window.createSecondaryWindow")(
      function* (input: {
        readonly route: string;
-@@ -1461,6 +1689,7 @@ export const make = Effect.gen(function* () {
+@@ -1475,6 +1703,7 @@ export const make = Effect.gen(function* () {
        readonly persistedBounds: DesktopAppSettings.DesktopWindowBounds;
        readonly restoredBounds: boolean;
        readonly isMaximized: boolean;
@@ -2489,7 +2488,7 @@ index 004ce80e04a3655369fb6a841c0eb9debbd293ba..846af035f004bf55a7c5cb0296fb021c
      }) {
        const baseUrl = getDesktopUrl(environment.isDevelopment);
        const applicationUrl = buildAppWindowUrl(baseUrl, input.route);
-@@ -1476,6 +1705,8 @@ export const make = Effect.gen(function* () {
+@@ -1490,6 +1719,8 @@ export const make = Effect.gen(function* () {
          lastPersistableState: { bounds: input.bounds, isMaximized: input.isMaximized },
          isMaximized: input.isMaximized,
          revealed: false,
@@ -2498,7 +2497,7 @@ index 004ce80e04a3655369fb6a841c0eb9debbd293ba..846af035f004bf55a7c5cb0296fb021c
        };
        if (!input.restoredBounds) {
          entry.fallbackBounds = readWindowPersistableState(window, null)?.bounds ?? input.bounds;
-@@ -1530,10 +1761,20 @@ export const make = Effect.gen(function* () {
+@@ -1544,10 +1775,20 @@ export const make = Effect.gen(function* () {
        });
        window.once("closed", () => {
          secondaryWindows.delete(window);
@@ -2521,7 +2520,7 @@ index 004ce80e04a3655369fb6a841c0eb9debbd293ba..846af035f004bf55a7c5cb0296fb021c
            ),
          );
        });
-@@ -1544,7 +1785,7 @@ export const make = Effect.gen(function* () {
+@@ -1558,7 +1799,7 @@ export const make = Effect.gen(function* () {
          getApplicationUrl: () => buildAppWindowUrl(baseUrl, entry.route),
          beforeReveal: () => {
            entry.revealed = true;
@@ -2530,7 +2529,7 @@ index 004ce80e04a3655369fb6a841c0eb9debbd293ba..846af035f004bf55a7c5cb0296fb021c
          },
        });
        if (yield* Ref.get(desktopState.quitting)) {
-@@ -1577,12 +1818,20 @@ export const make = Effect.gen(function* () {
+@@ -1591,12 +1832,20 @@ export const make = Effect.gen(function* () {
            anchorWorkArea,
            occupiedOrigins: liveSecondaryWindows().map((window) => window.getNormalBounds()),
          });
@@ -2551,7 +2550,7 @@ index 004ce80e04a3655369fb6a841c0eb9debbd293ba..846af035f004bf55a7c5cb0296fb021c
          }).pipe(
            Effect.catchCause((cause) =>
              logWindowWarning("failed to restore secondary window", {
-@@ -1598,6 +1847,7 @@ export const make = Effect.gen(function* () {
+@@ -1612,6 +1861,7 @@ export const make = Effect.gen(function* () {
            restoringThreadWindows = false;
            if (!(yield* Ref.get(desktopState.quitting))) {
              startupRestoreIncomplete = false;
@@ -2559,7 +2558,7 @@ index 004ce80e04a3655369fb6a841c0eb9debbd293ba..846af035f004bf55a7c5cb0296fb021c
            }
          }),
        ),
-@@ -1648,9 +1898,428 @@ export const make = Effect.gen(function* () {
+@@ -1662,9 +1912,428 @@ export const make = Effect.gen(function* () {
      });
      if (Option.isSome(created) && !(yield* Ref.get(desktopState.quitting))) {
        yield* threadWindowsPersistence.flush;
@@ -2988,7 +2987,7 @@ index 004ce80e04a3655369fb6a841c0eb9debbd293ba..846af035f004bf55a7c5cb0296fb021c
    const createMain = Effect.gen(function* () {
      const window = yield* createWindow();
      if (Option.isSome(window)) {
-@@ -1832,6 +2501,35 @@ export const make = Effect.gen(function* () {
+@@ -1846,6 +2515,35 @@ export const make = Effect.gen(function* () {
  
    return DesktopWindow.of({
      openThreadWindow,
@@ -3276,27 +3275,28 @@ index 0000000000000000000000000000000000000000..eff4c52211fdba11279aeafa26c46efc
 +  return { matched, toClose, toCreate };
 +}
 diff --git a/apps/web/src/appInit.tsx b/apps/web/src/appInit.tsx
-index 1162f7142b8b0593a5a2b6c1f96b603719fd22bd..a1c87802723ab9486c3fb878ecd12886ef895e51 100644
+index 0d09674b33cf1eab7cccbc8d7c9eb1c3feff744b..03a0e0f4eaaf72799987c60b06a8f5bdd9a8c38c 100644
 --- a/apps/web/src/appInit.tsx
 +++ b/apps/web/src/appInit.tsx
-@@ -75,6 +75,7 @@ import { installCommandPaletteCommands } from "./shortcuts/commandPaletteCommand
- import { registerOpenFavoriteEditorCommand } from "./components/chat/OpenInPickerShortcut";
- import { environmentThreadShells, threadEnvironment } from "./state/threads";
+@@ -74,6 +74,7 @@ import {
+   threadEnvironment,
+ } from "./state/threads";
  import { resolveActiveThreadRouteRef, resolveThreadRouteTarget } from "./threadRoutes";
 +import { startWorkspacePresetsSync } from "./workspacePresetsStore";
  
  /** Writes appearance settings onto the document, touching only the groups that changed. */
  function startClientAppearance(): void {
-@@ -342,6 +343,7 @@ export function startAppServices(): AppRouter {
-   startHostFreezeToasts();
+@@ -355,6 +356,8 @@ export function startAppServices(): AppRouter {
+   installIdleThreadPages();
    startMainAppLocationTracking(router);
    startWorkspaceFocus(router);
 +  startWorkspacePresetsSync();
- 
++
    if (!isSecondaryWindow) {
-     startAgentOpenedPreviews();
+     startThreadVisitedMigration(appAtomRegistry);
+     startSshPasswordPromptQueue();
 diff --git a/apps/web/src/components/AppSidebarLayout.tsx b/apps/web/src/components/AppSidebarLayout.tsx
-index 1abe71d81e836c7e0c8e7c6b92679c0bf4fa9407..2f5ab90d6bc14b4448ee6f94009c0ddc7dc5a10e 100644
+index f1185b78a70781da72f9dad775c00e93bc1ce760..37ca3a285d8546b167ccc8b1cf1d2985a10f9fb6 100644
 --- a/apps/web/src/components/AppSidebarLayout.tsx
 +++ b/apps/web/src/components/AppSidebarLayout.tsx
 @@ -1,8 +1,10 @@
@@ -3319,7 +3319,7 @@ index 1abe71d81e836c7e0c8e7c6b92679c0bf4fa9407..2f5ab90d6bc14b4448ee6f94009c0ddc
  import {
    releaseThreadUndoShortcut,
    threadUndoClaimsShortcut,
-@@ -46,6 +48,10 @@ import { SidebarBrandWidthProbe } from "./sidebar/SidebarChrome";
+@@ -47,6 +49,10 @@ import { SidebarBrandWidthProbe } from "./sidebar/SidebarChrome";
  import { isAppModalPage } from "./sidebar/mainAppLocation";
  import type { SidebarRouteReveal } from "./sidebar/routeReveal";
  import { useSidebarStageBackdropVariant } from "./SidebarStageBackdrop";
@@ -3330,7 +3330,7 @@ index 1abe71d81e836c7e0c8e7c6b92679c0bf4fa9407..2f5ab90d6bc14b4448ee6f94009c0ddc
  import {
    clampThreadSidebarWidth,
    resolveInitialThreadSidebarWidth,
-@@ -311,6 +317,9 @@ function registerAppShellCommands(router: AnyRouter, shellElement: Element): ()
+@@ -312,6 +318,9 @@ function registerAppShellCommands(router: AnyRouter, shellElement: Element): ()
        if (!/^\/settings(\/|$)/.test(router.state.location.pathname))
          void router.navigate({ to: "/settings" });
      }),
@@ -3340,7 +3340,7 @@ index 1abe71d81e836c7e0c8e7c6b92679c0bf4fa9407..2f5ab90d6bc14b4448ee6f94009c0ddc
    ];
    return () => {
      for (const dispose of disposers) dispose();
-@@ -419,6 +428,117 @@ function SidebarControl({ showSidebar }: { readonly showSidebar: boolean }) {
+@@ -420,6 +429,117 @@ function SidebarControl({ showSidebar }: { readonly showSidebar: boolean }) {
    );
  }
  
@@ -3458,7 +3458,7 @@ index 1abe71d81e836c7e0c8e7c6b92679c0bf4fa9407..2f5ab90d6bc14b4448ee6f94009c0ddc
  export function AppSidebarLayout({
    children,
    showSidebar = true,
-@@ -429,9 +549,11 @@ export function AppSidebarLayout({
+@@ -430,9 +550,11 @@ export function AppSidebarLayout({
    const gt = useGT();
    const historySwipeNavigation = useClientSettings((settings) => settings.historySwipeNavigation);
    const sidebarArea = workspaceAreaProps("sidebar", 0, gt`Threads`);
@@ -3470,10 +3470,10 @@ index 1abe71d81e836c7e0c8e7c6b92679c0bf4fa9407..2f5ab90d6bc14b4448ee6f94009c0ddc
    }));
    const { active: panelAnimationsActive, durationMs: panelAnimationDurationMs } =
      usePanelAnimationSettings();
-@@ -479,9 +601,15 @@ export function AppSidebarLayout({
-       <SidebarProvider
+@@ -481,9 +603,15 @@ export function AppSidebarLayout({
          className="h-dvh! min-h-0!"
          data-panel-animations={routePanelAnimationsActive ? "true" : "false"}
+         data-window-fullscreen={isWindowFullscreen ? "" : undefined}
 -        storageKey="chat_thread_sidebar_open"
 +        defaultOpen={
 +          initialWindowViewState?.sidebarOpen ??
@@ -3488,7 +3488,7 @@ index 1abe71d81e836c7e0c8e7c6b92679c0bf4fa9407..2f5ab90d6bc14b4448ee6f94009c0ddc
            <>
              <SidebarBrandWidthProbe isElectron={isElectron} onWidthChange={setBrandWidth} />
 diff --git a/apps/web/src/components/CommandPalette.tsx b/apps/web/src/components/CommandPalette.tsx
-index 38fadbd7d04b3da6232c21ea1b42a7f9bd9f8639..dd2597fdaa98baa158ec45154933206d19494634 100644
+index 215653fa574c6f0b8c11b210a051c2c450192832..b209fe6f2079d9471707eed5d5b17f61cb0bb952 100644
 --- a/apps/web/src/components/CommandPalette.tsx
 +++ b/apps/web/src/components/CommandPalette.tsx
 @@ -278,6 +278,10 @@ import {
@@ -3502,15 +3502,15 @@ index 38fadbd7d04b3da6232c21ea1b42a7f9bd9f8639..dd2597fdaa98baa158ec45154933206d
  import {
    PORT_FORWARD_GROUP_PREFIX,
    useCommandPalettePortForwardItem,
-@@ -655,6 +659,7 @@ function OpenCommandPaletteDialog(props: {
-     useQuietThreadProjection(activeThreadRefForSubagents)?.projection ?? null;
-   const activeDescendantSubagentShells = useDescendantSubagentShells(activeThreadRefForSubagents);
+@@ -663,6 +667,7 @@ function OpenCommandPaletteDialog(props: {
+     activeThread ? scopeThreadRef(activeThread.environmentId, activeThread.id) : null,
+   );
    const { changeThemeItem, changeAppearanceItem, themeEditorItem } = useCommandPaletteThemeItems();
 +  const { workspacePresetsItem, saveWorkspacePresetItem } = useCommandPaletteWorkspacePresetItems();
    const portForwardItem = useCommandPalettePortForwardItem({
      activeThread: activeThread ?? null,
      query: deferredQuery,
-@@ -2078,6 +2083,10 @@ function OpenCommandPaletteDialog(props: {
+@@ -2112,6 +2117,10 @@ function OpenCommandPaletteDialog(props: {
        run: () => updateClientSettings({ boringSidebarEnabled: !boringSidebarEnabled }),
      });
    }
@@ -3521,7 +3521,7 @@ index 38fadbd7d04b3da6232c21ea1b42a7f9bd9f8639..dd2597fdaa98baa158ec45154933206d
  
    if (environments.some((environment) => environment.serverConfig !== null)) {
      actionItems.push({
-@@ -2292,7 +2301,10 @@ function OpenCommandPaletteDialog(props: {
+@@ -2326,7 +2335,10 @@ function OpenCommandPaletteDialog(props: {
                    ? changeThemeItem.groups
                    : currentView?.groups[0]?.value === "appearance"
                      ? changeAppearanceItem.groups
@@ -3641,10 +3641,10 @@ index 0000000000000000000000000000000000000000..99fa1de3cf241cfe9233615531febdff
 +  return { workspacePresetsItem, saveWorkspacePresetItem };
 +}
 diff --git a/apps/web/src/components/Sidebar.logic.test.ts b/apps/web/src/components/Sidebar.logic.test.ts
-index 393789ada052788e423bfd6dc2f5778d4752646c..9e90f179764b2b3efc9d8b39e1d31211e8d06cc0 100644
+index c8b180178ca793563c6d2149f5a110fbbdd5c04e..12cd1c0a5de3bddc22d55999eec7b4ced9e2ab43 100644
 --- a/apps/web/src/components/Sidebar.logic.test.ts
 +++ b/apps/web/src/components/Sidebar.logic.test.ts
-@@ -1362,6 +1362,48 @@ describe("resolveSidebarRouteReveal", () => {
+@@ -1363,6 +1363,48 @@ describe("resolveSidebarRouteReveal", () => {
        }),
      ).toEqual({ pendingKey: hiddenKey, widensProjectScope: false, widensEnvironmentScope: false });
    });
@@ -3694,19 +3694,19 @@ index 393789ada052788e423bfd6dc2f5778d4752646c..9e90f179764b2b3efc9d8b39e1d31211
  
  describe("sidebarFolderExpansionKeys", () => {
 diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
-index 71338e74509e15aafcaf92d51afa023d75af7a9a..84f192f7863f7d42944103a33904712b398165b2 100644
+index 14adebe79670c16f36a4658e1679f05cbf31d7c7..6f263fa0ccd58af35c65c6b0fc2cabf3f0186836 100644
 --- a/apps/web/src/components/Sidebar.tsx
 +++ b/apps/web/src/components/Sidebar.tsx
-@@ -310,6 +310,7 @@ import { SidebarChromeFooter, SidebarChromeHeader } from "./sidebar/SidebarChrom
- import { isSidebarUtilityPage } from "./sidebar/mainAppLocation";
+@@ -310,6 +310,7 @@ import { isSidebarUtilityPage } from "./sidebar/mainAppLocation";
  import { onNavigationBlocked } from "../lib/navigationBlockers";
+ import { restoreFocusOnThreadReenter } from "../lib/terminalFocus";
  import { SidebarMachineRow } from "./sidebar/SidebarMachineRow";
 +import { SidebarPresetRow } from "./sidebar/SidebarPresetRow";
  import { SidebarThreadHeader } from "./sidebar/SidebarThreadHeader";
  import {
    composerDraftHasUserContent,
-@@ -3973,6 +3974,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
-           <SidebarGroup className="z-[1]">
+@@ -4119,6 +4120,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+           >
              <SidebarThreadHeader
                hasProjects={projectGroups.length > 0}
 +              presetRow={<SidebarPresetRow />}
@@ -4496,10 +4496,10 @@ index 0000000000000000000000000000000000000000..5d283f49737f7d0656831f05c40050d7
 +  );
 +}
 diff --git a/apps/web/src/components/sidebar/SidebarThreadHeader.tsx b/apps/web/src/components/sidebar/SidebarThreadHeader.tsx
-index 66f760642417cc7138e43324666fafab9973392a..998f02dd875ec86f17ded6b1ece7c83fac790945 100644
+index 880ae6b11f062b225ee2c9ae525759f000a7412a..3c68e6b79b0d44595349e1b08b755f143ffbe324 100644
 --- a/apps/web/src/components/sidebar/SidebarThreadHeader.tsx
 +++ b/apps/web/src/components/sidebar/SidebarThreadHeader.tsx
-@@ -20,6 +20,7 @@ import { useSearchQueryHistoryStore } from "../../searchQueryHistoryStore";
+@@ -23,6 +23,7 @@ import { textDirection } from "~/textDirection";
  
  export interface SidebarThreadHeaderProps {
    hasProjects: boolean;
@@ -4507,7 +4507,7 @@ index 66f760642417cc7138e43324666fafab9973392a..998f02dd875ec86f17ded6b1ece7c83f
    machineRow?: ReactNode;
    projectRow?: ReactNode;
    onNewProject: () => void;
-@@ -39,6 +40,7 @@ export interface SidebarThreadHeaderProps {
+@@ -44,6 +45,7 @@ export interface SidebarThreadHeaderProps {
  
  export function SidebarThreadHeader({
    hasProjects,
@@ -4515,7 +4515,7 @@ index 66f760642417cc7138e43324666fafab9973392a..998f02dd875ec86f17ded6b1ece7c83f
    machineRow,
    projectRow,
    onNewProject,
-@@ -171,6 +173,7 @@ export function SidebarThreadHeader({
+@@ -159,6 +161,7 @@ export function SidebarThreadHeader({
            </SidebarHeaderIconButton>
          </div>
        </div>
@@ -4553,10 +4553,10 @@ index 835a4e1c1fd2f9ce984e546fe19c6da31d1512b6..239311bf474bee76ab94d4a4c232f968
    // Search results replace the thread list; the reveal waits for it to return.
    const thread = pendingKey === null || isSearching ? undefined : findThread(pendingKey);
 diff --git a/apps/web/src/routes/__root.tsx b/apps/web/src/routes/__root.tsx
-index b8d4bdfb6a12b1011a74179d11eb9031693d0f07..02371f6fb5e4c0c921e14b1bab8d239b4adedc08 100644
+index 62c07170f5b38a670979b9793a235339b084f145..caf310fc1ba26d4b93a3fb8c709e6513a9f7d9a9 100644
 --- a/apps/web/src/routes/__root.tsx
 +++ b/apps/web/src/routes/__root.tsx
-@@ -22,6 +22,7 @@ import { AddProjectToMachineDialogHost } from "../components/AddProjectToMachine
+@@ -24,6 +24,7 @@ import { AddProjectToMachineDialogHost } from "../components/AddProjectToMachine
  import { ThreadHandoffDialogHost } from "../components/chat/ThreadHandoffDialog";
  import { ThreadGroupDialogHost } from "../components/ThreadGroupDialog";
  import { ThreadPopoutHost } from "../components/ThreadPopoutHost";
@@ -4564,7 +4564,7 @@ index b8d4bdfb6a12b1011a74179d11eb9031693d0f07..02371f6fb5e4c0c921e14b1bab8d239b
  import { GuestShareDialogHost } from "../components/chat/GuestShareControls";
  import { ThreadWorkspaceDialogHost } from "../components/chat/ThreadWorkspaceDialog";
  import { ConfirmDialogHost } from "../components/ConfirmDialogHost";
-@@ -213,6 +214,7 @@ function RootRouteBranch() {
+@@ -217,6 +218,7 @@ function RootRouteBranch() {
        <WorktreeLayoutApprovalDialogHost />
        <CustomSnoozeDialogHost />
        <ThreadGroupDialogHost />
@@ -4573,7 +4573,7 @@ index b8d4bdfb6a12b1011a74179d11eb9031693d0f07..02371f6fb5e4c0c921e14b1bab8d239b
        <ThreadHandoffDialogHost />
        <ThreadWorkspaceDialogHost />
 diff --git a/apps/web/src/uiStateStore.test.ts b/apps/web/src/uiStateStore.test.ts
-index 4af101b515467ad72ab1fa52d04497affe0d077f..a3d79b21d431c8cb0f186c1c94672dc278abefbc 100644
+index 2c7c433ecc96d5a2657e5b43ba6966dc3b8b59ca..4cdce30177d6453529cc8176de1dcac031a6fbbe 100644
 --- a/apps/web/src/uiStateStore.test.ts
 +++ b/apps/web/src/uiStateStore.test.ts
 @@ -2,14 +2,17 @@ import { ThreadId } from "@t3tools/contracts";
@@ -4594,7 +4594,7 @@ index 4af101b515467ad72ab1fa52d04497affe0d077f..a3d79b21d431c8cb0f186c1c94672dc2
    setSidebarEnvironmentScopeKeys,
    setSidebarProjectScopeKeys,
    setSidebarProjectExcludeKeys,
-@@ -440,4 +443,83 @@ describe("uiStateStore persistence", () => {
+@@ -514,4 +517,83 @@ describe("uiStateStore persistence", () => {
        expect(state.sidebarProjectFilterMode).toBe(mode);
      },
    );
@@ -4679,7 +4679,7 @@ index 4af101b515467ad72ab1fa52d04497affe0d077f..a3d79b21d431c8cb0f186c1c94672dc2
 +  });
  });
 diff --git a/apps/web/src/uiStateStore.ts b/apps/web/src/uiStateStore.ts
-index 3fa21412007ad3e44b7b5364e8c04191ed626a5a..c00ecadc341ad4a293256f345d89cc049b3543b1 100644
+index ef7c2579f7c523d7a60ec11893785370aafe72f5..b5cc6bda4b2c670f0d65668545ca4537dcd59a3e 100644
 --- a/apps/web/src/uiStateStore.ts
 +++ b/apps/web/src/uiStateStore.ts
 @@ -1,8 +1,15 @@
@@ -4699,7 +4699,7 @@ index 3fa21412007ad3e44b7b5364e8c04191ed626a5a..c00ecadc341ad4a293256f345d89cc04
  import {
    isSidebarProjectIconOrder,
    legacyProjectCwdPreferenceKey,
-@@ -219,10 +226,82 @@ export function parsePersistedState(parsed: PersistedUiState): UiState {
+@@ -219,6 +226,77 @@ export function parsePersistedState(parsed: PersistedUiState): UiState {
    };
  }
  
@@ -4774,45 +4774,20 @@ index 3fa21412007ad3e44b7b5364e8c04191ed626a5a..c00ecadc341ad4a293256f345d89cc04
 +  }
 +}
 +
- function readPersistedState(): UiState {
-   if (typeof window === "undefined") {
-     return initialState;
-   }
-+  const initialFilter = readInitialDesktopWindowViewState()?.filter;
+ function decodePersistedState(raw: string): UiState {
    try {
-     const raw = window.localStorage.getItem(PERSISTED_STATE_KEY);
-     if (!raw) {
-@@ -231,21 +310,32 @@ function readPersistedState(): UiState {
-         if (!legacyRaw) {
-           continue;
-         }
--        return parsePersistedState(JSON.parse(legacyRaw) as PersistedUiState);
-+        return overlayInitialWindowFilter(
-+          parsePersistedState(JSON.parse(legacyRaw) as PersistedUiState),
-+          initialFilter,
-+        );
-       }
--      return initialState;
-+      return overlayInitialWindowFilter(initialState, initialFilter);
-     }
--    return parsePersistedState(JSON.parse(raw) as PersistedUiState);
-+    return overlayInitialWindowFilter(
-+      parsePersistedState(JSON.parse(raw) as PersistedUiState),
-+      initialFilter,
-+    );
-   } catch {
--    return initialState;
-+    return overlayInitialWindowFilter(initialState, initialFilter);
+     return parsePersistedState(JSON.parse(raw) as PersistedUiState);
+@@ -249,11 +327,16 @@ function readPersistedState(): UiState | null {
    }
  }
  
--export function persistState(state: UiState): void {
+-export function persistState(state: UiState): boolean {
 +export function persistState(
 +  state: UiState,
 +  options?: { readonly preserveSidebarFilters?: boolean },
-+): void {
++): boolean {
    if (typeof window === "undefined") {
-     return;
+     return false;
    }
    try {
 +    const preserveFilters = options?.preserveSidebarFilters ?? isSecondaryWindow;
@@ -4820,7 +4795,7 @@ index 3fa21412007ad3e44b7b5364e8c04191ed626a5a..c00ecadc341ad4a293256f345d89cc04
      window.localStorage.setItem(
        PERSISTED_STATE_KEY,
        JSON.stringify({
-@@ -253,15 +343,19 @@ export function persistState(state: UiState): void {
+@@ -261,15 +344,19 @@ export function persistState(state: UiState): boolean {
          projectOrder: state.projectOrder,
          threadLastVisitedAtById: state.threadLastVisitedAtById,
          defaultAdvertisedEndpointKey: state.defaultAdvertisedEndpointKey,
@@ -4849,18 +4824,7 @@ index 3fa21412007ad3e44b7b5364e8c04191ed626a5a..c00ecadc341ad4a293256f345d89cc04
          sidebarProjectIconOrder: state.sidebarProjectIconOrder,
          pullRequestMergeMethod: state.pullRequestMergeMethod,
        } satisfies PersistedUiState),
-@@ -275,7 +369,9 @@ export function persistState(state: UiState): void {
-   } catch {}
- }
- 
--const debouncedPersistState = new Debouncer(persistState, { wait: 500 });
-+const debouncedPersistState = new Debouncer((state: UiState) => persistState(state), {
-+  wait: 500,
-+});
- 
- export function markThreadVisited(state: UiState, threadId: string, visitedAt: string): UiState {
-   const visitedAtMs = Date.parse(visitedAt);
-@@ -425,6 +521,48 @@ export function setSidebarEnvironmentScopeKeys(
+@@ -432,6 +519,48 @@ export function setSidebarEnvironmentScopeKeys(
    return { ...state, sidebarEnvironmentScopeKeys: nextKeys };
  }
  
@@ -4909,7 +4873,7 @@ index 3fa21412007ad3e44b7b5364e8c04191ed626a5a..c00ecadc341ad4a293256f345d89cc04
  export function revealSidebarProjectScope(
    state: UiState,
    projectKey: string,
-@@ -591,6 +729,7 @@ interface UiStateStore extends UiState {
+@@ -598,6 +727,7 @@ interface UiStateStore extends UiState {
      resolvedSelection?: SidebarProjectSelection,
    ) => void;
    setSidebarEnvironmentScopeKeys: (environmentKeys: readonly string[]) => void;
@@ -4917,7 +4881,19 @@ index 3fa21412007ad3e44b7b5364e8c04191ed626a5a..c00ecadc341ad4a293256f345d89cc04
    setPullRequestMergeMethod: (method: PullRequestMergeMethod) => void;
    setProjectExpanded: (projectIds: string | readonly string[], expanded: boolean) => void;
    reorderProjectKeys: (
-@@ -628,6 +767,7 @@ export const useUiStateStore = create<UiStateStore>((set) => ({
+@@ -642,7 +772,10 @@ const debouncedPersistState = new Debouncer(
+ );
+ 
+ export const useUiStateStore = create<UiStateStore>((set) => ({
+-  ...(readPersistedState() ?? initialState),
++  ...overlayInitialWindowFilter(
++    readPersistedState() ?? initialState,
++    readInitialDesktopWindowViewState()?.filter,
++  ),
+   markThreadVisited: (threadId, visitedAt) =>
+     set((state) => {
+       const next = markThreadVisited(state, threadId, visitedAt);
+@@ -676,6 +809,7 @@ export const useUiStateStore = create<UiStateStore>((set) => ({
      ),
    setSidebarEnvironmentScopeKeys: (environmentKeys) =>
      set((state) => setSidebarEnvironmentScopeKeys(state, environmentKeys)),
@@ -5226,7 +5202,7 @@ index 0000000000000000000000000000000000000000..9b9e4002b05bfac05745ccce65dfbe61
 +});
 diff --git a/apps/web/src/workspacePresetsStore.ts b/apps/web/src/workspacePresetsStore.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..95f840d18c06b68c599b2dc7f4d2dfd2b79ef7e6
+index 0000000000000000000000000000000000000000..38c467b44fa0d663d4987d6a6854c8b0153f376b
 --- /dev/null
 +++ b/apps/web/src/workspacePresetsStore.ts
 @@ -0,0 +1,488 @@
@@ -5238,10 +5214,10 @@ index 0000000000000000000000000000000000000000..95f840d18c06b68c599b2dc7f4d2dfd2
 +  WorkspacePresetsState,
 +  WorkspaceWindowPreset,
 +} from "@t3tools/contracts";
-+import { msg, part, plural } from "gt-react";
++import { msg, mSource, part, plural } from "gt-react";
 +import { create } from "zustand";
 +
-+import { m, type MessageResolver } from "./i18n/messages";
++import type { MessageResolver } from "./i18n/messages";
 +import { randomUUID } from "./lib/utils";
 +import { useThreadSelectionStore } from "./threadSelectionStore";
 +import { selectSidebarFilterPreset, useUiStateStore } from "./uiStateStore";
@@ -5445,7 +5421,7 @@ index 0000000000000000000000000000000000000000..95f840d18c06b68c599b2dc7f4d2dfd2
 +    readonly resolve?: MessageResolver;
 +  },
 +): string {
-+  const resolve = options?.resolve ?? m;
++  const resolve = options?.resolve ?? mSource;
 +  const machinePart =
 +    filter.environmentScopeKeys.length === 0
 +      ? resolve(msg("All machines"))
@@ -5719,10 +5695,10 @@ index 0000000000000000000000000000000000000000..95f840d18c06b68c599b2dc7f4d2dfd2
 +  };
 +}
 diff --git a/docs/user/thread-sidebar.md b/docs/user/thread-sidebar.md
-index 4f2e6f1fab80dd6a613927d2f8dc586bbbed29af..338ce07608eaefbefc7b38673cbed9a27e7e9d0a 100644
+index 86ec9fc40156180eb3d06ad3fc2663991a1a5333..3673420391d48ba491f990878abebd7e05a28dd6 100644
 --- a/docs/user/thread-sidebar.md
 +++ b/docs/user/thread-sidebar.md
-@@ -85,6 +85,15 @@ On web and desktop, a machine row and a project row below Search filter the side
+@@ -89,6 +89,15 @@ On web and desktop, a machine row and a project row below Search filter the side
  - **Clear**: **×** clears only the visible selection. To remove selections across machines, choose **All machines**, then clear the project selection.
  - **From a thread**: The thread menu's **Filter by project** selects that project among the visible projects and switches to Show only; from Hide, it keeps the saved Show only selections on other machines and leaves the Hide list saved. **Show all projects** clears only the visible selection. Opening a hidden thread reveals its project. Opening a thread in an archived project clears visible Show only selections so the thread can appear, while keeping selections for unavailable projects.
  
@@ -5739,10 +5715,10 @@ index 4f2e6f1fab80dd6a613927d2f8dc586bbbed29af..338ce07608eaefbefc7b38673cbed9a2
  
  Enable **Settings → Labs → Boring sidebar (group by project)** on web, desktop, or mobile (per device) to group active threads into collapsible project folders. On web and desktop, folders follow the project icon order, so pinned projects come first and **Settings → Labs → Project icon order** applies to both; threads in a folder use the same cards as the ungrouped list; `Option`-click (`Alt`-click) a folder, or press `Alt+Enter` on a focused folder, closes every folder when it is open or opens every folder when it is closed; and a closed folder shows the same badge as its project icon for the threads it hides. Pinned threads stay above; Snoozed and Settled stay below. In this mode the Working section is off. On web and desktop, threads in a folder keep your saved active order, so thread activity does not move them; drag a thread within its folder to change that order, saved like a reorder in the ungrouped list. Pinned threads can be dragged to reorder among themselves, but not into a folder, and a thread cannot be dragged into another folder or section (dragging a thread onto the composer still works).
 diff --git a/packages/contracts/src/ipc.ts b/packages/contracts/src/ipc.ts
-index e598df7cbe75b844f3beda586c632ca975814a12..f028fa24c62941e13e16e2dae10190c8eeeaa2bd 100644
+index 5b9f18a9958d34932069afdedf24545477357d9e..fd7a012eac09855fd6a96e457e710c3ee88b9138 100644
 --- a/packages/contracts/src/ipc.ts
 +++ b/packages/contracts/src/ipc.ts
-@@ -1131,6 +1131,100 @@ export interface OpenThreadWindowInput {
+@@ -1133,6 +1133,100 @@ export interface OpenThreadWindowInput {
    readonly threadId: ThreadId;
  }
  
@@ -5843,7 +5819,7 @@ index e598df7cbe75b844f3beda586c632ca975814a12..f028fa24c62941e13e16e2dae10190c8
  export interface DesktopBridge {
    isCustomFrontend?: () => boolean;
    restoreBundledFrontend?: () => Promise<void>;
-@@ -1297,6 +1391,7 @@ export interface DesktopBridge {
+@@ -1299,6 +1393,7 @@ export interface DesktopBridge {
      onRequest: (listener: (request: DesktopAppActivationRequest) => void) => () => void;
    };
    preview: DesktopPreviewBridge;

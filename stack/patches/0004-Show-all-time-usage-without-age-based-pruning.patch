@@ -120,15 +120,17 @@ Lint: Use Effect concurrency for filesystem assertions and remove the obsolete d
 Port to ed917ee4b86d: Preserve all-time usage aggregation and age-independent retention assertions.
 
 Port to 852d5c9dd8: Keep upstream responsive Usage header, metric validation, access wording and Limits filtering after the quota UI revert; parse all-time ranges in both period controls and retain indefinite history.
+
+Port to 3419a689e7: upstream now keeps an incremental `.changes` file next to the scan cache and merges an older version's changes file on upgrade; both are kept. Older-version cache files and their `.changes` files stay on disk as before, an unreadable current cache or current `.changes` file is set aside under a `.unreadable-*` name or freezes cache saving when too large, and upstream's cleanup of abandoned atomic-write folders is kept. The cache upgrade test now names `usage-scan-cache-v21.json` and also checks that no `t3-write-*` folder survives. Upstream's v20 changes-file upgrade cases and its older-snapshot merge case now expect the v20 files to remain after the merge, and their restart reads show the kept files are not counted twice. The all-time Cursor case's failed long-range read returns the fake account's own key.
 ---
  apps/server/src/serverSettings.test.ts        |   2 +
- apps/server/src/usage/UsageService.test.ts    | 280 ++++++++++++++++--
- apps/server/src/usage/UsageService.ts         | 225 +++++++++-----
- apps/server/src/usage/usageScanCache.test.ts  |  36 ++-
+ apps/server/src/usage/UsageService.test.ts    | 310 ++++++++++++++++--
+ apps/server/src/usage/UsageService.ts         | 275 +++++++++++-----
+ apps/server/src/usage/usageScanCache.test.ts  |  36 +-
  apps/server/src/usage/usageScanCache.ts       |  42 ++-
  .../settings/KeybindingsSettings.logic.ts     |   8 +-
- apps/web/src/components/usage/UsagePage.tsx   |  50 ++--
- .../usage/usagePagePreferences.test.ts        |  52 ++++
+ apps/web/src/components/usage/UsagePage.tsx   |  50 +--
+ .../usage/usagePagePreferences.test.ts        |  52 +++
  .../components/usage/usagePagePreferences.ts  |   2 +-
  .../src/components/usage/usageRange.test.ts   |  43 +++
  apps/web/src/components/usage/usageRange.ts   |  26 ++
@@ -137,16 +139,16 @@ Port to 852d5c9dd8: Keep upstream responsive Usage header, metric validation, ac
  packages/contracts/src/settings.ts            |   2 +-
  .../src/server/CursorUsageAccounts.ts         |   3 +-
  .../src/server/accountCache.ts                |   3 +
- 16 files changed, 658 insertions(+), 128 deletions(-)
+ 16 files changed, 719 insertions(+), 147 deletions(-)
  create mode 100644 apps/web/src/components/usage/usagePagePreferences.test.ts
  create mode 100644 apps/web/src/components/usage/usageRange.test.ts
  create mode 100644 apps/web/src/components/usage/usageRange.ts
 
 diff --git a/apps/server/src/serverSettings.test.ts b/apps/server/src/serverSettings.test.ts
-index b6c0ff24654d82d750862e896fb92106a358c98e..467bdcd91b668cec9ab3c8c7cae9e77182f4763c 100644
+index 4376a9b504656994a5d3c26afabe1e6fe67ff822..4f8054988f3ed734a5040ed46210790b48ecba6d 100644
 --- a/apps/server/src/serverSettings.test.ts
 +++ b/apps/server/src/serverSettings.test.ts
-@@ -354,6 +354,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
+@@ -385,6 +385,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
        );
        assert.equal(afterProviderSave.responseStreamingMode, "paragraph");
        assert.equal(afterProviderSave.providerInstances[instanceId]?.displayName, "Kilo");
@@ -156,10 +158,10 @@ index b6c0ff24654d82d750862e896fb92106a358c98e..467bdcd91b668cec9ab3c8c7cae9e771
    );
  
 diff --git a/apps/server/src/usage/UsageService.test.ts b/apps/server/src/usage/UsageService.test.ts
-index be0110274a20a0e5aac573b2928642c4d428b8ed..8d61e61cdeaa06480daafbb6dd4fa07ab801e4b2 100644
+index 44b72c98bd5f4c206dc031cba2fead41c4fb0d0f..a3f36a0a0240532321c401feb0b7a0d250f23a56 100644
 --- a/apps/server/src/usage/UsageService.test.ts
 +++ b/apps/server/src/usage/UsageService.test.ts
-@@ -143,6 +143,11 @@ const WINDOW: UsageSummaryInput = {
+@@ -128,6 +128,11 @@ const WINDOW: UsageSummaryInput = {
    untilDay: UsageDay.make("2026-08-02"),
  };
  
@@ -171,7 +173,7 @@ index be0110274a20a0e5aac573b2928642c4d428b8ed..8d61e61cdeaa06480daafbb6dd4fa07a
  const setup = Effect.gen(function* () {
    const home = yield* Effect.promise(() =>
      NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "usage-service-test-")),
-@@ -315,6 +320,7 @@ function totalOutputTokens(summary: { buckets: readonly { totals: { outputTokens
+@@ -301,6 +306,7 @@ function totalOutputTokens(summary: { buckets: readonly { totals: { outputTokens
  }
  
  const CURSOR_NOW = Date.parse("2026-08-02T12:00:00Z");
@@ -179,7 +181,7 @@ index be0110274a20a0e5aac573b2928642c4d428b8ed..8d61e61cdeaa06480daafbb6dd4fa07a
  const HOUR_MS = 60 * 60 * 1000;
  
  function makeFakeCursor() {
-@@ -1245,9 +1251,99 @@ describe("UsageService", () => {
+@@ -1352,9 +1358,99 @@ describe("UsageService", () => {
      }),
    );
  
@@ -238,7 +240,7 @@ index be0110274a20a0e5aac573b2928642c4d428b8ed..8d61e61cdeaa06480daafbb6dd4fa07a
 +      ) =>
 +        untilMs - sinceMs > 100 * 24 * HOUR_MS
 +          ? Effect.succeed({
-+              accountKey: cursor.state.accountKey,
++              accountKey: "account-a",
 +              records: [],
 +              missing: false,
 +              error: "Cursor account usage could not be read.",
@@ -281,7 +283,7 @@ index be0110274a20a0e5aac573b2928642c4d428b8ed..8d61e61cdeaa06480daafbb6dd4fa07a
    ])(
      "propagates the $label cutoff and restores the Cursor account cache after a restart",
      ({ retention, cutoff }) =>
-@@ -2230,8 +2326,8 @@ describe("UsageService", () => {
+@@ -2419,8 +2515,8 @@ describe("UsageService", () => {
        }),
    );
  
@@ -292,7 +294,7 @@ index be0110274a20a0e5aac573b2928642c4d428b8ed..8d61e61cdeaa06480daafbb6dd4fa07a
      (version) =>
        Effect.gen(function* () {
          yield* TestClock.setTime(Date.parse("2026-08-02T12:00:00Z"));
-@@ -2277,12 +2373,27 @@ describe("UsageService", () => {
+@@ -2466,12 +2562,27 @@ describe("UsageService", () => {
              stateDir,
              version === 4 ? "usage-scan-cache.json" : `usage-scan-cache-v${version}.json`,
            );
@@ -321,34 +323,52 @@ index be0110274a20a0e5aac573b2928642c4d428b8ed..8d61e61cdeaa06480daafbb6dd4fa07a
              const document = decodeUnknownJsonString(await NodeFSP.readFile(cachePath, "utf8")) as {
                files: Record<string, { r: unknown[][]; mr: number; cs: Record<string, unknown> }>;
              };
-@@ -2317,6 +2428,11 @@ describe("UsageService", () => {
-                   encodeUnknownJsonString({ ...document, version: olderVersion, files: {} }),
-                 );
-               }
+@@ -2495,6 +2606,22 @@ describe("UsageService", () => {
+             const text = encodeUnknownJsonString({ ...document, version });
+             await NodeFSP.rm(cachePath);
+             await NodeFSP.writeFile(legacyPath, text);
++            if (version === 6) {
++              for (const [name, olderVersion] of [
++                ["usage-scan-cache-v5.json", 5],
++                ["usage-scan-cache.json", 4],
++              ] as const) {
++                await NodeFSP.writeFile(
++                  NodePath.join(stateDir, name),
++                  encodeUnknownJsonString({ ...document, version: olderVersion, files: {} }),
++                );
++              }
 +              if (unreadableLegacyName !== undefined) {
 +                const unreadableLegacy = NodePath.join(stateDir, unreadableLegacyName);
 +                await NodeFSP.writeFile(unreadableLegacy, text);
 +                await NodeFSP.chmod(unreadableLegacy, 0);
 +              }
-             }
++            }
              await NodeFSP.rm(deleted);
              await NodeFSP.mkdir(`${cachePath}.stale`);
-@@ -2333,12 +2449,24 @@ describe("UsageService", () => {
+             await NodeFSP.utimes(`${cachePath}.stale`, 0, 0);
+@@ -2513,18 +2640,31 @@ describe("UsageService", () => {
+             60 + 20 * (version === 4 ? 1 : 2),
            );
            yield* upgraded.awaitPersisted;
-           assert.strictEqual(SCAN_CACHE_FILE_NAME, "usage-scan-cache-v19.json");
 -          assert.deepStrictEqual(
 -            (yield* Effect.promise(() => NodeFSP.readdir(stateDir)))
 -              .filter((name) => name.startsWith("usage-scan-cache"))
 -              .toSorted(),
 -            [SCAN_CACHE_FILE_NAME, `${SCAN_CACHE_FILE_NAME}.active`],
 -          );
++          assert.strictEqual(SCAN_CACHE_FILE_NAME, "usage-scan-cache-v21.json");
 +          const savedFiles = [
 +            SCAN_CACHE_FILE_NAME,
 +            `${SCAN_CACHE_FILE_NAME}.active`,
 +            ...legacyNames,
 +          ];
 +          assert.deepStrictEqual(yield* cacheFileNames, savedFiles.toSorted());
+           assert.deepStrictEqual(
+             (yield* Effect.promise(() => NodeFSP.readdir(stateDir))).filter((name) =>
+               name.startsWith("t3-write-"),
+             ),
+             [],
+           );
 +
 +          yield* Effect.promise(() => NodeFSP.utimes(live, 1_800_000_000, 1_800_000_000));
 +          const resaved = yield* UsageService.make;
@@ -364,7 +384,7 @@ index be0110274a20a0e5aac573b2928642c4d428b8ed..8d61e61cdeaa06480daafbb6dd4fa07a
          }).pipe(
            Effect.provide(
              layerService({
-@@ -2361,7 +2489,7 @@ describe("UsageService", () => {
+@@ -2547,7 +2687,7 @@ describe("UsageService", () => {
        }),
    );
  
@@ -373,7 +393,7 @@ index be0110274a20a0e5aac573b2928642c4d428b8ed..8d61e61cdeaa06480daafbb6dd4fa07a
      Effect.gen(function* () {
        const { transcript, settings, home } = yield* setup;
        const alias = NodePath.join(home, "claude-alias");
-@@ -2369,26 +2497,38 @@ describe("UsageService", () => {
+@@ -2555,26 +2695,38 @@ describe("UsageService", () => {
          NodeFSP.symlink(NodePath.join(home, "claude"), alias, "junction"),
        );
        const content = claudeLine(1, 5);
@@ -417,7 +437,7 @@ index be0110274a20a0e5aac573b2928642c4d428b8ed..8d61e61cdeaa06480daafbb6dd4fa07a
          assert.deepStrictEqual(moved.buckets, first.buckets);
          assert.strictEqual(moved.sources[0]?.distinctSessions, 1);
          yield* restarted.awaitPersisted;
-@@ -2399,7 +2539,7 @@ describe("UsageService", () => {
+@@ -2585,7 +2737,7 @@ describe("UsageService", () => {
            NodeFSP.rm(NodePath.join(home, "claude", "projects"), { recursive: true }),
          );
          const afterRootCleanup = yield* UsageService.make;
@@ -426,7 +446,7 @@ index be0110274a20a0e5aac573b2928642c4d428b8ed..8d61e61cdeaa06480daafbb6dd4fa07a
          assert.deepStrictEqual(missingRoot.buckets, first.buckets);
          assert.strictEqual(missingRoot.sources[0]?.distinctSessions, 1);
          assert.strictEqual(missingRoot.sources[0]?.status, "ok");
-@@ -2409,7 +2549,7 @@ describe("UsageService", () => {
+@@ -2595,7 +2747,7 @@ describe("UsageService", () => {
            await NodeFSP.rename(replacementProjects, projects);
            await NodeFSP.writeFile(NodePath.join(projects, "new.jsonl"), claudeLine(2, 7));
          });
@@ -435,7 +455,7 @@ index be0110274a20a0e5aac573b2928642c4d428b8ed..8d61e61cdeaa06480daafbb6dd4fa07a
          assert.strictEqual(totalOutputTokens(recreated), 12);
          assert.deepStrictEqual(recreated.sources[0]?.fingerprint, first.sources[0]?.fingerprint);
  
-@@ -2433,11 +2573,108 @@ describe("UsageService", () => {
+@@ -2619,11 +2771,108 @@ describe("UsageService", () => {
          assert.strictEqual(merged.costUsd, recreated.buckets[0]?.costUsd);
  
          const outsideWindow = yield* restarted.readSummary({
@@ -545,7 +565,7 @@ index be0110274a20a0e5aac573b2928642c4d428b8ed..8d61e61cdeaa06480daafbb6dd4fa07a
        }).pipe(
          Effect.scoped,
          Effect.provide(
-@@ -2463,7 +2700,8 @@ describe("UsageService", () => {
+@@ -2649,7 +2898,8 @@ describe("UsageService", () => {
    );
  
    it.effect.each([
@@ -555,8 +575,42 @@ index be0110274a20a0e5aac573b2928642c4d428b8ed..8d61e61cdeaa06480daafbb6dd4fa07a
      { label: "unlimited", retention: "unlimited" as const, expected: 15 },
    ])(
      "retains deleted transcripts according to $label across restart and settings changes",
+@@ -3013,9 +3263,23 @@ describe("UsageService", () => {
+           const merged = yield* UsageService.make;
+           assert.strictEqual(totalOutputTokens(yield* merged.readSummary(WINDOW)), 18);
+           yield* merged.awaitPersisted;
+-          assert.deepStrictEqual(yield* cacheFiles, []);
++          assert.deepStrictEqual(yield* cacheFiles, [
++            "usage-scan-cache-v20.json",
++            "usage-scan-cache-v20.json.changes",
++          ]);
++          const savedCache = Effect.forEach(["", ".changes"], (suffix) =>
++            Effect.promise(() =>
++              NodeFSP.stat(`${cachePath}${suffix}`).then(
++                ({ ino, mtimeMs }) => ({ ino, mtimeMs }),
++                () => null,
++              ),
++            ),
++          );
++          const mergedCache = yield* savedCache;
+           const restarted = yield* UsageService.make;
+           assert.strictEqual(totalOutputTokens(yield* restarted.readSummary(WINDOW)), 18);
++          yield* restarted.awaitPersisted;
++          assert.deepStrictEqual(yield* savedCache, mergedCache);
+         }).pipe(
+           Effect.scoped,
+           Effect.provide(layerService({ prefix: "usage-v20-changes-upgrade", home, settings })),
+@@ -3055,7 +3319,7 @@ describe("UsageService", () => {
+         const merged = yield* UsageService.make;
+         assert.strictEqual(totalOutputTokens(yield* merged.readSummary(WINDOW)), 15);
+         yield* merged.awaitPersisted;
+-        assert.notInclude(
++        assert.include(
+           yield* Effect.promise(() => NodeFSP.readdir(stateDir)),
+           "usage-scan-cache-v20.json",
+         );
 diff --git a/apps/server/src/usage/UsageService.ts b/apps/server/src/usage/UsageService.ts
-index eca390b77f5d23130ed43f8f1c637f6f6eaec515..c38ddc520a28d6e7eecd413696d23ae62a302bcb 100644
+index dea4648451a7f182d946ed3e65b79f1dc40a5fdd..c1a5817f99bafaa9635c822027742949718923ad 100644
 --- a/apps/server/src/usage/UsageService.ts
 +++ b/apps/server/src/usage/UsageService.ts
 @@ -30,6 +30,8 @@ import * as FileSystem from "effect/FileSystem";
@@ -568,15 +622,15 @@ index eca390b77f5d23130ed43f8f1c637f6f6eaec515..c38ddc520a28d6e7eecd413696d23ae6
  import * as Schema from "effect/Schema";
  import * as Semaphore from "effect/Semaphore";
  import { HttpClient, HttpClientResponse } from "effect/http";
-@@ -78,6 +80,7 @@ import {
-   LEGACY_SCAN_CACHE_FILE_NAMES,
+@@ -81,6 +83,7 @@ import {
    makeScanCacheWriter,
    SCAN_CACHE_FILE_NAME,
+   scanCacheBase,
 +  isScanCacheTooLargeError,
    type CachedFile,
    type ScanCache,
  } from "./usageScanCache.ts";
-@@ -96,6 +99,7 @@ const MTIME_SLACK_MS = 36 * 60 * 60 * 1000;
+@@ -99,6 +102,7 @@ const MTIME_SLACK_MS = 36 * 60 * 60 * 1000;
  const MAX_HOURLY_WINDOW_MS = 24 * 60 * 60 * 1000;
  
  const STALE_TEMP_DIRECTORY_MS = 60 * 60 * 1000;
@@ -598,8 +652,8 @@ index eca390b77f5d23130ed43f8f1c637f6f6eaec515..c38ddc520a28d6e7eecd413696d23ae6
 +
  const ScanCacheJson = Schema.fromJsonString(Schema.Unknown);
  const decodeScanCacheFile = Schema.decodeUnknownEffect(ScanCacheJson);
- const encodeUsageRecordKey = Schema.encodeSync(ScanCacheJson);
-@@ -466,6 +478,10 @@ export const make = Effect.gen(function* () {
+ 
+@@ -502,6 +514,10 @@ export const make = Effect.gen(function* () {
      }
      return newest;
    };
@@ -610,10 +664,11 @@ index eca390b77f5d23130ed43f8f1c637f6f6eaec515..c38ddc520a28d6e7eecd413696d23ae6
    const isWithinDirectory = (filePath: string, dir: string) => {
      const relative = path.relative(dir, filePath);
      return relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
-@@ -921,19 +937,72 @@ export const make = Effect.gen(function* () {
-   });
+@@ -963,22 +979,78 @@ export const make = Effect.gen(function* () {
  
+   let base: ReturnType<typeof scanCacheBase> | undefined;
    let scanCacheLoaded = false;
+-  let unmergedLegacyPath: string | undefined;
 +
 +  const stopSavingScanCache = Effect.fn("UsageService.stopSavingScanCache")(function* (
 +    error: PlatformError.PlatformError,
@@ -632,17 +687,17 @@ index eca390b77f5d23130ed43f8f1c637f6f6eaec515..c38ddc520a28d6e7eecd413696d23ae6
 +  });
 +
 +  const setAsideScanCache = Effect.fn("UsageService.setAsideScanCache")(
-+    function* (reason: string) {
++    function* (filePath: string, reason: string) {
 +      const now = yield* Clock.currentTimeMillis;
 +      const nonce = (yield* Random.nextIntBetween(0, Number.MAX_SAFE_INTEGER)).toString(36);
 +      const asidePath = path.join(
 +        config.stateDir,
-+        `${path.basename(SCAN_CACHE_FILE_NAME, ".json")}.unreadable-${now}-${nonce}.json`,
++        `${path.basename(filePath, ".json")}.unreadable-${now}-${nonce}.json`,
 +      );
-+      yield* fileSystem.rename(scanCachePath, asidePath);
++      yield* fileSystem.rename(filePath, asidePath);
 +      yield* Effect.logWarning(
 +        "Usage scan cache could not be loaded; moved it aside and starting over",
-+        { path: scanCachePath, movedTo: asidePath, reason },
++        { path: filePath, movedTo: asidePath, reason },
 +      );
 +      return null;
 +    },
@@ -670,24 +725,104 @@ index eca390b77f5d23130ed43f8f1c637f6f6eaec515..c38ddc520a28d6e7eecd413696d23ae6
 +          }),
          );
 -      let document = yield* readDocument(scanCachePath);
-+      let document = yield* readDocument(scanCachePath, setAsideScanCache, stopSavingScanCache);
++      let document = yield* readDocument(
++        scanCachePath,
++        (reason) => setAsideScanCache(scanCachePath, reason),
++        stopSavingScanCache,
++      );
        const current = document !== null;
+       let legacyPath: string | undefined;
        for (const fileName of LEGACY_SCAN_CACHE_FILE_NAMES) {
          if (document !== null) break;
--        document = yield* readDocument(path.join(config.stateDir, fileName));
-+        const legacyPath = path.join(config.stateDir, fileName);
+-        legacyPath = path.join(config.stateDir, fileName);
+-        document = yield* readDocument(legacyPath);
++        const candidate = path.join(config.stateDir, fileName);
++        legacyPath = candidate;
 +        const skip = (reason: string) =>
 +          Effect.logWarning("Older usage scan cache could not be loaded; skipped it", {
-+            path: legacyPath,
++            path: candidate,
 +            reason,
 +          }).pipe(Effect.as(null));
-+        document = yield* readDocument(legacyPath, skip, (error) =>
++        document = yield* readDocument(candidate, skip, (error) =>
 +          skip(errnoCode(error) ?? error.reason._tag),
 +        );
          cacheDirty = document !== null;
        }
        if (document === null) {
-@@ -1125,13 +1194,10 @@ export const make = Effect.gen(function* () {
+@@ -990,7 +1062,11 @@ export const make = Effect.gen(function* () {
+       let complete = snapshot.complete;
+       if (current && snapshot.id !== undefined) {
+         if (complete) base = scanCacheBase(snapshot.id, decoded);
+-        const changes = yield* readDocument(changesPath);
++        const changes = yield* readDocument(
++          changesPath,
++          (reason) => setAsideScanCache(changesPath, reason),
++          stopSavingScanCache,
++        );
+         if (changes !== null) {
+           const patch = decodeSnapshot(changes);
+           if (patch.id === snapshot.id) {
+@@ -1001,13 +1077,20 @@ export const make = Effect.gen(function* () {
+         }
+       }
+       // An older version's changes file holds usage its snapshot lacks, deleted transcripts
+-      // included. One that could not be read stays on disk with its snapshot, and is merged on a
+-      // later start, after this version's cache was saved without it.
++      // included. Older cache files stay on disk, so one that could not be read is merged later.
+       let legacy = current ? undefined : snapshot;
+       for (const fileName of current ? LEGACY_SCAN_CACHE_FILE_NAMES_WITH_CHANGES : []) {
+-        legacyPath = path.join(config.stateDir, fileName);
+-        const saved = yield* readDocument(legacyPath);
++        const candidate = path.join(config.stateDir, fileName);
++        const skip = (reason: string) =>
++          Effect.logWarning("Older usage scan cache could not be loaded; skipped it", {
++            path: candidate,
++            reason,
++          }).pipe(Effect.as(null));
++        const saved = yield* readDocument(candidate, skip, (error) =>
++          skip(errnoCode(error) ?? error.reason._tag),
++        );
+         if (saved === null) continue;
++        legacyPath = candidate;
+         legacy = decodeSnapshot(saved);
+         // An older server sharing this directory may have saved usage this cache never held.
+         for (const [path, entry] of legacy.files) {
+@@ -1021,22 +1104,27 @@ export const make = Effect.gen(function* () {
+         const changes = yield* fileSystem.readFileString(`${legacyPath}.changes`).pipe(
+           Effect.flatMap((raw) => decodeScanCacheFile(raw)),
+           Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(null)),
+-          Effect.catchCause(() => Effect.succeed("unreadable" as const)),
++          Effect.catchCause(() => Effect.succeed(null)),
+         );
+-        if (changes === "unreadable") {
+-          unmergedLegacyPath = legacyPath;
+-        } else if (changes !== null) {
++        if (changes !== null) {
+           const patch = decodeSnapshot(changes);
+           if (patch.id === legacy.id) {
+             for (const [path, entry] of patch.files) {
+               // An entry scanned again since the legacy snapshot is newer than the changes file.
+               const loaded = decoded.get(path);
+-              if (loaded === undefined || loaded.mtimeMs === legacy.files.get(path)?.mtimeMs) {
+-                decoded.set(path, entry);
++              if (loaded !== undefined && loaded.mtimeMs !== legacy.files.get(path)?.mtimeMs) {
++                continue;
++              }
++              if (
++                loaded === undefined ||
++                loaded.mtimeMs !== entry.mtimeMs ||
++                loaded.size !== entry.size
++              ) {
++                cacheDirty = true;
+               }
++              decoded.set(path, entry);
+             }
+             if (!current) document = changes;
+-            cacheDirty = true;
+           }
+         }
+       }
+@@ -1205,16 +1293,10 @@ export const make = Effect.gen(function* () {
    // Serialize writes so concurrently finished window scans cannot overwrite newer snapshots.
    const persistLock = yield* Semaphore.make(1);
  
@@ -697,12 +832,15 @@ index eca390b77f5d23130ed43f8f1c637f6f6eaec515..c38ddc520a28d6e7eecd413696d23ae6
    let supersededFilesRemoved = false;
    const removeSupersededCacheFiles = Effect.gen(function* () {
 -    for (const fileName of LEGACY_SCAN_CACHE_FILE_NAMES) {
--      yield* fileSystem.remove(path.join(config.stateDir, fileName)).pipe(Effect.ignore);
+-      const legacyPath = path.join(config.stateDir, fileName);
+-      if (legacyPath === unmergedLegacyPath) continue;
+-      yield* fileSystem.remove(legacyPath).pipe(Effect.ignore);
+-      yield* fileSystem.remove(`${legacyPath}.changes`).pipe(Effect.ignore);
 -    }
-     const tempPrefixes = [SCAN_CACHE_FILE_NAME, ...LEGACY_SCAN_CACHE_FILE_NAMES].map(
-       (fileName) => `${fileName}.`,
-     );
-@@ -1153,7 +1219,7 @@ export const make = Effect.gen(function* () {
+     // Atomic writes share the state dir with settings saves; the idle threshold spares live ones.
+     const tempPrefixes = [
+       ATOMIC_WRITE_TEMP_PREFIX,
+@@ -1238,7 +1320,7 @@ export const make = Effect.gen(function* () {
  
    // Clear dirty before encoding to retain concurrent changes; restore it on failure for retry.
    const persistCaches = Effect.gen(function* () {
@@ -710,8 +848,8 @@ index eca390b77f5d23130ed43f8f1c637f6f6eaec515..c38ddc520a28d6e7eecd413696d23ae6
 +    if (cacheDirty && !scanCacheFrozen) {
        cacheDirty = false;
        const snapshotFileCacheVersion = fileCacheVersion;
-       yield* Effect.sync(() =>
-@@ -1175,9 +1241,15 @@ export const make = Effect.gen(function* () {
+       yield* Effect.gen(function* () {
+@@ -1262,9 +1344,15 @@ export const make = Effect.gen(function* () {
              return removeSupersededCacheFiles;
            }),
          ),
@@ -729,7 +867,7 @@ index eca390b77f5d23130ed43f8f1c637f6f6eaec515..c38ddc520a28d6e7eecd413696d23ae6
            }),
          ),
        );
-@@ -1908,69 +1980,75 @@ export const make = Effect.gen(function* () {
+@@ -2067,69 +2155,75 @@ export const make = Effect.gen(function* () {
        readonly preFiltered: boolean;
      }
  
@@ -862,7 +1000,7 @@ index eca390b77f5d23130ed43f8f1c637f6f6eaec515..c38ddc520a28d6e7eecd413696d23ae6
      // Usage two transcripts share counts in the first one, so saved files take the order an exact
      // scan reads them in: walked files in walk order, then the directory's deleted files.
      for (const { provider, dir, transcriptDirs, walked } of fromMemory ? [] : scannedDirs) {
-@@ -2106,6 +2184,7 @@ export const make = Effect.gen(function* () {
+@@ -2274,6 +2368,7 @@ export const make = Effect.gen(function* () {
  
      const allFiles: DirFileEntry[] = [];
      const activeCachedFiles = new Map<DirFileEntry, CachedFile>();
@@ -870,7 +1008,7 @@ index eca390b77f5d23130ed43f8f1c637f6f6eaec515..c38ddc520a28d6e7eecd413696d23ae6
      const seenCachedFiles = new Set<CachedFile>();
      const duplicateCachedFiles = new Set<CachedFile>();
      const externalCollisions = new Set<string>();
-@@ -2128,6 +2207,9 @@ export const make = Effect.gen(function* () {
+@@ -2296,6 +2391,9 @@ export const make = Effect.gen(function* () {
              : undefined;
          if (activeCached !== undefined) {
            activeCachedFiles.set(file, activeCached);
@@ -880,7 +1018,7 @@ index eca390b77f5d23130ed43f8f1c637f6f6eaec515..c38ddc520a28d6e7eecd413696d23ae6
            if (seenCachedFiles.has(activeCached)) duplicateCachedFiles.add(activeCached);
            else seenCachedFiles.add(activeCached);
          } else {
-@@ -2213,7 +2295,7 @@ export const make = Effect.gen(function* () {
+@@ -2383,7 +2481,7 @@ export const make = Effect.gen(function* () {
          const canUseRollup =
            isDaily &&
            cached !== undefined &&
@@ -889,7 +1027,7 @@ index eca390b77f5d23130ed43f8f1c637f6f6eaec515..c38ddc520a28d6e7eecd413696d23ae6
            !duplicateCachedFiles.has(cached) &&
            (externalCollisions.size === 0 ||
              !getFileMeta(cached).uniqueDedupeKeys.some((key) => externalCollisions.has(key))) &&
-@@ -2268,6 +2350,11 @@ export const make = Effect.gen(function* () {
+@@ -2438,6 +2536,11 @@ export const make = Effect.gen(function* () {
          scannedFiles += 1;
          const eventOccurrences = new Map<string, number>();
          for (const rawRecord of records) {
@@ -902,7 +1040,7 @@ index eca390b77f5d23130ed43f8f1c637f6f6eaec515..c38ddc520a28d6e7eecd413696d23ae6
            let usageRecord = record;
            if (
 diff --git a/apps/server/src/usage/usageScanCache.test.ts b/apps/server/src/usage/usageScanCache.test.ts
-index baed8344fe7cdc1ed0151af010df6301da10dbca..618310ca98826a03a5271325468be2b687e968ce 100644
+index 63a4b5da5ec1857e0d7eeb57d506a092ab719e5d..e70ece47c0b39d6ed33d40e6f1a8a996e368adef 100644
 --- a/apps/server/src/usage/usageScanCache.test.ts
 +++ b/apps/server/src/usage/usageScanCache.test.ts
 @@ -1,7 +1,15 @@
@@ -922,7 +1060,7 @@ index baed8344fe7cdc1ed0151af010df6301da10dbca..618310ca98826a03a5271325468be2b6
    makeScanCacheWriter,
    type CachedFile,
    type ScanCache,
-@@ -343,6 +351,32 @@ describe("scan cache round trip", () => {
+@@ -369,6 +377,32 @@ describe("scan cache round trip", () => {
      expect(document.sources).toEqual(sources);
    });
  
@@ -956,7 +1094,7 @@ index baed8344fe7cdc1ed0151af010df6301da10dbca..618310ca98826a03a5271325468be2b6
      expect(decodeScanCache(null, TEST_FORMAT_MAP).size).toBe(0);
      expect(decodeScanCache("nonsense", TEST_FORMAT_MAP).size).toBe(0);
 diff --git a/apps/server/src/usage/usageScanCache.ts b/apps/server/src/usage/usageScanCache.ts
-index 1e2eb44920a26db26c21d601d8eaf61f69c31758..a0f282927dadb26089d457250dbbebc66265800a 100644
+index 85cec459092a4523fdaf1084d9a10e7d559cd80a..f0a583c58c3866e5643cdf6d6d8056f08cd6c133 100644
 --- a/apps/server/src/usage/usageScanCache.ts
 +++ b/apps/server/src/usage/usageScanCache.ts
 @@ -1,3 +1,5 @@
@@ -972,9 +1110,9 @@ index 1e2eb44920a26db26c21d601d8eaf61f69c31758..a0f282927dadb26089d457250dbbebc6
 - * the newer one; older files are removed once it is saved.
 + * the newer one; older files are kept, since they may hold usage it never loaded.
   */
- export const SCAN_CACHE_FILE_NAME = "usage-scan-cache-v19.json";
- export const LEGACY_SCAN_CACHE_FILE_NAMES = [
-@@ -157,16 +159,38 @@ function serializeFile(entry: CachedFile, tables: InternTables): SerializedFile
+ export const SCAN_CACHE_FILE_NAME = "usage-scan-cache-v21.json";
+ /** Older versions that saved a `.changes` file next to their snapshot. */
+@@ -162,16 +164,38 @@ function serializeFile(entry: CachedFile, tables: InternTables): SerializedFile
    };
  }
  
@@ -1020,7 +1158,7 @@ index 1e2eb44920a26db26c21d601d8eaf61f69c31758..a0f282927dadb26089d457250dbbebc6
      }
      // Encoded after the files, which may have added to the intern tables.
      const tail = JSON.stringify({
-@@ -175,7 +199,7 @@ export function makeScanCacheWriter(): (
+@@ -181,7 +205,7 @@ export function makeScanCacheWriter(): (
        models: tables.models,
        sessions: tables.sessions,
      });
@@ -1030,10 +1168,10 @@ index 1e2eb44920a26db26c21d601d8eaf61f69c31758..a0f282927dadb26089d457250dbbebc6
    // Snapshot now: the encoding runs later, while the file is written.
    return (cache, extra) => encode([...cache], extra);
 diff --git a/apps/web/src/components/settings/KeybindingsSettings.logic.ts b/apps/web/src/components/settings/KeybindingsSettings.logic.ts
-index 1f390a465de62158bd8a6a8f77da19962005c946..c0d05e6a92ded1d47353b1aed02575574d1122bc 100644
+index fca13a045bcb48591aa5f564c455a67278b55836..64b184fd490ecfc256209ac9770f581c769891dc 100644
 --- a/apps/web/src/components/settings/KeybindingsSettings.logic.ts
 +++ b/apps/web/src/components/settings/KeybindingsSettings.logic.ts
-@@ -33,7 +33,9 @@ import { METRIC_OPTIONS, WINDOW_OPTIONS } from "../usage/usageShortcuts";
+@@ -35,7 +35,9 @@ import { METRIC_OPTIONS, WINDOW_OPTIONS } from "../usage/usageShortcuts";
  const usageCommandOrder = new Map<KeybindingCommand, number>(
    [
      "usage.open" as const,
@@ -1044,7 +1182,7 @@ index 1f390a465de62158bd8a6a8f77da19962005c946..c0d05e6a92ded1d47353b1aed0257557
    ].map((command, index) => [command, index]),
  );
  
-@@ -558,7 +560,9 @@ const COMMAND_LABELS: Partial<Record<KeybindingCommand, string>> = {
+@@ -632,7 +634,9 @@ const COMMAND_LABELS: Partial<Record<KeybindingCommand, string>> = {
  
  // Whole labels: search titles keep the encoded message, which cannot nest another one.
  const USAGE_COMMAND_LABELS: Record<
@@ -1056,18 +1194,18 @@ index 1f390a465de62158bd8a6a8f77da19962005c946..c0d05e6a92ded1d47353b1aed0257557
  > = {
    "usage.cost": msg("Usage: Cost"),
 diff --git a/apps/web/src/components/usage/UsagePage.tsx b/apps/web/src/components/usage/UsagePage.tsx
-index 385f24a2067f686746e10b7ebff2b7f984f8f9df..36ed55e7444b920785a9abc80b70cc1d1928b649 100644
+index d22b8897052efa477e89402ac3a2d6d3a1b85026..c4c62a193b617202f1c81ee4f7dd332b5063f286 100644
 --- a/apps/web/src/components/usage/UsagePage.tsx
 +++ b/apps/web/src/components/usage/UsagePage.tsx
-@@ -49,7 +49,6 @@ import { shortcutLabelForCommand } from "../../keybindings";
- import { useUsage, type EnvironmentUsageStatus } from "../../state/usage";
+@@ -50,7 +50,6 @@ import type { EnvironmentUsageStatus } from "@t3tools/client-runtime/state/usage
+ import { useUsage } from "../../state/usage";
  import { useAtomCommand } from "../../state/use-atom-command";
  import {
 -  enumerateDays,
    enumerateHourStarts,
    formatCount,
    formatDateTimeShort,
-@@ -57,7 +56,6 @@ import {
+@@ -58,7 +57,6 @@ import {
    formatPercent,
    formatTokens,
    formatUsd,
@@ -1075,7 +1213,7 @@ index 385f24a2067f686746e10b7ebff2b7f984f8f9df..36ed55e7444b920785a9abc80b70cc1d
  } from "@t3tools/shared/usageFormat";
  import { formatUsageContractMismatch, usageSourceMessages } from "@t3tools/shared/usageFormatCopy";
  import { Button, InlineButton } from "../ui/button";
-@@ -116,12 +114,20 @@ import {
+@@ -117,12 +115,20 @@ import {
    type UsagePagePreferences,
  } from "./usagePagePreferences";
  
@@ -1098,7 +1236,7 @@ index 385f24a2067f686746e10b7ebff2b7f984f8f9df..36ed55e7444b920785a9abc80b70cc1d
  }
  
  const providerLabel = (provider: UsageProviderKind) => PROVIDER_PRESENTATION[provider].label;
-@@ -193,6 +199,7 @@ export function UsagePage() {
+@@ -194,6 +200,7 @@ export function UsagePage() {
    const shortcutTitle = (
      option: (typeof METRIC_OPTIONS)[number] | (typeof WINDOW_OPTIONS)[number],
    ) => {
@@ -1106,7 +1244,7 @@ index 385f24a2067f686746e10b7ebff2b7f984f8f9df..36ed55e7444b920785a9abc80b70cc1d
      const shortcut = shortcutLabelForCommand(keybindings, option.command, {
        context: { usagePageOpen: true },
      });
-@@ -200,11 +207,7 @@ export function UsagePage() {
+@@ -201,11 +208,7 @@ export function UsagePage() {
    };
    const [windowSelection, setWindowSelection] = useState(() => ({
      days: preferences.windowDays,
@@ -1119,7 +1257,7 @@ index 385f24a2067f686746e10b7ebff2b7f984f8f9df..36ed55e7444b920785a9abc80b70cc1d
    }));
    const metric = preferences.metric;
    const showingLimits = metric === "limits";
-@@ -217,7 +220,6 @@ export function UsagePage() {
+@@ -218,7 +221,6 @@ export function UsagePage() {
      useState<ReadonlySet<EnvironmentId> | null>(null);
    const hiddenProviders = new Set(preferences.hiddenProviders);
    const { days: windowDays, window } = windowSelection;
@@ -1127,7 +1265,7 @@ index 385f24a2067f686746e10b7ebff2b7f984f8f9df..36ed55e7444b920785a9abc80b70cc1d
    const {
      merged: answeredUsage,
      environments,
-@@ -257,12 +259,11 @@ export function UsagePage() {
+@@ -258,12 +260,11 @@ export function UsagePage() {
      setPreferences(nextPreferences);
      saveUsagePagePreferences(nextPreferences);
    };
@@ -1142,7 +1280,7 @@ index 385f24a2067f686746e10b7ebff2b7f984f8f9df..36ed55e7444b920785a9abc80b70cc1d
      });
    };
    const selectMetric = (nextMetric: UsageMetric) => {
-@@ -337,7 +338,7 @@ export function UsagePage() {
+@@ -338,7 +339,7 @@ export function UsagePage() {
        });
        return;
      }
@@ -1151,7 +1289,7 @@ index 385f24a2067f686746e10b7ebff2b7f984f8f9df..36ed55e7444b920785a9abc80b70cc1d
      if (
        nextWindow.sinceDay !== window.sinceDay ||
        nextWindow.untilDay !== window.untilDay ||
-@@ -371,7 +372,7 @@ export function UsagePage() {
+@@ -372,7 +373,7 @@ export function UsagePage() {
      if (showingLimits && connectedLimitsEnvironments) autoRefreshLimits();
    }, [showingLimits, connectedLimitsEnvironments]);
  
@@ -1160,7 +1298,7 @@ index 385f24a2067f686746e10b7ebff2b7f984f8f9df..36ed55e7444b920785a9abc80b70cc1d
    const hours =
      shownWindow.sinceTime === undefined || shownWindow.untilTime === undefined
        ? []
-@@ -385,9 +386,11 @@ export function UsagePage() {
+@@ -386,9 +387,11 @@ export function UsagePage() {
      );
  
    const windowLabel =
@@ -1175,7 +1313,7 @@ index 385f24a2067f686746e10b7ebff2b7f984f8f9df..36ed55e7444b920785a9abc80b70cc1d
    const windowOptionLabel = WINDOW_OPTIONS.find((option) => option.days === windowDays)?.label;
    const metricOptionLabel = METRIC_OPTIONS.find((option) => option.value === metric)?.label;
    const topbarContent = (
-@@ -436,7 +439,8 @@ export function UsagePage() {
+@@ -437,7 +440,8 @@ export function UsagePage() {
              value={[String(windowDays)]}
              onValueChange={(next) => {
                const value = next[0];
@@ -1185,7 +1323,7 @@ index 385f24a2067f686746e10b7ebff2b7f984f8f9df..36ed55e7444b920785a9abc80b70cc1d
              }}
            >
              {WINDOW_OPTIONS.map((option) => (
-@@ -474,7 +478,13 @@ export function UsagePage() {
+@@ -475,7 +479,13 @@ export function UsagePage() {
        </div>
        <div className="ms-auto flex shrink-0 items-center justify-end gap-1 @4xl/usage-header:hidden">
          {showingLimits ? null : (
@@ -1379,7 +1517,7 @@ index 64a81e20a53e4c097382dcb3e75b948cf038f61c..0348b19cf5a64eedb542b361ea15c571
  export function resolveUsageShortcut(
    event: ShortcutEventLike & { target: EventTarget | null },
 diff --git a/docs/user/usage.md b/docs/user/usage.md
-index 000cf47bafb6f941e70a6f371476c4cba2dcb307..2e8619587ab937e14534ab949cd3474f5e0e4865 100644
+index fe5bd270ab0aadd7dbf318a46561143921d20520..dd79a891dc28f74f405830a208531ac64bf2442d 100644
 --- a/docs/user/usage.md
 +++ b/docs/user/usage.md
 @@ -3,14 +3,14 @@
@@ -1400,10 +1538,10 @@ index 000cf47bafb6f941e70a6f371476c4cba2dcb307..2e8619587ab937e14534ab949cd3474f
  - **Custom data directories**: Honors `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `GROK_HOME`, `PI_CODING_AGENT_DIR` / `PI_CODING_AGENT_SESSION_DIR`, `OPENCODE_DATA_DIR`, `ANTIGRAVITY_DATA_DIR`, and `XDG_DATA_HOME` (Muse). Use absolute or `~/` paths. Set `T3CODE_HOST_ID` to pin a container's host identity.
  - **Exclusions**: Codex and Claude Code 2.0.63+ text-generation runs (titles, commits, PR text, review guides) are not included.
 diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
-index f58b0cee4fc406c429aa1bd0d4fd2365622094d6..2585ced176a96aec05fa3842855a1cb0773b4c8d 100644
+index 90b81e8a8acad541d6ebdc65a0c4f4f609c29052..7eb12eb743e61c2dba680f29807f91b2b5960d59 100644
 --- a/packages/contracts/src/settings.ts
 +++ b/packages/contracts/src/settings.ts
-@@ -1727,7 +1727,7 @@ export const ServerSettings = Schema.Struct({
+@@ -1747,7 +1747,7 @@ export const ServerSettings = Schema.Struct({
    ),
  
    usageHistoryRetentionDays: UsageHistoryRetentionDays.pipe(

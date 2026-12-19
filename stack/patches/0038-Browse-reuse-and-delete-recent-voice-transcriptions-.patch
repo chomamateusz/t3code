@@ -63,6 +63,8 @@ Port to cbbafdc59cb: Preserve upstream catalog keys and formatting before adding
 Lint: Extract injected transcript persistence and event-only voice action handlers, preserving serialization, retry, history, cancellation and stale-release assertions.
 
 Port to ed917ee4b86d: Keep native file, haptic and ref access in production adapters while testing their pure boundaries.
+
+Port to 3419a689e7: the controller hands the finished transcript to history before upstream's waitForDraft pause, so a transcript is kept even when the draft is still settling. Web insertTranscript reads the speech language from getClientSettings() after upstream dropped clientSettings from the hook's latest snapshot, and upstream's second VoiceSettingsPanel speech-input mock gains insertTranscript. Mobile insertTranscript passes the selection with the draft text, as upstream's onChangeDraftMessage now takes it, and starts from the composer's live selection. The history store import sits next to upstream's message imports, and the web catalogs keep upstream's entries and layout and add only this commit's keys.
 ---
  .../features/issues/IssueCommentComposer.tsx  |  15 +-
  .../components/ScheduledTaskPromptField.tsx   |  16 ++-
@@ -71,7 +73,7 @@ Port to ed917ee4b86d: Keep native file, haptic and ref access in production adap
  .../voice-input/ComposerDictationControl.tsx  |  36 ++---
  .../voice-input/VoiceInputProvider.tsx        |   2 +
  .../VoiceTranscriptHistorySheet.tsx           | 130 ++++++++++++++++++
- .../voice-input/useVoiceInputController.ts    |  14 ++
+ .../voice-input/useVoiceInputController.ts    |  18 +++
  .../voice-input/voiceActionButtonHandlers.ts  |  35 +++++
  .../voiceTranscriptHistoryStore.logic.ts      |  76 ++++++++++
  .../voiceTranscriptHistoryStore.test.ts       | 103 ++++++++++++++
@@ -92,7 +94,7 @@ Port to ed917ee4b86d: Keep native file, haptic and ref access in production adap
  .../ComposerSpeechButton.browser.test.tsx     |  78 +++++++++++
  .../components/chat/ComposerSpeechButton.tsx  |  84 ++++++-----
  .../chat/VoiceTranscriptHistoryPopover.tsx    | 124 +++++++++++++++++
- .../VoiceSettingsPanel.browser.test.tsx       |   1 +
+ .../VoiceSettingsPanel.browser.test.tsx       |   2 +
  apps/web/src/i18n/translations/de.json        |   9 +-
  apps/web/src/i18n/translations/en.json        |   9 +-
  apps/web/src/i18n/translations/es.json        |   9 +-
@@ -110,11 +112,11 @@ Port to ed917ee4b86d: Keep native file, haptic and ref access in production adap
  .../voiceTranscriptHistoryStore.test.ts       | 114 +++++++++++++++
  .../src/speech/voiceTranscriptHistoryStore.ts | 102 ++++++++++++++
  .../src/voice-input/controller.test.ts        |  39 +++++-
- .../src/voice-input/controller.ts             |   9 ++
+ .../src/voice-input/controller.ts             |  11 +-
  .../src/voice-input/history.test.ts           |  87 ++++++++++++
  .../client-runtime/src/voice-input/history.ts |  70 ++++++++++
  .../client-runtime/src/voice-input/index.ts   |   9 ++
- 50 files changed, 1433 insertions(+), 75 deletions(-)
+ 50 files changed, 1439 insertions(+), 76 deletions(-)
  create mode 100644 apps/mobile/src/features/voice-input/ComposerDictationControl.test.tsx
  create mode 100644 apps/mobile/src/features/voice-input/VoiceTranscriptHistorySheet.tsx
  create mode 100644 apps/mobile/src/features/voice-input/voiceActionButtonHandlers.ts
@@ -129,12 +131,12 @@ Port to ed917ee4b86d: Keep native file, haptic and ref access in production adap
  create mode 100644 packages/client-runtime/src/voice-input/history.ts
 
 diff --git a/apps/mobile/src/features/issues/IssueCommentComposer.tsx b/apps/mobile/src/features/issues/IssueCommentComposer.tsx
-index 62dc9fe2267eb746030eea4f9fa37d798ece1a49..d836c60da276796e23ea9ef7175db3a1a716af2b 100644
+index df6afb9303c46027a5c3086b22698db9365229a8..fe7069be2ec68ea05e71236829af1054c77b21a4 100644
 --- a/apps/mobile/src/features/issues/IssueCommentComposer.tsx
 +++ b/apps/mobile/src/features/issues/IssueCommentComposer.tsx
 @@ -8,7 +8,7 @@ import {
  import type { EnvironmentId, IssueCommentAudience } from "@t3tools/contracts";
- import { useGT } from "gt-react-native";
+ import { useMessages, useGT } from "gt-react-native";
  import { useContext, useRef, useState } from "react";
 -import { Platform, View } from "react-native";
 +import { Keyboard, Platform, View } from "react-native";
@@ -149,7 +151,7 @@ index 62dc9fe2267eb746030eea4f9fa37d798ece1a49..d836c60da276796e23ea9ef7175db3a1
  import { resolveVoiceComposerPresentation } from "../voice-input/voiceInputPresentation";
  
  // The thread composer's editor starts after its attachment button; this keeps the same text inset.
-@@ -106,6 +107,11 @@ export function IssueCommentComposer(props: {
+@@ -107,6 +108,11 @@ export function IssueCommentComposer(props: {
      (voiceInput.state.phase === "recording" || voiceInput.state.phase === "transcribing");
    const firstLineHeight = Math.ceil(bodyText.lineHeight);
    const locked = posting || voiceInput.blocksSubmission;
@@ -161,7 +163,7 @@ index 62dc9fe2267eb746030eea4f9fa37d798ece1a49..d836c60da276796e23ea9ef7175db3a1
    const canSend = props.blocked === null && !locked && draft.trim().length > 0;
  
    const sending = useRef(false);
-@@ -210,6 +216,7 @@ export function IssueCommentComposer(props: {
+@@ -211,6 +217,7 @@ export function IssueCommentComposer(props: {
        onStart={voiceInput.start}
        onStop={voiceInput.stop}
        onCancel={voiceInput.cancel}
@@ -169,7 +171,7 @@ index 62dc9fe2267eb746030eea4f9fa37d798ece1a49..d836c60da276796e23ea9ef7175db3a1
      />
    );
    // Keep the editor mounted at opacity 0 under the bars so its draft, height, and focus stay intact.
-@@ -351,6 +358,12 @@ export function IssueCommentComposer(props: {
+@@ -352,6 +359,12 @@ export function IssueCommentComposer(props: {
            )}
          </ComposerSurface>
        </View>
@@ -236,10 +238,10 @@ index 66b4c1c709e0db6af868bed3c2e9768f0e4c4718..56b9cdd2fdcdd1b6e3e116a6a1ce0593
    );
  }
 diff --git a/apps/mobile/src/features/threads/ThreadComposer.tsx b/apps/mobile/src/features/threads/ThreadComposer.tsx
-index 610adfbd752bb89f8ea02bfaacd0dc0a44111077..154c3dcf6ddac97d5c1fac0fc3c279b9e27ddb88 100644
+index f7123415d52449ef3514c11fb9f2130dfa38e2b7..28ccfb2fda532bcc31834bfd56e25f52887e0ab6 100644
 --- a/apps/mobile/src/features/threads/ThreadComposer.tsx
 +++ b/apps/mobile/src/features/threads/ThreadComposer.tsx
-@@ -133,6 +133,7 @@ import { rawAudioChoiceAtom } from "../voice-input/VoiceInputProvider";
+@@ -151,6 +151,7 @@ import { rawAudioChoiceAtom } from "../voice-input/VoiceInputProvider";
  import { useVoiceInputController } from "../voice-input/useVoiceInputController";
  import { attachVoiceRecording } from "../voice-input/rawAudio";
  import { hasEnvironmentVoiceCapture } from "../voice-input/voiceDestination";
@@ -247,9 +249,9 @@ index 610adfbd752bb89f8ea02bfaacd0dc0a44111077..154c3dcf6ddac97d5c1fac0fc3c279b9
  import { resolveVoiceComposerPresentation } from "../voice-input/voiceInputPresentation";
  import type { ExistingThreadSettingsRouteParams } from "./ThreadSettingsSheet";
  import { perfProbe } from "../development/perf-probe-hooks";
-@@ -536,6 +537,11 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
-     );
+@@ -577,6 +578,11 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
    };
+   const isEditorLocked = composerLocked || voiceInput.freezesEditor;
    const isSubmissionLocked = composerLocked || voiceInput.blocksSubmission;
 +  const [voiceHistoryOpen, setVoiceHistoryOpen] = useState(false);
 +  const openVoiceHistory = () => {
@@ -259,7 +261,7 @@ index 610adfbd752bb89f8ea02bfaacd0dc0a44111077..154c3dcf6ddac97d5c1fac0fc3c279b9
    const voicePresentation = resolveVoiceComposerPresentation(
      voiceInput.state,
      messages,
-@@ -1240,6 +1246,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
+@@ -1295,6 +1301,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                    onStart={startVoiceInput}
                    onStop={voiceInput.stop}
                    onCancel={voiceInput.cancel}
@@ -267,7 +269,7 @@ index 610adfbd752bb89f8ea02bfaacd0dc0a44111077..154c3dcf6ddac97d5c1fac0fc3c279b9
                  />
                  {showStopAction && !dictationOwnsSend ? (
                    <ComposerActionButton
-@@ -1281,6 +1288,12 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
+@@ -1336,6 +1343,12 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
  
        <VideoPreviewModal source={previewVideo} onRequestClose={closePreview} />
        <FilePreviewModal source={previewFile} onRequestClose={closePreview} />
@@ -360,7 +362,7 @@ index 0000000000000000000000000000000000000000..133b5cd7f29e6cffe493fa3076523ac9
 +  expect(started).toBe(1);
 +});
 diff --git a/apps/mobile/src/features/voice-input/ComposerDictationControl.tsx b/apps/mobile/src/features/voice-input/ComposerDictationControl.tsx
-index d23033e0e194fb6927d73ea3a750684f7c2f3959..f51fb9e98e529bd7b234d81644a029ad139c1141 100644
+index 0466e4747d0bb968a9e6ef2c923760f91e421afb..71c00d4f0fbd6026d39fe25982c71c1b79fe2850 100644
 --- a/apps/mobile/src/features/voice-input/ComposerDictationControl.tsx
 +++ b/apps/mobile/src/features/voice-input/ComposerDictationControl.tsx
 @@ -1,6 +1,8 @@
@@ -372,7 +374,7 @@ index d23033e0e194fb6927d73ea3a750684f7c2f3959..f51fb9e98e529bd7b234d81644a029ad
  import { useGT } from "gt-react-native";
  import { memo, use, useEffect, useRef, useState } from "react";
  import {
-@@ -168,12 +170,23 @@ function VoiceActionButton(props: {
+@@ -167,12 +169,23 @@ function VoiceActionButton(props: {
    readonly loading?: boolean;
    readonly onPress: () => void;
    readonly onCancel?: (() => void) | undefined;
@@ -397,7 +399,7 @@ index d23033e0e194fb6927d73ea3a750684f7c2f3959..f51fb9e98e529bd7b234d81644a029ad
  
    return (
      <Pressable
-@@ -184,23 +197,12 @@ function VoiceActionButton(props: {
+@@ -183,23 +196,12 @@ function VoiceActionButton(props: {
          "size-[44px] shrink-0 items-center justify-center",
          !props.disabled && "active:opacity-70",
        )}
@@ -425,7 +427,7 @@ index d23033e0e194fb6927d73ea3a750684f7c2f3959..f51fb9e98e529bd7b234d81644a029ad
        style={{ opacity: props.disabled && !props.loading ? 0.4 : 1 }}
      >
        {props.loading ? (
-@@ -289,6 +291,7 @@ export function ComposerDictationButton(props: {
+@@ -288,6 +290,7 @@ export function ComposerDictationButton(props: {
    readonly onStart: () => void;
    readonly onStop: () => void;
    readonly onCancel: () => void;
@@ -433,7 +435,7 @@ index d23033e0e194fb6927d73ea3a750684f7c2f3959..f51fb9e98e529bd7b234d81644a029ad
  }) {
    const gt = useGT();
    const navigation = useNavigation();
-@@ -329,6 +332,7 @@ export function ComposerDictationButton(props: {
+@@ -328,6 +331,7 @@ export function ComposerDictationButton(props: {
        icon={recording ? "stop.fill" : "mic"}
        loading={busy}
        onCancel={busy || recording ? props.onCancel : undefined}
@@ -442,18 +444,18 @@ index d23033e0e194fb6927d73ea3a750684f7c2f3959..f51fb9e98e529bd7b234d81644a029ad
          recording
            ? props.onStop
 diff --git a/apps/mobile/src/features/voice-input/VoiceInputProvider.tsx b/apps/mobile/src/features/voice-input/VoiceInputProvider.tsx
-index eeb31c9b089cf17797f8a3f94e68a1451c98578c..a9d103677f343403216e0382ae27c040786208a2 100644
+index 139e9ba4eadf21bcd303c3c5ce8c88ac1835b597..ed692474700535f164735a4aef38ebeaf6bc748c 100644
 --- a/apps/mobile/src/features/voice-input/VoiceInputProvider.tsx
 +++ b/apps/mobile/src/features/voice-input/VoiceInputProvider.tsx
-@@ -34,6 +34,7 @@ import {
+@@ -36,6 +36,7 @@ import {
    voiceSpeechStatusAtom,
  } from "./voiceDestination";
  import { subscribeAppActive } from "../../lib/appState";
 +import { recordVoiceTranscript } from "./voiceTranscriptHistoryStore";
  import { makePermissionStatusAtom } from "../../lib/permissionStatusAtom";
+ import { whenLaunchSettled } from "../../lib/launchSettled";
  import {
-   acquireAudioSession,
-@@ -208,6 +209,7 @@ export const voiceInputAtom = Atom.make((get) => {
+@@ -217,6 +218,7 @@ export const voiceInputAtom = Atom.make((get) => {
      },
      publishAudioLevels: (levels) => audioLevels.set(levels),
      keepAwake: () => keepScreenAwake(`voice-input:${++keepAwakeSequence}`),
@@ -598,7 +600,7 @@ index 0000000000000000000000000000000000000000..80eefcc9657132b9cddae3e787c02e4e
 +  );
 +}
 diff --git a/apps/mobile/src/features/voice-input/useVoiceInputController.ts b/apps/mobile/src/features/voice-input/useVoiceInputController.ts
-index f97cd1ee7be36f7918120e1fc2d0f9bb3b6630b3..93674d4b5de9a8957845f0672a6116cb998997ad 100644
+index a54b46d40d7c8f4e95a8b71fc713adcef84e2173..22f451d8237b4e18dad6eeec8a8c517e0548bbf7 100644
 --- a/apps/mobile/src/features/voice-input/useVoiceInputController.ts
 +++ b/apps/mobile/src/features/voice-input/useVoiceInputController.ts
 @@ -2,6 +2,7 @@ import { StackActions, useFocusEffect, useRoute } from "@react-navigation/native
@@ -609,7 +611,7 @@ index f97cd1ee7be36f7918120e1fc2d0f9bb3b6630b3..93674d4b5de9a8957845f0672a6116cb
    voiceInputBlocksSubmission,
    type VoiceInputState,
  } from "@t3tools/client-runtime/voice-input";
-@@ -134,6 +135,18 @@ export function useVoiceInputController(input: {
+@@ -142,6 +143,22 @@ export function useVoiceInputController(input: {
        }
      }, [micVisible, prewarmConnection]),
    );
@@ -617,19 +619,23 @@ index f97cd1ee7be36f7918120e1fc2d0f9bb3b6630b3..93674d4b5de9a8957845f0672a6116cb
 +    const current = latestInput.current;
 +    const text = current.readDraftMessage();
 +    if (!current.ownerKey || current.disabled || isBusy || text === null) return false;
-+    const draft = { ownerKey: current.ownerKey, text, selection: current.selection };
++    const draft = {
++      ownerKey: current.ownerKey,
++      text,
++      selection: current.readSelection?.() ?? current.selection,
++    };
 +    // The history does not keep each transcript's language, so spacing follows script detection.
 +    const result = resolveTranscriptCommit(draft, draft, transcript, "auto");
 +    if (result.kind !== "commit") return false;
-+    current.onChangeDraftMessage(result.text);
++    current.onChangeDraftMessage(result.text, result.selection);
 +    current.onChangeSelection(result.selection);
 +    return true;
 +  };
    return {
+     dictationEdit: session.dictationEditFor(input.ownerKey),
      isAvailable,
-     state,
-@@ -145,6 +158,7 @@ export function useVoiceInputController(input: {
-     freezesEditor: isBusy,
+@@ -158,6 +175,7 @@ export function useVoiceInputController(input: {
+       session.getSnapshot().pendingSendOwnerKey !== input.ownerKey,
      blocksSubmission: isBusy,
      start,
 +    insertTranscript,
@@ -922,10 +928,10 @@ index 0000000000000000000000000000000000000000..b998619b63f8984d8f6822059c072ce4
 +  return useAtomValue(voiceTranscriptHistoryAtom);
 +}
 diff --git a/apps/mobile/src/i18n/translations/de.json b/apps/mobile/src/i18n/translations/de.json
-index 2854ba016e10565e3c6a16a93cb20ef3cc131221..dea0b63a4ca113be5c6dec64ff11e468220f482b 100644
+index 144ab3826c3e220fd41213683e11796cad5b4842..5e840e666d68a7e912e5ebb7cdfc4d480850fd5a 100644
 --- a/apps/mobile/src/i18n/translations/de.json
 +++ b/apps/mobile/src/i18n/translations/de.json
-@@ -14375,5 +14375,13 @@
+@@ -14699,5 +14699,13 @@
    "c4070deaeea6cf49": ["Widget-Kachel: ", ["slot"]],
    "e082466cc5345dcf": "Keine Treffer",
    "414e3f6e0e5b0df9": "Leer",
@@ -941,10 +947,10 @@ index 2854ba016e10565e3c6a16a93cb20ef3cc131221..dea0b63a4ca113be5c6dec64ff11e468
 +  "6defef08ae497c25": "Noch keine Transkriptionen. Jedes Diktat wird hier gespeichert, auch wenn es nicht in die Nachricht übernommen werden konnte."
  }
 diff --git a/apps/mobile/src/i18n/translations/en.json b/apps/mobile/src/i18n/translations/en.json
-index cc7b01e49b76f6e2b4b7cd9e9b03f1657e6c6562..a1e3fa62ab3f6609095c075fe3b0ca880911b7d9 100644
+index 2070df8ae847eacdffb546b77b15399f0a21768c..4e63d2fa839c863a5ce86efddd136cfe5f11fd57 100644
 --- a/apps/mobile/src/i18n/translations/en.json
 +++ b/apps/mobile/src/i18n/translations/en.json
-@@ -14105,5 +14105,13 @@
+@@ -14425,5 +14425,13 @@
    "c4070deaeea6cf49": ["Widget tile: ", ["slot"]],
    "e082466cc5345dcf": "No matches",
    "414e3f6e0e5b0df9": "Empty",
@@ -960,10 +966,10 @@ index cc7b01e49b76f6e2b4b7cd9e9b03f1657e6c6562..a1e3fa62ab3f6609095c075fe3b0ca88
 +  "6defef08ae497c25": "No recent transcriptions yet. Each dictation is saved here, even one the message could not take."
  }
 diff --git a/apps/mobile/src/i18n/translations/es.json b/apps/mobile/src/i18n/translations/es.json
-index 8c590f7848dd7c215bad483983ece83455a3bb92..b5d29c0b597ceedd99a4b98699af52f56d979db1 100644
+index 5286cc543771bc28f446314403a814a905986193..06b07414c8ce78addeaef013334cac6ccdd2f9a0 100644
 --- a/apps/mobile/src/i18n/translations/es.json
 +++ b/apps/mobile/src/i18n/translations/es.json
-@@ -14338,5 +14338,13 @@
+@@ -14662,5 +14662,13 @@
    "c4070deaeea6cf49": ["Mosaico del widget: ", ["slot"]],
    "e082466cc5345dcf": "Sin coincidencias",
    "414e3f6e0e5b0df9": "Vacío",
@@ -979,10 +985,10 @@ index 8c590f7848dd7c215bad483983ece83455a3bb92..b5d29c0b597ceedd99a4b98699af52f5
 +  "6defef08ae497c25": "Aún no hay transcripciones recientes. Cada dictado se guarda aquí, incluso si no se pudo añadir al mensaje."
  }
 diff --git a/apps/mobile/src/i18n/translations/fr.json b/apps/mobile/src/i18n/translations/fr.json
-index a89e29fc027f16c3230bd2d03b85a4d6f9fa4a38..789cb2342d411eab5a49eec43d81bbdf4b927172 100644
+index c686d6a22ff9433fc645989d2eded3d28b895e6f..cda13b9329ecbe3d368ba6374c1146b0be42c5ad 100644
 --- a/apps/mobile/src/i18n/translations/fr.json
 +++ b/apps/mobile/src/i18n/translations/fr.json
-@@ -14383,5 +14383,13 @@
+@@ -14707,5 +14707,13 @@
    "c4070deaeea6cf49": ["Tuile du widget : ", ["slot"]],
    "e082466cc5345dcf": "Aucun résultat",
    "414e3f6e0e5b0df9": "Vide",
@@ -998,10 +1004,10 @@ index a89e29fc027f16c3230bd2d03b85a4d6f9fa4a38..789cb2342d411eab5a49eec43d81bbdf
 +  "6defef08ae497c25": "Aucune transcription récente pour le moment. Chaque dictée est enregistrée ici, même celle que le message n’a pas pu recevoir."
  }
 diff --git a/apps/mobile/src/i18n/translations/ja.json b/apps/mobile/src/i18n/translations/ja.json
-index 1fd6bc2858ead0a280ce749f429eff74a56df36c..5309f7f78db02ec843875e971a6b001d62022ca0 100644
+index f934e43885149e46132d18f0bdec98a074997b0e..607a502d8064f82bde618cdf62575e8a8ae5058b 100644
 --- a/apps/mobile/src/i18n/translations/ja.json
 +++ b/apps/mobile/src/i18n/translations/ja.json
-@@ -13558,5 +13558,13 @@
+@@ -13885,5 +13885,13 @@
    "c4070deaeea6cf49": ["ウィジェットのタイル：", ["slot"]],
    "e082466cc5345dcf": "一致する項目はありません",
    "414e3f6e0e5b0df9": "空",
@@ -1017,10 +1023,10 @@ index 1fd6bc2858ead0a280ce749f429eff74a56df36c..5309f7f78db02ec843875e971a6b001d
 +  "6defef08ae497c25": "最近の文字起こしはまだありません。メッセージに入れられなかったものも含め、すべての音声入力がここに保存されます。"
  }
 diff --git a/apps/mobile/src/i18n/translations/ko.json b/apps/mobile/src/i18n/translations/ko.json
-index 9bf5c0b619e7dd88ef7fbd85196333615b951aac..5ecbdcefa312a1e5178c5594fc11b9cf2947e6b4 100644
+index 4b1648d82c8ceaded03aad0b3fea523e59bfbda7..f2cf4da35f1daf7c8f40fca8fcc4d3d617400efe 100644
 --- a/apps/mobile/src/i18n/translations/ko.json
 +++ b/apps/mobile/src/i18n/translations/ko.json
-@@ -13479,5 +13479,13 @@
+@@ -13802,5 +13802,13 @@
    "c4070deaeea6cf49": ["위젯 타일: ", ["slot"]],
    "e082466cc5345dcf": "일치하는 항목 없음",
    "414e3f6e0e5b0df9": "비어 있음",
@@ -1036,10 +1042,10 @@ index 9bf5c0b619e7dd88ef7fbd85196333615b951aac..5ecbdcefa312a1e5178c5594fc11b9cf
 +  "6defef08ae497c25": "아직 최근 받아쓰기가 없습니다. 메시지에 넣지 못한 받아쓰기도 모두 여기에 저장됩니다."
  }
 diff --git a/apps/mobile/src/i18n/translations/pl.json b/apps/mobile/src/i18n/translations/pl.json
-index 6379a711be5c1c9125b325386989222004abbe4d..0b7afc12f56c4c8461f44ee1bacc36d332f4f99e 100644
+index 3eaaa08fd84e41b4e47ecfe6dfa77cb2eb637088..f9bd585886393b7f11c3ab8d80368736325a3aa2 100644
 --- a/apps/mobile/src/i18n/translations/pl.json
 +++ b/apps/mobile/src/i18n/translations/pl.json
-@@ -15453,5 +15453,13 @@
+@@ -15790,5 +15790,13 @@
    "c4070deaeea6cf49": ["Kafelek widżetu: ", ["slot"]],
    "e082466cc5345dcf": "Brak wyników",
    "414e3f6e0e5b0df9": "Puste",
@@ -1055,10 +1061,10 @@ index 6379a711be5c1c9125b325386989222004abbe4d..0b7afc12f56c4c8461f44ee1bacc36d3
 +  "6defef08ae497c25": "Brak ostatnich transkrypcji. Każde dyktowanie trafia tutaj, także to, którego nie udało się wstawić do wiadomości."
  }
 diff --git a/apps/mobile/src/i18n/translations/pt-BR.json b/apps/mobile/src/i18n/translations/pt-BR.json
-index e26f826c7e6a4d3afb80baf7ea8c48a72585383b..d475eab3a4f633b8963aac54e560e307663de891 100644
+index 09e4e72456b7c51f0b2cc26057df17a040d24f82..9c58b7b54523c7fe32720d396b8a64e0366863f9 100644
 --- a/apps/mobile/src/i18n/translations/pt-BR.json
 +++ b/apps/mobile/src/i18n/translations/pt-BR.json
-@@ -14322,5 +14322,13 @@
+@@ -14646,5 +14646,13 @@
    "c4070deaeea6cf49": ["Bloco do widget: ", ["slot"]],
    "e082466cc5345dcf": "Nenhum resultado",
    "414e3f6e0e5b0df9": "Vazio",
@@ -1074,10 +1080,10 @@ index e26f826c7e6a4d3afb80baf7ea8c48a72585383b..d475eab3a4f633b8963aac54e560e307
 +  "6defef08ae497c25": "Ainda não há transcrições recentes. Cada ditado é salvo aqui, mesmo aquele que não pôde entrar na mensagem."
  }
 diff --git a/apps/mobile/src/i18n/translations/ru.json b/apps/mobile/src/i18n/translations/ru.json
-index 1b31b521e9c5de63f823d3debd012f44038ca4e8..86b83bdee2f6d86780df8e53325d4ba90e132cc5 100644
+index fded8cc9af06e057e990e3e6bd739db79cb2b2b6..3263583f3fff5fb6c07956d5d68e1af6159236b0 100644
 --- a/apps/mobile/src/i18n/translations/ru.json
 +++ b/apps/mobile/src/i18n/translations/ru.json
-@@ -15210,5 +15210,13 @@
+@@ -15547,5 +15547,13 @@
    "c4070deaeea6cf49": ["Плитка виджета: ", ["slot"]],
    "e082466cc5345dcf": "Ничего не найдено",
    "414e3f6e0e5b0df9": "Пусто",
@@ -1093,10 +1099,10 @@ index 1b31b521e9c5de63f823d3debd012f44038ca4e8..86b83bdee2f6d86780df8e53325d4ba9
 +  "6defef08ae497c25": "Недавних расшифровок пока нет. Каждая диктовка сохраняется здесь, даже если её не удалось вставить в сообщение."
  }
 diff --git a/apps/mobile/src/i18n/translations/sv.json b/apps/mobile/src/i18n/translations/sv.json
-index 826868ebfb7fb45e2ff05ecb2505c7632c56ebd8..f8bb52079ed395294067fc27c1f6dfd11c836709 100644
+index c85c8a231f6fbd5abf0ae1d4a84cb67ca8d82da2..242f59c6e586edf234b38a2729ec327a1e710b3c 100644
 --- a/apps/mobile/src/i18n/translations/sv.json
 +++ b/apps/mobile/src/i18n/translations/sv.json
-@@ -14195,5 +14195,13 @@
+@@ -14511,5 +14511,13 @@
    "c4070deaeea6cf49": ["Widgetruta: ", ["slot"]],
    "e082466cc5345dcf": "Inga träffar",
    "414e3f6e0e5b0df9": "Tom",
@@ -1112,10 +1118,10 @@ index 826868ebfb7fb45e2ff05ecb2505c7632c56ebd8..f8bb52079ed395294067fc27c1f6dfd1
 +  "6defef08ae497c25": "Inga transkriptioner än. Varje diktering sparas här, även en som inte kunde läggas in i meddelandet."
  }
 diff --git a/apps/mobile/src/i18n/translations/zh.json b/apps/mobile/src/i18n/translations/zh.json
-index 88a98ffede6f977a89ebd706f421c13a92bd8a42..46ad335acde7818067db9049c493aa47ce322e26 100644
+index 76a36e457db51ca0d0f7a424f7c5f083a79cf5c5..785e4182584fcbed23152d321c9db0440ea67342 100644
 --- a/apps/mobile/src/i18n/translations/zh.json
 +++ b/apps/mobile/src/i18n/translations/zh.json
-@@ -13162,5 +13162,13 @@
+@@ -13477,5 +13477,13 @@
    "c4070deaeea6cf49": ["小组件磁贴：", ["slot"]],
    "e082466cc5345dcf": "无匹配项",
    "414e3f6e0e5b0df9": "空",
@@ -1131,7 +1137,7 @@ index 88a98ffede6f977a89ebd706f421c13a92bd8a42..46ad335acde7818067db9049c493aa47
 +  "6defef08ae497c25": "还没有最近的转写。每次听写都会保存在这里，即使未能放入消息中。"
  }
 diff --git a/apps/mobile/vite.config.ts b/apps/mobile/vite.config.ts
-index 9ddc21942d6a741f409ba3b8ace642813d07e68a..b1ecb697ae71d4564faf3a39b391e20717ef5672 100644
+index 185bb2dd439db78fd112d658f66f07295e0f841d..f6212ef9a1a3cb4379c3d90fee8914fb0cd8ecf4 100644
 --- a/apps/mobile/vite.config.ts
 +++ b/apps/mobile/vite.config.ts
 @@ -59,6 +59,7 @@ const reactTests = [
@@ -1143,10 +1149,10 @@ index 9ddc21942d6a741f409ba3b8ace642813d07e68a..b1ecb697ae71d4564faf3a39b391e207
  
  const sourceRoot = `${normalizePath(NodeURL.fileURLToPath(new URL("./src", import.meta.url)))}/`;
 diff --git a/apps/web/src/components/chat/ChatComposer.tsx b/apps/web/src/components/chat/ChatComposer.tsx
-index ea0d626c96f2efae81d038ab0ea8c5192773531c..500eadd5ec1e017664fae2a031f8d22f714ddc1c 100644
+index 834b54424b92b42b422f9f19e339f9e52581e534..244eab202682f492e717471a12d29720567b4d15 100644
 --- a/apps/web/src/components/chat/ChatComposer.tsx
 +++ b/apps/web/src/components/chat/ChatComposer.tsx
-@@ -2464,6 +2464,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
+@@ -2525,6 +2525,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
              rawAudio={speechInput.rawAudio}
              disabled={dictationDisabled || speechInput.busyElsewhere}
              onStart={() => void speechInput.start()}
@@ -1239,24 +1245,24 @@ index 0000000000000000000000000000000000000000..a416c7074037047ad0cf36c905f909a5
 +  await expect.element(history).not.toBeInTheDocument();
 +});
 diff --git a/apps/web/src/components/chat/ComposerSpeechButton.tsx b/apps/web/src/components/chat/ComposerSpeechButton.tsx
-index 43f3987ba63956c18f265ad6a68b442b956ba91b..22526bf9f9f2205804f23a638c3fadccad333ce1 100644
+index 818c91296eb89e369b2dc7bce1602504a3538248..498f2256e8767e62261c520713836545d5833008 100644
 --- a/apps/web/src/components/chat/ComposerSpeechButton.tsx
 +++ b/apps/web/src/components/chat/ComposerSpeechButton.tsx
 @@ -2,11 +2,12 @@ import type { VoiceInputState } from "@t3tools/client-runtime/voice-input";
  import { speechModelDownloadPercent } from "@t3tools/shared/speech";
- import { msg, useGT, useMessages } from "gt-react";
+ import { mSource, msg, useGT, useMessages } from "gt-react";
  import { MicIcon, XIcon } from "lucide-react";
 -import { useEffect, useEffectEvent, type PointerEvent } from "react";
 +import { useEffect, useEffectEvent, useRef, useState, type PointerEvent } from "react";
  
  import { VoiceInputErrorPill } from "./VoiceInputErrorPill";
  import { VoiceLevelLine } from "./VoiceLevelLine";
- import { VoiceInputPill } from "./VoiceInputPill";
+ import { VOICE_LEVEL_PILL_METER, VOICE_LEVEL_PILL_SURFACE, VoiceInputPill } from "./VoiceInputPill";
 +import { VoiceTranscriptHistoryPopover } from "./VoiceTranscriptHistoryPopover";
- import { m, type MessageResolver } from "~/i18n/messages";
+ import type { MessageResolver } from "~/i18n/messages";
  import { cn } from "~/lib/utils";
  import { useVoiceTranscriptionDestination } from "~/speech/useEnvironmentSpeechInput";
-@@ -91,7 +92,8 @@ type SpeechControlsProps = {
+@@ -92,7 +93,8 @@ type SpeechControlsProps = {
    /** A first-use model download in progress: the mic waits as a spinner until it ends. */
    download?: DownloadProgress | undefined;
    onStart(): void;
@@ -1266,7 +1272,7 @@ index 43f3987ba63956c18f265ad6a68b442b956ba91b..22526bf9f9f2205804f23a638c3fadcc
    /** Called when the pointer or focus reaches the idle mic, so the model loads before a press. */
    onPrewarm?: (() => void) | undefined;
  };
-@@ -100,10 +102,13 @@ type SpeechControlsProps = {
+@@ -101,10 +103,13 @@ type SpeechControlsProps = {
   * The one dictation control: a mic that becomes Stop while it records and a spinner while
   * dictation starts or the transcript is on its way. It never moves or grows.
   */
@@ -1281,7 +1287,7 @@ index 43f3987ba63956c18f265ad6a68b442b956ba91b..22526bf9f9f2205804f23a638c3fadcc
    if (phase === "error" && !props.floatingStatus) return null;
    const download = props.rawAudio ? null : (props.download ?? null);
    const recording = phase === "recording";
-@@ -129,40 +134,53 @@ function ComposerSpeechButton(props: SpeechControlsProps) {
+@@ -130,40 +135,53 @@ function ComposerSpeechButton(props: SpeechControlsProps) {
            ).status ?? "");
    const showsShortcut = (idle || recording) && props.shortcutLabel;
    const onClick = () => {
@@ -1496,10 +1502,10 @@ index 0000000000000000000000000000000000000000..e5b941504c146049d3183f7107d2bec5
 +  );
 +}
 diff --git a/apps/web/src/components/settings/VoiceSettingsPanel.browser.test.tsx b/apps/web/src/components/settings/VoiceSettingsPanel.browser.test.tsx
-index 5e0dbc53a61a1418683cd7604274e058dfd38bbe..990c56597ee778a910b90350146f22c3082c7377 100644
+index 49d9c38dcb6e40ef72dc40b3c78877febf470c41..ac5df5308e2565f25b27a82f2d1a10d767d68b18 100644
 --- a/apps/web/src/components/settings/VoiceSettingsPanel.browser.test.tsx
 +++ b/apps/web/src/components/settings/VoiceSettingsPanel.browser.test.tsx
-@@ -341,6 +341,7 @@ it("tests the selected model after download and preserves its transcript across
+@@ -336,6 +336,7 @@ it("tests the selected model after download and preserves its transcript across
            bindRecording: () => ({ stop: async () => {}, cancel: () => {} }),
            cancel: () => {},
            skipPostProcessing: () => {},
@@ -1507,16 +1513,24 @@ index 5e0dbc53a61a1418683cd7604274e058dfd38bbe..990c56597ee778a910b90350146f22c3
          }),
          async () => {
            await using screen = await render(
+@@ -498,6 +499,7 @@ it("treats a silent model test as a quiet note, not an error to retry", async ()
+             bindRecording: () => ({ stop: async () => {}, cancel: () => {} }),
+             cancel: () => setState(idle),
+             skipPostProcessing: () => {},
++            insertTranscript: () => false,
+           };
+         },
+         async () => {
 diff --git a/apps/web/src/i18n/translations/de.json b/apps/web/src/i18n/translations/de.json
-index 73b01f85d7f5cf3a9fbd9cabd41d31b3f4e2219d..2c8d6e75c21e980e642ed113c8de7df9627eaa83 100644
+index a03d069f70ca314c558da2e89fc572aa70a2cf80..3ef8ac9c8d76a40c6d7103abc16a53a81ecc2a38 100644
 --- a/apps/web/src/i18n/translations/de.json
 +++ b/apps/web/src/i18n/translations/de.json
-@@ -23562,5 +23562,12 @@
-   "1b8cfc667adcf52e": "Threads bei deiner letzten Nachricht öffnen auf Standard zurücksetzen",
-   "e49e4b1059a2797c": "scrollen position anker springen unten ende letzte nachricht antwort anfang lesen",
-   "f2e105ed82b1ed6f": "Übersprungene Einträge werden geladen…",
--  "6b499328e2821246": "Übersprungene Einträge laden"
-+  "6b499328e2821246": "Übersprungene Einträge laden",
+@@ -23826,5 +23826,12 @@
+   "1c62629150f90c20": "Alle Repositorys dieses Besitzers",
+   "d474542c17ada902": "Überschreibung hinzufügen",
+   "8077d6efcae6cf94": "Issues werden geladen",
+-  "cd87cdd348f8dc82": "Issues konnten nicht geladen werden"
++  "cd87cdd348f8dc82": "Issues konnten nicht geladen werden",
 +  "12f713af5ed18fdf": "Letzte Transkriptionen",
 +  "cdaab21b8bdf92d7": "Alle löschen",
 +  "7aed44369d2de3c6": "Transkript kopieren",
@@ -1526,15 +1540,15 @@ index 73b01f85d7f5cf3a9fbd9cabd41d31b3f4e2219d..2c8d6e75c21e980e642ed113c8de7df9
 +  "e02101e255aca2a2": "Das Transkript konnte nicht in die Zwischenablage kopiert werden."
  }
 diff --git a/apps/web/src/i18n/translations/en.json b/apps/web/src/i18n/translations/en.json
-index 84595f44a47887b7bc567318788e08e41afb279f..1278c7655f0ea6c18323820df0dc92be03989277 100644
+index 5adff7b3d421829da357a6a207ee048c8de44484..d5765eeb472147bd60d9fb7f0a39ded9f7053a24 100644
 --- a/apps/web/src/i18n/translations/en.json
 +++ b/apps/web/src/i18n/translations/en.json
-@@ -23187,5 +23187,12 @@
-   "1b8cfc667adcf52e": "Reset open threads at your last message to default",
-   "e49e4b1059a2797c": "scroll position anchor jump bottom end last message reply start reading",
-   "f2e105ed82b1ed6f": "Loading skipped items…",
--  "6b499328e2821246": "Load skipped items"
-+  "6b499328e2821246": "Load skipped items",
+@@ -23447,5 +23447,12 @@
+   "1c62629150f90c20": "All of this owner's repositories",
+   "d474542c17ada902": "Add override",
+   "8077d6efcae6cf94": "Loading issues",
+-  "cd87cdd348f8dc82": "Could not load issues"
++  "cd87cdd348f8dc82": "Could not load issues",
 +  "12f713af5ed18fdf": "Recent transcriptions",
 +  "cdaab21b8bdf92d7": "Clear all",
 +  "7aed44369d2de3c6": "Copy transcript",
@@ -1544,15 +1558,15 @@ index 84595f44a47887b7bc567318788e08e41afb279f..1278c7655f0ea6c18323820df0dc92be
 +  "e02101e255aca2a2": "Failed to copy the transcript to the clipboard."
  }
 diff --git a/apps/web/src/i18n/translations/es.json b/apps/web/src/i18n/translations/es.json
-index a92416e48813a8cb20d85aaef90729d3b46195dc..fc934850e8aebab70432098635e393e883f574f0 100644
+index bf244f0662cb5fa89e6ec75eec340d969f336880..739b98597cef31501322cfa42ec7fb6aa54bc39c 100644
 --- a/apps/web/src/i18n/translations/es.json
 +++ b/apps/web/src/i18n/translations/es.json
-@@ -23491,5 +23491,12 @@
-   "1b8cfc667adcf52e": "Restablecer abrir los hilos en tu último mensaje",
-   "e49e4b1059a2797c": "desplazamiento posición anclar saltar abajo final último mensaje respuesta inicio leer",
-   "f2e105ed82b1ed6f": "Cargando elementos omitidos…",
--  "6b499328e2821246": "Cargar elementos omitidos"
-+  "6b499328e2821246": "Cargar elementos omitidos",
+@@ -23755,5 +23755,12 @@
+   "1c62629150f90c20": "Todos los repositorios de este propietario",
+   "d474542c17ada902": "Añadir anulación",
+   "8077d6efcae6cf94": "Cargando issues",
+-  "cd87cdd348f8dc82": "No se pudieron cargar las issues"
++  "cd87cdd348f8dc82": "No se pudieron cargar las issues",
 +  "12f713af5ed18fdf": "Transcripciones recientes",
 +  "cdaab21b8bdf92d7": "Borrar todo",
 +  "7aed44369d2de3c6": "Copiar transcripción",
@@ -1562,15 +1576,15 @@ index a92416e48813a8cb20d85aaef90729d3b46195dc..fc934850e8aebab70432098635e393e8
 +  "e02101e255aca2a2": "No se pudo copiar la transcripción al portapapeles."
  }
 diff --git a/apps/web/src/i18n/translations/fr.json b/apps/web/src/i18n/translations/fr.json
-index 30e64b4844e0d6203d0be577a1c2ce7a1c0518ab..f47a2e72eed4d4c9a342a91ae074d999bf2e0445 100644
+index 5a35163c06464c8d4d2842ed279435cd5f7dd17e..e456bb4531ba241eb7e9710709538a79ad0df37f 100644
 --- a/apps/web/src/i18n/translations/fr.json
 +++ b/apps/web/src/i18n/translations/fr.json
-@@ -23599,5 +23599,12 @@
-   "1b8cfc667adcf52e": "Réinitialiser l’ouverture des fils à votre dernier message",
-   "e49e4b1059a2797c": "défilement position ancre sauter bas fin dernier message réponse début lire",
-   "f2e105ed82b1ed6f": "Chargement des éléments ignorés…",
--  "6b499328e2821246": "Charger les éléments ignorés"
-+  "6b499328e2821246": "Charger les éléments ignorés",
+@@ -23863,5 +23863,12 @@
+   "1c62629150f90c20": "Tous les dépôts de ce propriétaire",
+   "d474542c17ada902": "Ajouter un remplacement",
+   "8077d6efcae6cf94": "Chargement des tickets",
+-  "cd87cdd348f8dc82": "Impossible de charger les tickets"
++  "cd87cdd348f8dc82": "Impossible de charger les tickets",
 +  "12f713af5ed18fdf": "Transcriptions récentes",
 +  "cdaab21b8bdf92d7": "Tout effacer",
 +  "7aed44369d2de3c6": "Copier la transcription",
@@ -1580,15 +1594,15 @@ index 30e64b4844e0d6203d0be577a1c2ce7a1c0518ab..f47a2e72eed4d4c9a342a91ae074d999
 +  "e02101e255aca2a2": "Impossible de copier la transcription dans le presse-papiers."
  }
 diff --git a/apps/web/src/i18n/translations/ja.json b/apps/web/src/i18n/translations/ja.json
-index ea295bb6d5474e9f1b94b7be678e0bd0c21bb2fb..092fa0af0df222a9b01c071910aac03fa4c7cc41 100644
+index 167485f7a87619b6ac3a8f44d32e221eab45e6ad..3f8bfd6ede88ab17596ceb5f226917fbfeb463bb 100644
 --- a/apps/web/src/i18n/translations/ja.json
 +++ b/apps/web/src/i18n/translations/ja.json
-@@ -22445,5 +22445,12 @@
-   "1b8cfc667adcf52e": "スレッドを最後のメッセージから開く設定をデフォルトに戻す",
-   "e49e4b1059a2797c": "スクロール 位置 アンカー ジャンプ 下 末尾 最後のメッセージ 返信 先頭 読む",
-   "f2e105ed82b1ed6f": "スキップした項目を読み込んでいます…",
--  "6b499328e2821246": "スキップした項目を読み込む"
-+  "6b499328e2821246": "スキップした項目を読み込む",
+@@ -22681,5 +22681,12 @@
+   "1c62629150f90c20": "このオーナーのすべてのリポジトリ",
+   "d474542c17ada902": "上書きを追加",
+   "8077d6efcae6cf94": "Issue 一覧を読み込んでいます",
+-  "cd87cdd348f8dc82": "Issue 一覧を読み込めませんでした"
++  "cd87cdd348f8dc82": "Issue 一覧を読み込めませんでした",
 +  "12f713af5ed18fdf": "最近の文字起こし",
 +  "cdaab21b8bdf92d7": "すべて消去",
 +  "7aed44369d2de3c6": "文字起こしをコピー",
@@ -1598,15 +1612,15 @@ index ea295bb6d5474e9f1b94b7be678e0bd0c21bb2fb..092fa0af0df222a9b01c071910aac03f
 +  "e02101e255aca2a2": "文字起こしをクリップボードにコピーできませんでした。"
  }
 diff --git a/apps/web/src/i18n/translations/ko.json b/apps/web/src/i18n/translations/ko.json
-index 2ba3248a3f31235c70339dba2ba38c9a2dfe70f2..9f0a16cb62d76cebea997542555c2527e1ac18b9 100644
+index f8f853c49230379db060de522f0d36dec449ecf7..d60229840c4f00812c7c8471d615adc30460ed3a 100644
 --- a/apps/web/src/i18n/translations/ko.json
 +++ b/apps/web/src/i18n/translations/ko.json
-@@ -22272,5 +22272,12 @@
-   "1b8cfc667adcf52e": "마지막 메시지에서 스레드 열기를 기본값으로 재설정",
-   "e49e4b1059a2797c": "스크롤 위치 고정 이동 아래 끝 마지막 메시지 답변 시작 읽기",
-   "f2e105ed82b1ed6f": "건너뛴 항목을 불러오는 중…",
--  "6b499328e2821246": "건너뛴 항목 불러오기"
-+  "6b499328e2821246": "건너뛴 항목 불러오기",
+@@ -22502,5 +22502,12 @@
+   "1c62629150f90c20": "이 소유자의 모든 저장소",
+   "d474542c17ada902": "재정의 추가",
+   "8077d6efcae6cf94": "이슈 목록 불러오는 중",
+-  "cd87cdd348f8dc82": "이슈 목록을 불러올 수 없습니다"
++  "cd87cdd348f8dc82": "이슈 목록을 불러올 수 없습니다",
 +  "12f713af5ed18fdf": "최근 받아쓰기",
 +  "cdaab21b8bdf92d7": "모두 지우기",
 +  "7aed44369d2de3c6": "받아쓰기 복사",
@@ -1616,15 +1630,15 @@ index 2ba3248a3f31235c70339dba2ba38c9a2dfe70f2..9f0a16cb62d76cebea997542555c2527
 +  "e02101e255aca2a2": "받아쓰기를 클립보드에 복사하지 못했습니다."
  }
 diff --git a/apps/web/src/i18n/translations/pl.json b/apps/web/src/i18n/translations/pl.json
-index 9c32696bfe3babc32f05b9d8d43d979889e22d13..5a315b52560572215c309f8de1c890f83939f1de 100644
+index 72dbeb31d54824b7a6c72316cfca56b406dabd98..82e1787f35ab7434566ea85a68024b4c936786a8 100644
 --- a/apps/web/src/i18n/translations/pl.json
 +++ b/apps/web/src/i18n/translations/pl.json
-@@ -25174,5 +25174,12 @@
-   "1b8cfc667adcf52e": "Przywróć domyślne otwieranie wątków od ostatniej wiadomości",
-   "e49e4b1059a2797c": "przewijanie pozycja kotwica skok dół koniec ostatnia wiadomość odpowiedź początek czytanie",
-   "f2e105ed82b1ed6f": "Wczytywanie pominiętych elementów…",
--  "6b499328e2821246": "Wczytaj pominięte elementy"
-+  "6b499328e2821246": "Wczytaj pominięte elementy",
+@@ -25458,5 +25458,12 @@
+   "1c62629150f90c20": "Wszystkie repozytoria tego właściciela",
+   "d474542c17ada902": "Dodaj nadpisanie",
+   "8077d6efcae6cf94": "Wczytywanie zgłoszeń",
+-  "cd87cdd348f8dc82": "Nie udało się wczytać zgłoszeń"
++  "cd87cdd348f8dc82": "Nie udało się wczytać zgłoszeń",
 +  "12f713af5ed18fdf": "Ostatnie transkrypcje",
 +  "cdaab21b8bdf92d7": "Wyczyść wszystko",
 +  "7aed44369d2de3c6": "Kopiuj transkrypcję",
@@ -1634,15 +1648,15 @@ index 9c32696bfe3babc32f05b9d8d43d979889e22d13..5a315b52560572215c309f8de1c890f8
 +  "e02101e255aca2a2": "Nie udało się skopiować transkrypcji do schowka."
  }
 diff --git a/apps/web/src/i18n/translations/pt-BR.json b/apps/web/src/i18n/translations/pt-BR.json
-index 2c808f41158e4d854382e7c891b6e1e0ed25cc80..2fd81d957a54f7a279db965a4648e4793835dea0 100644
+index 2127712b0e1cf06cdeef6133ce9112582fce06e1..c246b4a00f000884bc094968d12ddd927dbb4677 100644
 --- a/apps/web/src/i18n/translations/pt-BR.json
 +++ b/apps/web/src/i18n/translations/pt-BR.json
-@@ -23500,5 +23500,12 @@
-   "1b8cfc667adcf52e": "Redefinir abrir conversas na sua última mensagem para o padrão",
-   "e49e4b1059a2797c": "rolagem posição âncora pular baixo fim última mensagem resposta início ler",
-   "f2e105ed82b1ed6f": "Carregando itens ignorados…",
--  "6b499328e2821246": "Carregar itens ignorados"
-+  "6b499328e2821246": "Carregar itens ignorados",
+@@ -23764,5 +23764,12 @@
+   "1c62629150f90c20": "Todos os repositórios deste proprietário",
+   "d474542c17ada902": "Adicionar substituição",
+   "8077d6efcae6cf94": "Carregando issues",
+-  "cd87cdd348f8dc82": "Não foi possível carregar as issues"
++  "cd87cdd348f8dc82": "Não foi possível carregar as issues",
 +  "12f713af5ed18fdf": "Transcrições recentes",
 +  "cdaab21b8bdf92d7": "Limpar tudo",
 +  "7aed44369d2de3c6": "Copiar transcrição",
@@ -1652,15 +1666,15 @@ index 2c808f41158e4d854382e7c891b6e1e0ed25cc80..2fd81d957a54f7a279db965a4648e479
 +  "e02101e255aca2a2": "Não foi possível copiar a transcrição para a área de transferência."
  }
 diff --git a/apps/web/src/i18n/translations/ru.json b/apps/web/src/i18n/translations/ru.json
-index cfd40010eae00d329e8b1fbceb3613ada8dc2f17..1f507a3934635c940e82a0e7674827728291e377 100644
+index 94ba491866eb7dc00435a779f399fa3688b9f95c..7b8ba89aa9463cfa7bd6f15353fa5dea62580f7a 100644
 --- a/apps/web/src/i18n/translations/ru.json
 +++ b/apps/web/src/i18n/translations/ru.json
-@@ -25014,5 +25014,12 @@
-   "1b8cfc667adcf52e": "Сбросить открытие тредов с последнего сообщения",
-   "e49e4b1059a2797c": "прокрутка позиция якорь переход низ конец последнее сообщение ответ начало чтение",
-   "f2e105ed82b1ed6f": "Загрузка пропущенных элементов…",
--  "6b499328e2821246": "Загрузить пропущенные элементы"
-+  "6b499328e2821246": "Загрузить пропущенные элементы",
+@@ -25298,5 +25298,12 @@
+   "1c62629150f90c20": "Все репозитории этого владельца",
+   "d474542c17ada902": "Добавить переопределение",
+   "8077d6efcae6cf94": "Загрузка issues",
+-  "cd87cdd348f8dc82": "Не удалось загрузить issues"
++  "cd87cdd348f8dc82": "Не удалось загрузить issues",
 +  "12f713af5ed18fdf": "Недавние расшифровки",
 +  "cdaab21b8bdf92d7": "Очистить всё",
 +  "7aed44369d2de3c6": "Копировать расшифровку",
@@ -1670,15 +1684,15 @@ index cfd40010eae00d329e8b1fbceb3613ada8dc2f17..1f507a3934635c940e82a0e767482772
 +  "e02101e255aca2a2": "Не удалось скопировать расшифровку в буфер обмена."
  }
 diff --git a/apps/web/src/i18n/translations/sv.json b/apps/web/src/i18n/translations/sv.json
-index 846206f657fb10a7e29f5a1e72b09a5c52f589e5..3fa4e06336b232265dc67465ec1efb5ac37ef0f7 100644
+index 06da7070afd4ffe77312b282ef3302ffe18f7c76..560bdff41b9a70c99f8cc64641a2b30441373be5 100644
 --- a/apps/web/src/i18n/translations/sv.json
 +++ b/apps/web/src/i18n/translations/sv.json
-@@ -23328,5 +23328,12 @@
-   "1b8cfc667adcf52e": "Återställ öppna trådar vid ditt senaste meddelande",
-   "e49e4b1059a2797c": "rulla position ankare hoppa botten slut senaste meddelande svar början läsa",
-   "f2e105ed82b1ed6f": "Läser in överhoppade objekt…",
--  "6b499328e2821246": "Läs in överhoppade objekt"
-+  "6b499328e2821246": "Läs in överhoppade objekt",
+@@ -23588,5 +23588,12 @@
+   "1c62629150f90c20": "Alla repon som ägaren har",
+   "d474542c17ada902": "Lägg till åsidosättning",
+   "8077d6efcae6cf94": "Läser in ärenden",
+-  "cd87cdd348f8dc82": "Kunde inte läsa in ärenden"
++  "cd87cdd348f8dc82": "Kunde inte läsa in ärenden",
 +  "12f713af5ed18fdf": "Senaste transkriptioner",
 +  "cdaab21b8bdf92d7": "Rensa alla",
 +  "7aed44369d2de3c6": "Kopiera transkription",
@@ -1688,15 +1702,15 @@ index 846206f657fb10a7e29f5a1e72b09a5c52f589e5..3fa4e06336b232265dc67465ec1efb5a
 +  "e02101e255aca2a2": "Det gick inte att kopiera transkriptionen till urklipp."
  }
 diff --git a/apps/web/src/i18n/translations/zh.json b/apps/web/src/i18n/translations/zh.json
-index 275b2c8013ae2253193a05d1cab65ff4cf209c3a..812247b23f048428b3641fd2f845d19fcf62c474 100644
+index 7d275de3689b6b4003e825bfa4f0edaf69891c5a..41d8b43dd9fdfa0707bd67b706da4f278ba1b773 100644
 --- a/apps/web/src/i18n/translations/zh.json
 +++ b/apps/web/src/i18n/translations/zh.json
-@@ -21893,5 +21893,12 @@
-   "1b8cfc667adcf52e": "将在最后一条消息处打开线程重置为默认值",
-   "e49e4b1059a2797c": "滚动 位置 锚定 跳转 底部 末尾 最后消息 回复 开头 阅读",
-   "f2e105ed82b1ed6f": "正在加载跳过的项目…",
--  "6b499328e2821246": "加载跳过的项目"
-+  "6b499328e2821246": "加载跳过的项目",
+@@ -22112,5 +22112,12 @@
+   "1c62629150f90c20": "此所有者的所有仓库",
+   "d474542c17ada902": "添加覆盖",
+   "8077d6efcae6cf94": "正在加载 issues",
+-  "cd87cdd348f8dc82": "无法加载 issues"
++  "cd87cdd348f8dc82": "无法加载 issues",
 +  "12f713af5ed18fdf": "最近的转写",
 +  "cdaab21b8bdf92d7": "全部清除",
 +  "7aed44369d2de3c6": "复制转写",
@@ -1706,18 +1720,18 @@ index 275b2c8013ae2253193a05d1cab65ff4cf209c3a..812247b23f048428b3641fd2f845d19f
 +  "e02101e255aca2a2": "无法将转写复制到剪贴板。"
  }
 diff --git a/apps/web/src/speech/useEnvironmentSpeechInput.ts b/apps/web/src/speech/useEnvironmentSpeechInput.ts
-index 91d79c348e335e0421a6c3d6cc1679acec87a598..1af019e07a2ede22aae0f216cc11d2b5821f8582 100644
+index 4f039a2dc266002318120be5048b9504d50f3305..75dcd26ab7b978eeb0c2d83e4731582c0d2dfc7f 100644
 --- a/apps/web/src/speech/useEnvironmentSpeechInput.ts
 +++ b/apps/web/src/speech/useEnvironmentSpeechInput.ts
-@@ -5,6 +5,7 @@ import {
+@@ -6,6 +6,7 @@ import {
    getEnvironmentSpeechStatus,
    getSpeechModelDownloadOutcome,
    prewarmEnvironmentSpeech,
 +  resolveTranscriptCommit,
    selectEnvironmentSpeechModel,
+   speechModelDownloadErrorDetail,
    VoiceTranscriptionError,
-   voiceInputBlocksSubmission,
-@@ -369,6 +370,21 @@ export function useEnvironmentSpeechInput(input: HookInput) {
+@@ -402,6 +403,21 @@ export function useEnvironmentSpeechInput(input: HookInput) {
      session.queueSubmission(latestRef.current.input.ownerKey, submit);
    });
  
@@ -1729,7 +1743,7 @@ index 91d79c348e335e0421a6c3d6cc1679acec87a598..1af019e07a2ede22aae0f216cc11d2b5
 +      draft,
 +      draft,
 +      transcript,
-+      current.clientSettings.speechLanguage,
++      getClientSettings().speechLanguage,
 +    );
 +    if (result.kind !== "commit") return false;
 +    current.input.commitDraft(result.text, result.selection);
@@ -1739,7 +1753,7 @@ index 91d79c348e335e0421a6c3d6cc1679acec87a598..1af019e07a2ede22aae0f216cc11d2b5
    const createTarget = useStableCallback((): VoiceInputTarget => {
      const owner = latestRef.current.input.ownerKey;
      const readContext = () => {
-@@ -753,6 +769,7 @@ export function useEnvironmentSpeechInput(input: HookInput) {
+@@ -794,6 +810,7 @@ export function useEnvironmentSpeechInput(input: HookInput) {
        if (currentStatus?.supported === false) return;
        prewarmEnvironmentSpeech(prepared, runEnvironmentSpeech, bindAudioGrant(grantId));
      }),
@@ -1760,18 +1774,18 @@ index dd9213e02fff7793ce4285fcfd3a76e02edd97fc..794540198ea44089c41d332cd7f60bc0
        ) : null}
        <VoiceInputSetup
 diff --git a/apps/web/src/speech/voiceInputSession.ts b/apps/web/src/speech/voiceInputSession.ts
-index 2b9a6de2f977fcf5090215c05cbbdb763f1deaab..00f714f67cfac327744d0e5f21fabd7165ef9cdc 100644
+index a7cb8924cc3ba018b6c24e1fd73a17078501cb35..f3c6e1839f53ac2132317a25940ddc00125f49d5 100644
 --- a/apps/web/src/speech/voiceInputSession.ts
 +++ b/apps/web/src/speech/voiceInputSession.ts
-@@ -38,6 +38,7 @@ import {
-   readRawAudioChoice,
-   useRawAudioChoice,
+@@ -41,6 +41,7 @@ import {
  } from "./voiceConsent";
+ import { getMessages, msg, useMessages } from "gt-react";
+ import { translatableError } from "@t3tools/client-runtime/errors";
 +import { recordVoiceTranscript } from "./voiceTranscriptHistoryStore";
- import { msg } from "gt-react";
- import { m } from "../i18n/messages";
  
-@@ -278,6 +279,7 @@ export class VoiceInputSession {
+ const isEnvironmentInternalError = Schema.is(EnvironmentInternalError);
+ 
+@@ -295,6 +296,7 @@ export class VoiceInputSession {
          const draft = target?.readDraft();
          return target && draft ? { ownerKey: target.ownerKey, ...draft } : null;
        },
@@ -2008,10 +2022,10 @@ index 0000000000000000000000000000000000000000..22b2af4cdb48b591dd14822d08374afb
 +  publish(EMPTY);
 +}
 diff --git a/packages/client-runtime/src/voice-input/controller.test.ts b/packages/client-runtime/src/voice-input/controller.test.ts
-index e897758297fd49b8b06029a19d4b568427fa232f..1af60bf06658ecc05f3b88095e314c730dc9f20c 100644
+index cd7d8fc4afb1bd743f09323ed5e1469621016b4f..128a130e51fc93125c98798ba28d1596d58d2d46 100644
 --- a/packages/client-runtime/src/voice-input/controller.test.ts
 +++ b/packages/client-runtime/src/voice-input/controller.test.ts
-@@ -328,7 +328,8 @@ describe("VoiceInputController", () => {
+@@ -371,7 +371,8 @@ describe("VoiceInputController", () => {
    });
  
    it("records without a duration limit and commits one final transcript", async () => {
@@ -2021,7 +2035,7 @@ index e897758297fd49b8b06029a19d4b568427fa232f..1af60bf06658ecc05f3b88095e314c73
      await harness.controller.start();
      expect(harness.recorder.record).toHaveBeenCalledWith();
      await harness.controller.handleRecorderStatus({
-@@ -351,9 +352,40 @@ describe("VoiceInputController", () => {
+@@ -394,9 +395,40 @@ describe("VoiceInputController", () => {
      expect(harness.commits).toEqual([
        { text: "hello new text", selection: { start: 14, end: 14 } },
      ]);
@@ -2062,7 +2076,7 @@ index e897758297fd49b8b06029a19d4b568427fa232f..1af60bf06658ecc05f3b88095e314c73
    it.each(["cancel", "dispose", "ownerChanged"] as const)(
      "queues the next recording after %s until transcription and audio cleanup settle",
      async (action) => {
-@@ -474,7 +506,9 @@ describe("VoiceInputController", () => {
+@@ -517,7 +549,9 @@ describe("VoiceInputController", () => {
    it("ignores a late transcript after the draft owner changes", async () => {
      const transcription = deferred<string>();
      const transcriptionEntered = deferred<void>();
@@ -2072,7 +2086,7 @@ index e897758297fd49b8b06029a19d4b568427fa232f..1af60bf06658ecc05f3b88095e314c73
        getTranscriber: () => ({
          prepare: async () =>
            preparedTranscription(() => {
-@@ -487,11 +521,12 @@ describe("VoiceInputController", () => {
+@@ -530,11 +564,12 @@ describe("VoiceInputController", () => {
      const stopping = harness.controller.stop();
      await transcriptionEntered.promise;
      harness.setDraft(draft({ ownerKey: "environment:other-thread" }));
@@ -2087,22 +2101,23 @@ index e897758297fd49b8b06029a19d4b568427fa232f..1af60bf06658ecc05f3b88095e314c73
  
    it("discards recorder errors and audio interruptions without transcribing", async () => {
 diff --git a/packages/client-runtime/src/voice-input/controller.ts b/packages/client-runtime/src/voice-input/controller.ts
-index 4610e63c4c9f8e8d6e9ba80a5d28d17022e8b4a8..ee9f6e5f14512be174f38e723714bb3fa9621328 100644
+index a8703ff1b5413be7c90d59416b7e155452aebf10..055acb5fa402ebe15076f60afffba8f7ffe25921 100644
 --- a/packages/client-runtime/src/voice-input/controller.ts
 +++ b/packages/client-runtime/src/voice-input/controller.ts
-@@ -132,6 +132,8 @@ export type VoiceInputControllerDependencies = {
-     selection: { readonly start: number; readonly end: number },
-   ) => void;
+@@ -150,6 +150,8 @@ export type VoiceInputControllerDependencies = {
+   /** Fires before returning to idle, only after a recording or transcript reached the draft. */
+   readonly onDraftCommitted?: () => void;
    readonly onStateChange: (state: VoiceInputState) => void;
 +  /** Receives each non-empty finished transcript, even one a changed draft cannot take. */
 +  readonly onTranscript?: ((transcript: string) => void | Promise<void>) | undefined;
-   /** Resolves error copy in the UI language; English when omitted. */
-   readonly resolve?: M;
  };
-@@ -714,6 +716,13 @@ export class VoiceInputController {
+ 
+ type TranscriptCommitResult =
+@@ -746,7 +748,14 @@ export class VoiceInputController {
          if (!this.isCurrent(operationToken)) return;
        }
  
+-      const pendingInput = transcript.trim() ? this.dependencies.waitForDraft?.(signal) : undefined;
 +      const trimmedTranscript = transcript.trim();
 +      if (trimmedTranscript.length > 0) {
 +        try {
@@ -2110,9 +2125,10 @@ index 4610e63c4c9f8e8d6e9ba80a5d28d17022e8b4a8..ee9f6e5f14512be174f38e723714bb3f
 +        } catch {}
 +      }
 +
-       const result = resolveTranscriptCommit(
-         capturedDraft,
-         this.dependencies.readDraft(),
++      const pendingInput = trimmedTranscript ? this.dependencies.waitForDraft?.(signal) : undefined;
+       if (pendingInput) {
+         await pendingInput;
+         if (!this.isCurrent(operationToken)) return;
 diff --git a/packages/client-runtime/src/voice-input/history.test.ts b/packages/client-runtime/src/voice-input/history.test.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..a2a7e49ac0ac919d7f6d1f6c6d9d421ac15453ab
@@ -2283,21 +2299,21 @@ index 0000000000000000000000000000000000000000..cc001037edf3052c9d7f808e40edf32e
 +  return encodeStored(entries);
 +}
 diff --git a/packages/client-runtime/src/voice-input/index.ts b/packages/client-runtime/src/voice-input/index.ts
-index ef995b6f912ab61c3ccf33626df2a98b0823ca85..6025608e04c3048bc71e6c20e398d7f44805ebd4 100644
+index e0c6e335ba9771a78c89dc047e7ccc08a2c82b12..a46982cf275a44e334498a52c104a1d1d2a66df6 100644
 --- a/packages/client-runtime/src/voice-input/index.ts
 +++ b/packages/client-runtime/src/voice-input/index.ts
-@@ -1,6 +1,7 @@
- export {
+@@ -2,6 +2,7 @@ export {
    VoiceInputController,
+   resolveVoiceInputState,
    MICROPHONE_PERMISSION_ERROR,
 +  resolveTranscriptCommit,
    voiceInputBlocksSubmission,
    type VoiceDraftSnapshot,
    type VoiceInputControllerDependencies,
-@@ -37,6 +38,14 @@ export {
-   updateEnvironmentSpeechAcceleration,
-   updateEnvironmentSpeechModelUnloadTimeout,
- } from "./environment.ts";
+@@ -48,6 +49,14 @@ export {
+   VOICE_AUDIO_GRANT_STORAGE_KEY,
+   voiceAudioGrantSavedKey,
+ } from "./destination.ts";
 +export {
 +  decodeVoiceTranscriptHistory,
 +  encodeVoiceTranscriptHistory,

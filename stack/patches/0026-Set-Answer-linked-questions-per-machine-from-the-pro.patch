@@ -54,16 +54,18 @@ Lint: Adapt per-machine selection and concurrent writes to the extracted control
 Port to ed917ee4b86d: Introduce per-machine dispatch and its additional regressions here, retaining the existing global control boundary.
 
 Port to 852d5c9dd8: Keep upstream readThreadShells import beside project-machine question settings; scoped menu behavior is unchanged.
+
+Port to 3419a689e7: threadActionMenu.logic.ts and the project settings control resolve messages through gt's mSource default or useMessages(), as upstream removed the global web resolver. No behaviour change.
 ---
  .../Sidebar.linkedQuestions.browser.test.tsx  |   8 +
- ...ingsPanel.linkedQuestions.browser.test.tsx |  33 ++-
- .../settings/ProjectSettingsPanel.tsx         | 134 ++++++++---
+ ...ingsPanel.linkedQuestions.browser.test.tsx |  34 ++-
+ .../settings/ProjectSettingsPanel.tsx         | 124 +++++++---
  ...ActionMenu.linkedQuestions.browser.test.ts |  42 ++--
  .../components/threadActionMenu.logic.test.ts | 139 ++++++++---
  .../src/components/threadActionMenu.logic.ts  | 215 +++++++++++++-----
  apps/web/src/contextMenuFallback.ts           |   2 +-
- .../src/hooks/projectLinkedQuestions.logic.ts |  23 +-
- 8 files changed, 448 insertions(+), 148 deletions(-)
+ .../src/hooks/projectLinkedQuestions.logic.ts |  29 ++-
+ 8 files changed, 439 insertions(+), 154 deletions(-)
 
 diff --git a/apps/web/src/components/Sidebar.linkedQuestions.browser.test.tsx b/apps/web/src/components/Sidebar.linkedQuestions.browser.test.tsx
 index 207f26648c672da89081603ef1a7236c13e55d9f..1470e28629b6710141cd31ad74c34317815d137b 100644
@@ -85,21 +87,21 @@ index 207f26648c672da89081603ef1a7236c13e55d9f..1470e28629b6710141cd31ad74c34317
      "clicking %s writes %s to the selected checkouts",
      async (choice, enabled, machine, environmentId) => {
 diff --git a/apps/web/src/components/settings/ProjectSettingsPanel.linkedQuestions.browser.test.tsx b/apps/web/src/components/settings/ProjectSettingsPanel.linkedQuestions.browser.test.tsx
-index 5795f94baa0aac9b89470560d7387b23c0a73657..eb5d3b9112fd7413f04142485eb21fa450765352 100644
+index 0e563d023729fec40a730f093420154eb4150d8a..eb5d3b9112fd7413f04142485eb21fa450765352 100644
 --- a/apps/web/src/components/settings/ProjectSettingsPanel.linkedQuestions.browser.test.tsx
 +++ b/apps/web/src/components/settings/ProjectSettingsPanel.linkedQuestions.browser.test.tsx
-@@ -62,8 +62,8 @@ async function mountPanel() {
+@@ -62,7 +62,9 @@ async function mountPanel() {
    return render(
      <ProjectLinkedQuestionsControl
        menu={controller.projectGroupLinkedQuestionsMenu(group)}
--      onChange={(enabled) =>
--        void controller.setProjectGroupLinkedQuestions(group, enabled)
+-      onChange={(enabled) => void controller.setProjectGroupLinkedQuestions(group, enabled)}
 +      onChange={(enabled, environmentId) =>
 +        void controller.setProjectGroupLinkedQuestions(group, enabled, environmentId)
-       }
++      }
      />,
    );
-@@ -90,6 +90,9 @@ describe("project settings Answer linked questions", () => {
+ }
+@@ -88,6 +90,9 @@ describe("project settings Answer linked questions", () => {
      ["Default (each machine's own setting)", null, null, null],
      ["On for all machines", true, null, null],
      ["Off for all machines", false, null, null],
@@ -109,10 +111,11 @@ index 5795f94baa0aac9b89470560d7387b23c0a73657..eb5d3b9112fd7413f04142485eb21fa4
    ] as const)(
      "choosing %s writes %s to the selected checkouts",
      async (choice, enabled, machine, environmentId) => {
-@@ -115,4 +118,30 @@ describe("project settings Answer linked questions", () => {
+@@ -112,4 +117,31 @@ describe("project settings Answer linked questions", () => {
+         );
      },
    );
- 
++
 +  it("keeps a later machine choice when an all-machines write is pending", async () => {
 +    const thinkcentreWrite = Promise.withResolvers<void>();
 +    setup(thinkcentreWrite.promise);
@@ -141,7 +144,7 @@ index 5795f94baa0aac9b89470560d7387b23c0a73657..eb5d3b9112fd7413f04142485eb21fa4
 +  });
  });
 diff --git a/apps/web/src/components/settings/ProjectSettingsPanel.tsx b/apps/web/src/components/settings/ProjectSettingsPanel.tsx
-index 3e272e86a5ae98510716164ba0e0d402f2bf0ff1..d6c3516c037ef337a805cd85e31486947d5747f7 100644
+index bd57c5fb0c067bddbf4e3a84f6e605c6d7728b2d..30bd9497f185c3f077bca8f0fc2147d772898ec3 100644
 --- a/apps/web/src/components/settings/ProjectSettingsPanel.tsx
 +++ b/apps/web/src/components/settings/ProjectSettingsPanel.tsx
 @@ -38,7 +38,12 @@ import { useEnvironments, usePrimaryEnvironmentId } from "../../state/environmen
@@ -158,7 +161,7 @@ index 3e272e86a5ae98510716164ba0e0d402f2bf0ff1..d6c3516c037ef337a805cd85e3148694
  import { ProjectFavicon } from "../ProjectFavicon";
  import { closeThreadRemoteTerminals } from "../terminal/remoteTerminalClose";
  import { Alert, AlertDescription } from "../ui/alert";
-@@ -156,6 +161,45 @@ function CheckoutGroupingSelect({ member }: { member: SidebarProjectGroupMember
+@@ -159,6 +164,45 @@ function CheckoutGroupingSelect({ member }: { member: SidebarProjectGroupMember
    );
  }
  
@@ -204,34 +207,34 @@ index 3e272e86a5ae98510716164ba0e0d402f2bf0ff1..d6c3516c037ef337a805cd85e3148694
  function ProjectLinkedQuestionsRow({
    group,
  }: {
-@@ -163,20 +207,32 @@ function ProjectLinkedQuestionsRow({
+@@ -166,10 +210,13 @@ function ProjectLinkedQuestionsRow({
  }) {
    const { projectGroupLinkedQuestionsMenu, setProjectGroupLinkedQuestions } =
      useProjectLinkedQuestions();
--  return <ProjectLinkedQuestionsControl menu={projectGroupLinkedQuestionsMenu(group)} onChange={(enabled) => void setProjectGroupLinkedQuestions(group, enabled)} />;
 +  const menu = projectGroupLinkedQuestionsMenu(group);
-+  return (
-+    <ProjectLinkedQuestionsControl
+   return (
+     <ProjectLinkedQuestionsControl
+-      menu={projectGroupLinkedQuestionsMenu(group)}
+-      onChange={(enabled) => void setProjectGroupLinkedQuestions(group, enabled)}
 +      menu={menu}
 +      onChange={(enabled, environmentId) =>
 +        void setProjectGroupLinkedQuestions(group, enabled, environmentId)
 +      }
-+    />
-+  );
+     />
+   );
  }
- 
--export function ProjectLinkedQuestionsControl({menu,onChange}: {readonly menu: import("../threadActionMenu.logic").LinkedQuestionsMenu | null; readonly onChange: (enabled: boolean | null, environmentId?: EnvironmentId) => void}) {
-+export function ProjectLinkedQuestionsControl({
-+  menu,
-+  onChange,
-+}: {
+@@ -178,20 +225,17 @@ export function ProjectLinkedQuestionsControl({
+   menu,
+   onChange,
+ }: {
+-  readonly menu: import("../threadActionMenu.logic").LinkedQuestionsMenu | null;
 +  readonly menu: LinkedQuestionsMenu | null;
-+  readonly onChange: (enabled: boolean | null, environmentId?: EnvironmentId) => void;
-+}) {
+   readonly onChange: (enabled: boolean | null, environmentId?: EnvironmentId) => void;
+ }) {
    const gt = useGT();
-+  const m = useMessages();
+   const m = useMessages();
    if (!menu) return null;
--  const choices = linkedQuestionsChoices(menu);
+-  const choices = linkedQuestionsChoices(menu, m);
 -  const selected = choices.find((candidate) => candidate.checked);
 -  const current = linkedQuestionsCurrentLabels(menu);
 -  const closedLabel =
@@ -245,7 +248,7 @@ index 3e272e86a5ae98510716164ba0e0d402f2bf0ff1..d6c3516c037ef337a805cd85e3148694
        description={gt`Threads in this project answer questions from linked machines unless a thread says otherwise.`}
        status={
          current.length > 0 ? (
-@@ -188,27 +244,47 @@ export function ProjectLinkedQuestionsControl({menu,onChange}: {readonly menu: i
+@@ -203,27 +247,47 @@ export function ProjectLinkedQuestionsControl({
          ) : null
        }
        control={
@@ -638,7 +641,7 @@ index 8e5e2c2ca21c1744e63e4ece529f74944001d3d5..3f29c0cf918f53152a95b950b683b5d0
    });
  
 diff --git a/apps/web/src/components/threadActionMenu.logic.ts b/apps/web/src/components/threadActionMenu.logic.ts
-index dfdc06ab939b5ed645168de82652b6ca9d844e77..4a6647112e0c32187e8f98d137064ae6b9331058 100644
+index 15a21173a68639547883f5434c238c7d786b1c8c..9555fc3c7c6dc3e444da71276cf90e0a4e42e455 100644
 --- a/apps/web/src/components/threadActionMenu.logic.ts
 +++ b/apps/web/src/components/threadActionMenu.logic.ts
 @@ -1,5 +1,6 @@
@@ -826,7 +829,7 @@ index dfdc06ab939b5ed645168de82652b6ca9d844e77..4a6647112e0c32187e8f98d137064ae6
  export function linkedQuestionsCurrentLabels(
 -  menu: LinkedQuestionsMenu,
 +  menu: SingleMachineLinkedQuestionsMenu,
-   resolve: MessageResolver = m,
+   resolve: MessageResolver = mSource,
  ): ReadonlyArray<string> {
    return menu.current.map((row) => linkedQuestionsCurrentLabel(row, resolve));
  }
@@ -958,10 +961,10 @@ index dfdc06ab939b5ed645168de82652b6ca9d844e77..4a6647112e0c32187e8f98d137064ae6
    id: "linked-questions" | `linked-questions:${LinkedQuestionsMenuChoice}`,
    thread: { readonly linkedQuestionsEnabledAt?: unknown },
 diff --git a/apps/web/src/contextMenuFallback.ts b/apps/web/src/contextMenuFallback.ts
-index df24f5ec1bf7552574fcf1fd44419cacd0545469..c903f9e55f46f9b9cf057700c0c0b665f55bf24c 100644
+index 206bcbc4caedc9b15ed7f53e558c832db69e7f3b..30c06dde8c5b3e741993dff71db9518eaecb0c23 100644
 --- a/apps/web/src/contextMenuFallback.ts
 +++ b/apps/web/src/contextMenuFallback.ts
-@@ -542,7 +542,7 @@ export function showContextMenuFallback<T extends string>(
+@@ -564,7 +564,7 @@ export function showContextMenuFallback<T extends string>(
          }
  
          const label = document.createElement("span");
@@ -971,7 +974,7 @@ index df24f5ec1bf7552574fcf1fd44419cacd0545469..c903f9e55f46f9b9cf057700c0c0b665
            label.style.cssText = "white-space:normal;overflow-wrap:anywhere;";
          } else {
 diff --git a/apps/web/src/hooks/projectLinkedQuestions.logic.ts b/apps/web/src/hooks/projectLinkedQuestions.logic.ts
-index 366ca5c3d924f1503b4fec64cd77cf825043004d..8d61e80ce69209ea207c357c9592f88e1423d0f7 100644
+index ce6cf5c0832ffcc6dc60c63cef4615cf833da0ec..8d61e80ce69209ea207c357c9592f88e1423d0f7 100644
 --- a/apps/web/src/hooks/projectLinkedQuestions.logic.ts
 +++ b/apps/web/src/hooks/projectLinkedQuestions.logic.ts
 @@ -4,6 +4,7 @@ import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
@@ -982,15 +985,21 @@ index 366ca5c3d924f1503b4fec64cd77cf825043004d..8d61e80ce69209ea207c357c9592f88e
    type LinkedQuestionsMenu,
  } from "../components/threadActionMenu.logic";
  import type { SidebarProjectGroupMember } from "../sidebarProjectGrouping";
-@@ -41,11 +42,20 @@ export function createProjectLinkedQuestions(dependencies: {
+@@ -41,17 +42,20 @@ export function createProjectLinkedQuestions(dependencies: {
    const setProjectGroupLinkedQuestions = async (
      group: LinkedQuestionsGroup,
      enabled: boolean | null,
 +    environmentId?: EnvironmentId,
    ) => {
 -    for (const member of group.memberProjects) {
--      const result = await dependencies.write({environmentId: member.environmentId, input:{projectId:member.id,enabled}});
--      if (result._tag === "Failure") { dependencies.onFailure(result); return; }
+-      const result = await dependencies.write({
+-        environmentId: member.environmentId,
+-        input: { projectId: member.id, enabled },
+-      });
+-      if (result._tag === "Failure") {
+-        dependencies.onFailure(result);
+-        return;
+-      }
 -    }
 +    const results = await Promise.all(
 +      group.memberProjects
@@ -1007,7 +1016,7 @@ index 366ca5c3d924f1503b4fec64cd77cf825043004d..8d61e80ce69209ea207c357c9592f88e
    };
    return { projectGroupLinkedQuestionsMenu, setProjectGroupLinkedQuestions };
  }
-@@ -64,5 +74,8 @@ export function applyProjectLinkedQuestionsChoice(
+@@ -70,5 +74,8 @@ export function applyProjectLinkedQuestionsChoice(
      void write(group, linkedQuestionsEnabledFor(value));
      return true;
    }
