@@ -55,19 +55,22 @@ Port to 852d5c9dd8: Add hold-message schema growth to the upstream sidebar-row c
 Port to 3419a689e7: ProjectionStore.ts: upstream builds latest_user_message_at from one shared fragment, so the held-message exclusion joins that fragment's non-authored form. OrchestratorMcpService.test.ts keeps only this commit's resting-thread sends, now on upstream's shared MCP harness with a wrapped ThreadManagement; the thread-lookup tests the previous form carried stay with upstream, which moved them to threadAccess.test.ts. Send results carry the thread projection, so the send mocks in OrchestratorMcpService.activity.test.ts, PeerForwarding.test.ts and RemoteDelegation.test.ts supply one. The RestHeld tests use upstream's renamed ProviderAdapter types and CodexProviderCapabilities. agentContextBudget.json: mcpToolListJsonBytes is 66965 (this commit adds 375 bytes). effectiveSnooze.ts, which only re-exported upstream's isSnoozed and which nothing imports, is no longer added.
 
 Port to 1a86569a21: upstream 3c1a93716a (#60353) requeues an unread launch notice after Stop as a steer follow-up. That follow-up stays Stop-held and does not release messages held for the rest, so an agent message sent to the resting thread still waits for the wake. RestHeldMessages.test.ts covers Stop with a requeued launch notice and a held message.
+
+Port to 51b53f9968d: Reconciled this patch with upstream changes while preserving its behavior.
 ---
  .../OrchestratorMcpService.activity.test.ts   |   1 +
  .../src/mcp/OrchestratorMcpService.test.ts    | 239 +++++++
  apps/server/src/mcp/OrchestratorMcpService.ts |  78 ++
  .../src/mcp/toolkits/orchestrator/tools.ts    |   2 +-
  .../src/orchestration-v2/EffectWorker.ts      |   3 +
- .../src/orchestration-v2/Orchestrator.ts      | 233 +++++-
+ .../src/orchestration-v2/Orchestrator.ts      | 235 ++++--
  .../src/orchestration-v2/ProjectionStore.ts   |  71 +-
  .../orchestration-v2/RestHeldMessages.test.ts | 670 ++++++++++++++++++
  .../RestHeldQueueWorker.test.ts               | 128 ++++
  .../orchestration-v2/RestHeldQueueWorker.ts   |  68 ++
  .../RestHeldSteering.integration.test.ts      | 543 ++++++++++++++
  .../ThreadManagementService.ts                |   4 +
+ .../ThreadSettlementService.ts                |   1 -
  apps/server/src/orchestration-v2/restHold.ts  |  20 +
  .../src/orchestration-v2/runtimeLayer.ts      |   4 +
  apps/server/src/peer/PeerForwarding.test.ts   |   1 +
@@ -75,7 +78,7 @@ Port to 1a86569a21: upstream 3c1a93716a (#60353) requeues an unread launch notic
  .../src/provider/agentContextBudget.json      |   2 +-
  packages/contracts/src/orchestrationV2.ts     |   8 +
  packages/contracts/src/orchestratorMcp.ts     |   7 +
- 19 files changed, 2040 insertions(+), 43 deletions(-)
+ 20 files changed, 2035 insertions(+), 51 deletions(-)
  create mode 100644 apps/server/src/orchestration-v2/RestHeldMessages.test.ts
  create mode 100644 apps/server/src/orchestration-v2/RestHeldQueueWorker.test.ts
  create mode 100644 apps/server/src/orchestration-v2/RestHeldQueueWorker.ts
@@ -95,7 +98,7 @@ index dea4405cca8a811cc90cbed49449ec7f6d483224..8edcf3e709c11c094bc5dcdeaed74018
        id: input.messageId,
        threadId: input.threadId,
 diff --git a/apps/server/src/mcp/OrchestratorMcpService.test.ts b/apps/server/src/mcp/OrchestratorMcpService.test.ts
-index 9cffa3e1293aed2bcadae8d4334f1119944d83d5..224eb337b77715ffb96056cb004a23ec45fc10b3 100644
+index fea4680a13f2a923bf92b69d4369980f7053ab95..ac6e949fb076929281760534c1164605f3692dd5 100644
 --- a/apps/server/src/mcp/OrchestratorMcpService.test.ts
 +++ b/apps/server/src/mcp/OrchestratorMcpService.test.ts
 @@ -4566,6 +4566,245 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService thread lookup", (it) => {
@@ -345,7 +348,7 @@ index 9cffa3e1293aed2bcadae8d4334f1119944d83d5..224eb337b77715ffb96056cb004a23ec
    const client: McpInvocationScope = {
      environmentId: EnvironmentId.make("environment:thread-list"),
 diff --git a/apps/server/src/mcp/OrchestratorMcpService.ts b/apps/server/src/mcp/OrchestratorMcpService.ts
-index 9beeb26767698285a9bd7c78db6b45fc671d734b..3506735c7b547a988c5aa3a34b3a0b9430365926 100644
+index 8844d3a787685a459603ac42cc0a418fbc173045..8eabbf5582d73b80b80c2de20199b5ef8928b4ce 100644
 --- a/apps/server/src/mcp/OrchestratorMcpService.ts
 +++ b/apps/server/src/mcp/OrchestratorMcpService.ts
 @@ -11,6 +11,8 @@ import {
@@ -365,8 +368,8 @@ index 9beeb26767698285a9bd7c78db6b45fc671d734b..3506735c7b547a988c5aa3a34b3a0b94
  import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
  import * as ProjectService from "../project/ProjectService.ts";
  import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
-@@ -1044,6 +1047,57 @@ function threadSnooze(
-   };
+@@ -1050,6 +1053,57 @@ function backgroundTaskDescription(description: string): string {
+   return `${graphemePrefix(description, DEFAULT_THREAD_ITEM_MAX_CHARS - 3).trimEnd()}...`;
  }
  
 +function isTaskFamily(
@@ -423,7 +426,7 @@ index 9beeb26767698285a9bd7c78db6b45fc671d734b..3506735c7b547a988c5aa3a34b3a0b94
  // Provider-internal links (parentTaskId, providerInstanceId) stay out of agent results.
  function threadBackgroundWork(
    thread: Pick<OrchestrationV2ThreadShell, "blockedOnThreadWait" | "pendingBackgroundTasks">,
-@@ -1754,6 +1808,26 @@ const make = Effect.gen(function* () {
+@@ -1763,6 +1817,26 @@ const make = Effect.gen(function* () {
      return { ...caller, target } as const;
    });
  
@@ -450,7 +453,7 @@ index 9beeb26767698285a9bd7c78db6b45fc671d734b..3506735c7b547a988c5aa3a34b3a0b94
    /** Cross-thread writes require a live caller run; stale session credentials cannot authorize them. */
    const assertLiveCallerForOtherThread = (
      scope: McpInvocationScope,
-@@ -4262,6 +4336,7 @@ const make = Effect.gen(function* () {
+@@ -4278,6 +4352,7 @@ const make = Effect.gen(function* () {
          requestKey: key,
          operation: "thread-send",
        });
@@ -458,7 +461,7 @@ index 9beeb26767698285a9bd7c78db6b45fc671d734b..3506735c7b547a988c5aa3a34b3a0b94
        const result = yield* threadManagement
          .sendToThread({
            projectId: target.thread.projectId,
-@@ -4282,6 +4357,7 @@ const make = Effect.gen(function* () {
+@@ -4298,6 +4373,7 @@ const make = Effect.gen(function* () {
            mode,
            ...(input.freshContext ? { freshContext: true } : {}),
            ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
@@ -466,7 +469,7 @@ index 9beeb26767698285a9bd7c78db6b45fc671d734b..3506735c7b547a988c5aa3a34b3a0b94
            createdBy: "agent",
            creationSource: "mcp",
          })
-@@ -4298,6 +4374,7 @@ const make = Effect.gen(function* () {
+@@ -4314,6 +4390,7 @@ const make = Effect.gen(function* () {
                    ),
            ),
          );
@@ -474,7 +477,7 @@ index 9beeb26767698285a9bd7c78db6b45fc671d734b..3506735c7b547a988c5aa3a34b3a0b94
        return {
          threadId: input.threadId,
          link: threadLinkFor(scope, input.threadId, target.thread.title),
-@@ -4307,6 +4384,7 @@ const make = Effect.gen(function* () {
+@@ -4323,6 +4400,7 @@ const make = Effect.gen(function* () {
          status: result.run.status,
          delivery: result.delivery,
          ...(result.read === undefined ? {} : { read: result.read }),
@@ -483,7 +486,7 @@ index 9beeb26767698285a9bd7c78db6b45fc671d734b..3506735c7b547a988c5aa3a34b3a0b94
      }),
      waitForThread: Effect.fn("OrchestratorMcpService.waitForThread")(function* (scope, input) {
 diff --git a/apps/server/src/mcp/toolkits/orchestrator/tools.ts b/apps/server/src/mcp/toolkits/orchestrator/tools.ts
-index f1e25764622902c55044d0a5b26fad541c6e6245..31634843f6e44a0d2eda0b66446e228ddd62e45a 100644
+index 3cdfbff794847ee9006961a1162ca8b3c6a03914..27289dfbeb5f16144cbb5006b80f5ac8e8a6a52d 100644
 --- a/apps/server/src/mcp/toolkits/orchestrator/tools.ts
 +++ b/apps/server/src/mcp/toolkits/orchestrator/tools.ts
 @@ -290,7 +290,7 @@ const ThreadUpdateTool = Tool.make("t3_thread_update", {
@@ -510,10 +513,10 @@ index ef11261546a0f42c07e543639260374ca145506a..ecee728a0368d4a82bd53a2a4a79c0f7
                        .pipe(
                          // A disabled instance cannot retry this completed turn; its result stands.
 diff --git a/apps/server/src/orchestration-v2/Orchestrator.ts b/apps/server/src/orchestration-v2/Orchestrator.ts
-index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b651e4121c0 100644
+index a8a8c07e4d35d377aa8a96fb9ce58c69bd5900c5..78888913de0b8a3aa7b80c002229c15586aedc29 100644
 --- a/apps/server/src/orchestration-v2/Orchestrator.ts
 +++ b/apps/server/src/orchestration-v2/Orchestrator.ts
-@@ -274,6 +274,7 @@ import {
+@@ -278,6 +278,7 @@ import {
  import { canShareGroup, newGroupFor } from "./threadGroups.ts";
  import { isLinkedQuestionsOff, linkedQuestionsSetReceiptType } from "./linkedQuestionsOff.ts";
  import { planThreadDeletion } from "./ThreadDeletion.ts";
@@ -521,7 +524,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
  import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
  import * as ServerSettings from "../serverSettings.ts";
  import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
-@@ -826,6 +827,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
+@@ -845,6 +846,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
      case "queued-message.promote-to-steer":
      case "queued-run.start":
      case "queue.resume":
@@ -529,7 +532,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
      case "queued-run.reorder":
      case "queued-run.cancel":
      case "queued-run.edit":
-@@ -1265,6 +1267,11 @@ function nextQueuedRun(
+@@ -1284,6 +1286,11 @@ function nextQueuedRun(
    );
  }
  
@@ -541,7 +544,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
  // Delegated completions, monitor notifications and queued messages that name no model never choose a
  // model, so a queued one runs on the thread's current pick rather than the one frozen at queue time.
  function followsCurrentConversation(
-@@ -4021,7 +4028,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -4105,7 +4112,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          .map((message) => message.id),
      );
      const now = yield* DateTime.now;
@@ -552,7 +555,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
      if (released.length === 0) return;
      yield* writeSystemEvents(
        released.map((run) => ({
-@@ -4326,6 +4335,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -4410,6 +4419,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
            : { scheduledTaskId: message.scheduledTaskId }),
          ...(message.senderThreadId === undefined ? {} : { senderThreadId: message.senderThreadId }),
          ...(message.linkedSender === undefined ? {} : { linkedSender: message.linkedSender }),
@@ -562,16 +565,23 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
        } as const;
        yield* dispatchWithReceiptEffect(followUp).pipe(
          // Older servers recorded planning failures permanently. Only a confirmed
-@@ -5160,6 +5172,38 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -5330,17 +5342,36 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
      return decided.success;
    });
  
+-  const ensureProviderCanChange = Effect.fn("Orchestrator.ensureProviderCanChange")(function* (
+-    command: Pick<OrchestrationV2ServerCommand, "commandId" | "type">,
 +  const releaseHoldsOfAwakeThread = Effect.fn("Orchestrator.releaseHoldsOfAwakeThread")(function* (
 +    command: OrchestrationV2ServerCommand,
 +    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
-+    thread: OrchestrationV2AppThread,
+     thread: OrchestrationV2AppThread,
 +    now: DateTime.Utc,
-+  ) {
+   ) {
+-    if (yield* pendingRollback(thread).pipe(mapDispatchError(command))) {
+-      return yield* new OrchestratorDispatchError({
+-        commandId: command.commandId,
+-        commandType: command.type,
+-        cause: "Wait for the thread to finish rewinding before changing providers.",
 +    if (thread.archivedAt !== null || threadIsResting(thread, DateTime.toEpochMillis(now))) {
 +      return false;
 +    }
@@ -593,15 +603,13 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
 +        providerInstanceId: run.providerInstanceId,
 +        occurredAt: now,
 +        payload: releasedQueuedRun(run),
-+      });
-+    }
+       });
+     }
 +    return held.length > 0;
-+  });
-+
+   });
+ 
    const dispatchThreadMutation = Effect.fn("orchestrationV2.dispatch.threadMutation")(function* (
-     command: Extract<
-       OrchestrationV2ServerCommand,
-@@ -5500,13 +5544,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -5683,13 +5714,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
            .map((message) => message.id),
        );
        const automaticQueuedRuns = projection.runs.filter(
@@ -621,7 +629,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
        );
        const pendingRequests = projection.runtimeRequests.filter(
          (request) => request.status === "pending",
-@@ -6672,6 +6720,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -6857,6 +6892,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
      });
      // Archiving ends the guest share, so its waiting files go too.
      yield* releaseGuestAttachments(command, thread.guestShare, updatedThread.guestShare, effects);
@@ -635,7 +643,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
  
      if (
        command.type === "thread.model-selection.set" &&
-@@ -7618,9 +7673,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -7803,9 +7845,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
      readonly senderThreadId?: OrchestrationV2ConversationMessage["senderThreadId"];
      readonly linkedSender?: OrchestrationV2ConversationMessage["linkedSender"];
      readonly idleCompaction?: OrchestrationV2ConversationMessage["idleCompaction"];
@@ -647,7 +655,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
    }) {
      const targetRun = input.projection.runs.find((candidate) => candidate.id === input.targetRunId);
      if (targetRun === undefined) {
-@@ -7773,6 +7830,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -7958,6 +8002,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
            ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
            ...(input.linkedSender === undefined ? {} : { linkedSender: input.linkedSender }),
            ...(input.idleCompaction === undefined ? {} : { idleCompaction: input.idleCompaction }),
@@ -657,7 +665,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
            id: input.messageId,
            threadId: input.command.threadId,
            runId: messageInput.runId,
-@@ -7859,13 +7919,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -8044,13 +8091,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
      const attachmentsNeedRestart =
        input.attachments.length > 0 &&
        session.providerSession.capabilities.turns.activeSteeringAcceptsAttachments === false;
@@ -679,7 +687,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
        }),
      );
  
-@@ -8504,6 +8571,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -8689,6 +8743,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          source !== undefined && (yield* stopReachedRun(command, command.threadId, source.id));
        if (
          source === undefined ||
@@ -688,7 +696,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
          command.dispatchMode.type !== "queue_after_active" ||
          !projection.messages.some(
            (message) => message.id === command.messageId && message.runId === source.id,
-@@ -8738,7 +8807,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -8939,7 +8995,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          : run.id === taskSourceRunId,
      )?.delegatedTaskId;
  
@@ -708,7 +716,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
        const now = yield* DateTime.now;
        const thread: OrchestrationV2AppThread = {
          ...projection.thread,
-@@ -8768,7 +8848,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -8969,7 +9036,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
        command.notification !== undefined ||
        command.delegatedCompletion !== undefined ||
        command.scheduledTaskId !== undefined;
@@ -717,7 +725,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
        const now = yield* DateTime.now;
        const thread: OrchestrationV2AppThread = {
          ...projection.thread,
-@@ -8998,6 +9078,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -9199,6 +9266,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
      ) {
        dispatchMode = { type: "queue_after_active" };
      }
@@ -727,7 +735,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
      let queuedRunStop:
        | { readonly runId: RunId; readonly reason: string; readonly skipsHeldQueue?: true }
        | undefined;
-@@ -9022,6 +9105,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -9223,6 +9293,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          );
          if (
            !unattended &&
@@ -735,7 +743,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
            isLiveRun(target) &&
            goalCommandStopsActiveRun(goalCommand, goal?.status ?? null) &&
            (targetMessage === undefined || !isNativeMaintenanceCommand(targetMessage)) &&
-@@ -9287,7 +9371,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -9488,7 +9559,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
              .get(target.providerInstanceId)
              .pipe(mapDispatchError(command));
            const capabilities = yield* adapter.getCapabilities().pipe(mapDispatchError(command));
@@ -744,7 +752,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
              .decideSteeringExecution({
                commandId: command.commandId,
                threadId: command.threadId,
-@@ -9296,14 +9380,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -9497,14 +9568,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
              })
              .pipe(mapDispatchError(command));
            yield* ensureSteeringMessage(command, command);
@@ -766,7 +774,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
          command,
          events,
          effects,
-@@ -9311,11 +9400,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -9512,11 +9588,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          modelSelection:
            delegatedCompletion === undefined && notification === undefined
              ? modelSelection
@@ -780,7 +788,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
          messageId: command.messageId,
          text: dispatchText,
          ...(command.context ? { context: command.context } : {}),
-@@ -9328,9 +9417,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -9529,9 +9605,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          ...(command.senderThreadId === undefined ? {} : { senderThreadId: command.senderThreadId }),
          ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
          ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
@@ -796,7 +804,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
      }
  
      const activeProviderThread = dispatchProviderThread(
-@@ -9339,6 +9433,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -9540,6 +9621,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
        freshContext,
      );
      const activeRun = projection.runs.find(isActiveRun);
@@ -807,7 +815,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
      // Messages after failed or stopped worktree setup must wait for a worktree,
      // rather than start in the project checkout.
      const latestRun = latestExecutedRun(projection.runs);
-@@ -9377,7 +9475,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -9583,7 +9668,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
        dispatchMode.type === "defer_start" ||
        dispatchMode.type === "start_immediately" ||
        dispatchMode.type === "queue_after_active";
@@ -816,7 +824,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
      // An explicit pick queued ahead reaches the thread only when its run starts. A goal or
      // restart command that stops the active run goes first, so nothing queued applies before it.
      // Buffered provider wakes drain output their own provider already produced.
-@@ -9392,7 +9490,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -9598,7 +9683,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
      if (
        shouldQueue &&
        // A steer whose run ended keeps the thread's selection, as it did before it queued.
@@ -825,7 +833,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
        steerWhenReadyRunId === undefined &&
        command.modelSelection === undefined &&
        queuedRunStop === undefined &&
-@@ -9414,10 +9512,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -9620,10 +9705,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
        command.createdBy === "user" &&
        (command.creationSource === "web" || command.creationSource === "mobile") &&
        command.scheduledTaskId === undefined;
@@ -845,7 +853,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
      const releasedAt = yield* DateTime.now;
      for (const held of heldRunsToRelease) {
        yield* emit(
-@@ -9429,7 +9532,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -9635,7 +9725,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          runId: held.id,
          providerInstanceId: held.providerInstanceId,
          occurredAt: releasedAt,
@@ -854,7 +862,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
        });
      }
      if (shouldQueue) {
-@@ -9443,9 +9546,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -9649,9 +9739,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
        const queueProviderThread =
          activeProviderThread ??
          projection.providerThreads.find(
@@ -866,7 +874,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
          return yield* new OrchestratorDispatchError({
            commandId: command.commandId,
            commandType: command.type,
-@@ -9457,7 +9560,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -9663,7 +9753,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
        const runId = idAllocator.derive.run({ threadId: command.threadId, ordinal });
        const targetProviderThread = freshContext
          ? undefined
@@ -876,7 +884,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
            ? queueProviderThread
            : rootProviderThreadsForProvider(
                projection,
-@@ -9509,7 +9613,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -9715,7 +9806,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
        const attemptId = idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 });
        const rootNodeId = idAllocator.derive.rootNode({ runId });
        const checkpointScope =
@@ -885,7 +893,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
            ? null
            : yield* resolveCheckpointCwd(projection.thread, modelSelection).pipe(
                Effect.flatMap((cwd) =>
-@@ -9536,7 +9640,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -9742,7 +9833,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                ),
              );
        const queueIsHeld = projection.runs.some(
@@ -895,9 +903,9 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
 +          candidate.queueHeld === true &&
 +          candidate.heldWhileSnoozedOrSettled !== true,
        );
-       // Buffered wakes need a T3 run for output the CLI already started producing.
-       // Stop still holds wakes that arrive before the active run settles.
-@@ -9596,15 +9703,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+       // A fresh occurrence must not inherit another message's hold between consecutive failures.
+       // Stop still holds both scheduled runs and buffered wakes.
+@@ -9804,15 +9898,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          ...(command.explicitQueue === true ? { explicitQueue: true as const } : {}),
          ...(steerWhenReadyRunId === undefined ? {} : { steerWhenReadyRunId }),
          // A restart cancels its run; nobody knows whether the provider read the steer, so a person decides.
@@ -906,7 +914,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
 -        steerFollowUpSource?.status === "cancelled" ||
 -        (heldRunsToRelease.length === 0 &&
 -          queueIsHeld &&
--          !wakeSkipsHold &&
+-          !skipsInheritedHold &&
 -          queuedRunStop?.skipsHeldQueue !== true)
 -          ? { queueHeld: true }
 -          : {}),
@@ -917,14 +925,15 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
 +              steerFollowUpSource?.status === "cancelled" ||
 +              (!heldRunsToRelease.some((run) => run.heldWhileSnoozedOrSettled !== true) &&
 +                queueIsHeld &&
-+                !wakeSkipsHold &&
++                !skipsInheritedHold &&
 +                queuedRunStop?.skipsHeldQueue !== true)
 +            ? { queueHeld: true }
 +            : {}),
++>>>>>>> 51b53f9968d (🔕 Hold agent messages to snoozed or settled threads)
          queuePosition:
            queuedRunStop !== undefined
              ? 1
-@@ -9673,6 +9782,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -9881,6 +9978,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          ...(command.senderThreadId === undefined ? {} : { senderThreadId: command.senderThreadId }),
          ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
          ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
@@ -934,7 +943,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
          ...(followsThreadSelection ? { followsThreadSelection: true as const } : {}),
          id: command.messageId,
          threadId: command.threadId,
-@@ -9721,8 +9833,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -9929,8 +10029,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
              providerInstanceId: queued.providerInstanceId,
              occurredAt: now,
              payload: {
@@ -944,7 +953,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
                queuePosition: (queued.queuePosition ?? queued.ordinal) + 1,
              },
            });
-@@ -10140,6 +10251,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -10351,6 +10450,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
          ...(command.linkOrigin === undefined ? {} : { linkOrigin: command.linkOrigin }),
          ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
@@ -954,7 +963,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
          ...(followsThreadSelection ? { followsThreadSelection: true as const } : {}),
          id: command.messageId,
          threadId: command.threadId,
-@@ -11010,6 +11124,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -11224,6 +11326,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
        ...(command.senderThreadId === undefined ? {} : { senderThreadId: command.senderThreadId }),
        ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
        ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
@@ -964,7 +973,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
        id: command.messageId,
        threadId: command.threadId,
        runId,
-@@ -14276,6 +14393,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -14505,6 +14610,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
        ...(queuedMessage.idleCompaction === undefined
          ? {}
          : { idleCompaction: queuedMessage.idleCompaction }),
@@ -974,7 +983,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
        forceRestart: false,
      });
    });
-@@ -14777,7 +14897,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -15006,7 +15114,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
      ) {
        return "has a pending approval";
      }
@@ -985,7 +994,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
      const queuedMessages =
        queuedRuns.length === 0
          ? []
-@@ -15210,7 +15332,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -15439,7 +15549,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          runId: run.id,
          providerInstanceId: run.providerInstanceId,
          occurredAt: now,
@@ -994,7 +1003,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
        });
      }
    });
-@@ -19160,8 +19282,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -19396,8 +19506,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
              providerInstanceId: run.providerInstanceId,
              occurredAt: now,
              payload: {
@@ -1004,7 +1013,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
                ...(position === -1 ? {} : { queuePosition: position + 1 }),
              },
            });
-@@ -19179,6 +19300,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -19415,6 +19524,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          }
          break;
        }
@@ -1033,7 +1042,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
        case "queued-run.reorder":
          yield* dispatchQueuedRunReorder(command, events);
          break;
-@@ -19308,6 +19451,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -19544,6 +19675,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
            }),
        ),
      );
@@ -1043,7 +1052,7 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
      if (command.type === "queue.resume" || command.type === "queued-run.start") {
        yield* mapDispatchError(command)(
          startNextQueuedRun(command.threadId, {
-@@ -19615,6 +19761,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -19892,6 +20026,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          }
        }
      }
@@ -1060,18 +1069,18 @@ index f3c8cb7c1287816e1f58700418b06e442396846d..f000deb01a61ff79459687936c9a6b65
        command.type === "queue.resume" ||
        command.type === "queued-run.start" ||
 diff --git a/apps/server/src/orchestration-v2/ProjectionStore.ts b/apps/server/src/orchestration-v2/ProjectionStore.ts
-index 9004763981a6875c3fc770ed434c5d8d9a2d44d3..f31873418699b21309f09cfec56e293d56bdd8ef 100644
+index 29c7b7314374d5448691278465179de2a85db54a..d1494293dec527ec1d0664c6e1eed1083761182b 100644
 --- a/apps/server/src/orchestration-v2/ProjectionStore.ts
 +++ b/apps/server/src/orchestration-v2/ProjectionStore.ts
-@@ -143,6 +143,7 @@ import {
- } from "./deferredCommandMessage.ts";
+@@ -144,6 +144,7 @@ import {
  import { cjkSearchPairs, readableSearchText } from "./messageSearchIndex.ts";
+ import { PULL_REQUEST_WATCH_CANDIDATE_CONDITION } from "./pullRequestWatch.ts";
  import { LINKED_QUESTIONS_SET_RECEIPT_TYPES } from "./linkedQuestionsOff.ts";
 +import { isHeldWhileResting } from "./restHold.ts";
  import {
    OPEN_REMOTE_DELEGATED_TASK,
    REMOTE_DELEGATED_TASK_CONDITION,
-@@ -273,6 +274,12 @@ export type ProjectionLimitRecoveryCandidate = Pick<
+@@ -274,6 +275,12 @@ export type ProjectionLimitRecoveryCandidate = Pick<
  
  type LimitRecoveryRow = ProjectionLimitRecoveryCandidate & { readonly latestRunModel: string };
  
@@ -1084,7 +1093,7 @@ index 9004763981a6875c3fc770ed434c5d8d9a2d44d3..f31873418699b21309f09cfec56e293d
  export interface LinkedQuestionCandidate extends LinkedQuestionsThread {
    readonly threadId: ThreadId;
    readonly projectId: ProjectId;
-@@ -981,6 +988,10 @@ export interface ProjectionStoreV2Shape {
+@@ -998,6 +1005,10 @@ export interface ProjectionStoreV2Shape {
    readonly getLimitRecoveryWakeAt: (
      now: DateTime.Utc,
    ) => Effect.Effect<number | null, ProjectionStoreV2Error>;
@@ -1095,7 +1104,7 @@ index 9004763981a6875c3fc770ed434c5d8d9a2d44d3..f31873418699b21309f09cfec56e293d
    readonly getSettlementCandidates: (
      threadId?: ThreadId,
    ) => Effect.Effect<ReadonlyArray<ProjectionSettlementCandidate>, ProjectionStoreV2Error>;
-@@ -2422,7 +2433,10 @@ export function threadShellFromProjection(
+@@ -2458,7 +2469,10 @@ export function threadShellFromProjection(
        pendingRuntimeRequest = waitingCard;
      }
    }
@@ -1107,7 +1116,7 @@ index 9004763981a6875c3fc770ed434c5d8d9a2d44d3..f31873418699b21309f09cfec56e293d
    const pendingBackgroundTasks = derivePendingBackgroundWork({
      latestRun,
      providerThreads: projection.providerThreads,
-@@ -7244,6 +7258,49 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
+@@ -7356,6 +7370,49 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
          WHERE ${providerThreadHasPendingBackgroundTasks}
        )
      `;
@@ -1157,7 +1166,7 @@ index 9004763981a6875c3fc770ed434c5d8d9a2d44d3..f31873418699b21309f09cfec56e293d
  
      const getRecoveryThreadIds = Effect.fn("ProjectionStore.getRecoveryThreadIds")(
        function* (
-@@ -12142,6 +12199,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
+@@ -12332,6 +12389,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
          )
        )`;
      };
@@ -1172,7 +1181,7 @@ index 9004763981a6875c3fc770ed434c5d8d9a2d44d3..f31873418699b21309f09cfec56e293d
      // Mirrors isSilentRunForShell.
      const isSilentShellRun = (alias: string) => {
        const run = sql.literal(alias);
-@@ -12303,7 +12368,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
+@@ -12493,7 +12558,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
            authored
              ? sql`AND json_extract(message.payload_json, '$.createdBy') = 'user'
                    AND json_extract(message.payload_json, '$.scheduledTaskId') IS NULL`
@@ -1181,7 +1190,7 @@ index 9004763981a6875c3fc770ed434c5d8d9a2d44d3..f31873418699b21309f09cfec56e293d
          }
          AND NOT ${isIdleCompactionMessage("message")}
        ORDER BY message.updated_at DESC, message.message_id DESC
-@@ -12809,6 +12874,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
+@@ -12999,6 +13064,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                  FROM orchestration_v2_projection_messages message
                  WHERE message.thread_id = t.thread_id AND message.role = 'user'
                    AND NOT ${isIdleCompactionMessage("message")}
@@ -1189,7 +1198,7 @@ index 9004763981a6875c3fc770ed434c5d8d9a2d44d3..f31873418699b21309f09cfec56e293d
                  ORDER BY message.updated_at DESC, message.message_id DESC
                  LIMIT 1
                ) AS latest_user_message_at,
-@@ -14180,6 +14246,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
+@@ -14380,6 +14446,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
        getProviderControlContext: readOnReader(getProviderControlContext),
        getLimitRecoveryCandidates: readOnReader(getLimitRecoveryCandidates),
        getLimitRecoveryWakeAt: readOnReader(getLimitRecoveryWakeAt),
@@ -2631,10 +2640,10 @@ index 0000000000000000000000000000000000000000..08e79f62e010301bde345972ff2ab00e
 +  ),
 +);
 diff --git a/apps/server/src/orchestration-v2/ThreadManagementService.ts b/apps/server/src/orchestration-v2/ThreadManagementService.ts
-index 7d39cd4a8af7e812a043b4a1bc8fe1de4dab3748..8f0e08ab43a2962040210307dea17984e9c24497 100644
+index afe61493f22e16c3f021582ca082d37d01b4fff0..eeff3ed01a86ea5e6ab7ffe83b8d94bd39841402 100644
 --- a/apps/server/src/orchestration-v2/ThreadManagementService.ts
 +++ b/apps/server/src/orchestration-v2/ThreadManagementService.ts
-@@ -190,12 +190,14 @@ export interface ThreadManagementSendInput {
+@@ -191,12 +191,14 @@ export interface ThreadManagementSendInput {
    readonly freshContext?: boolean;
    /** Ask the run for a result as data matching this JSON Schema; it is queued, never steered. */
    readonly outputSchema?: Readonly<Record<string, Schema.Json>>;
@@ -2649,7 +2658,7 @@ index 7d39cd4a8af7e812a043b4a1bc8fe1de4dab3748..8f0e08ab43a2962040210307dea17984
    readonly message: OrchestrationV2ConversationMessage;
    readonly run: OrchestrationV2Run;
    readonly turnItem: Extract<OrchestrationV2TurnItem, { readonly type: "user_message" }> | null;
-@@ -1092,6 +1094,7 @@ const make = Effect.gen(function* () {
+@@ -1099,6 +1101,7 @@ const make = Effect.gen(function* () {
        dispatchMode,
        ...(mode === "auto" ? { deliveryIntent: "auto" } : {}),
        ...(mode === "queue" ? { explicitQueue: true as const } : {}),
@@ -2657,7 +2666,7 @@ index 7d39cd4a8af7e812a043b4a1bc8fe1de4dab3748..8f0e08ab43a2962040210307dea17984
        createdBy: input.createdBy,
        creationSource: input.creationSource,
      });
-@@ -1151,6 +1154,7 @@ const make = Effect.gen(function* () {
+@@ -1158,6 +1161,7 @@ const make = Effect.gen(function* () {
            DateTime.toEpochMillis(turnItem.completedAt) > DateTime.toEpochMillis(turnItem.startedAt);
      return {
        dispatch: dispatched,
@@ -2665,6 +2674,18 @@ index 7d39cd4a8af7e812a043b4a1bc8fe1de4dab3748..8f0e08ab43a2962040210307dea17984
        message,
        run,
        turnItem,
+diff --git a/apps/server/src/orchestration-v2/ThreadSettlementService.ts b/apps/server/src/orchestration-v2/ThreadSettlementService.ts
+index 7def8ea158e45b5e45f314d9abd34b5bafa45050..a4a5c9740490adfa6535c0d2690bdf3e10f9688e 100644
+--- a/apps/server/src/orchestration-v2/ThreadSettlementService.ts
++++ b/apps/server/src/orchestration-v2/ThreadSettlementService.ts
+@@ -1083,7 +1083,6 @@ export const make = Effect.gen(function* () {
+         settled.linkedQuestionOf == null &&
+         settleActionRunAt.get(threadId) !== toMillis(settled.settledAt) &&
+         // Even a claimed sibling needs a waiter in case the covering shell fails to write.
+->>>>>>> 5006c213bd8 (🧹 Settle question threads when their answer ends)
+         (yield* pendingSettleScripts.enqueue(threadId, settled.settledAt))
+           ? settled.settledAt
+           : null;
 diff --git a/apps/server/src/orchestration-v2/restHold.ts b/apps/server/src/orchestration-v2/restHold.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..4fa6c52736fb7fa0aa3469589e9bbd0b53f8ff11
@@ -2692,7 +2713,7 @@ index 0000000000000000000000000000000000000000..4fa6c52736fb7fa0aa3469589e9bbd0b
 +  );
 +}
 diff --git a/apps/server/src/orchestration-v2/runtimeLayer.ts b/apps/server/src/orchestration-v2/runtimeLayer.ts
-index b30003569ad5f7041a460348139ce82a87e56590..192b80096d9c7d994cc4b3563f2715b47925e403 100644
+index 424b083a9111bb5d730a19ef71c0c184c5902885..fd7126a02d102922c0f821c11373d44a36a61dc2 100644
 --- a/apps/server/src/orchestration-v2/runtimeLayer.ts
 +++ b/apps/server/src/orchestration-v2/runtimeLayer.ts
 @@ -1,5 +1,6 @@
@@ -2702,7 +2723,7 @@ index b30003569ad5f7041a460348139ce82a87e56590..192b80096d9c7d994cc4b3563f2715b4
  import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
  import * as Scheduler from "../scheduling/Scheduler.ts";
  import * as Layer from "effect/Layer";
-@@ -455,6 +456,9 @@ export const layerProduction = Layer.mergeAll(
+@@ -456,6 +457,9 @@ export const layerProduction = Layer.mergeAll(
    UsageLimitRecoveryWorker.layer.pipe(
      Layer.provide(Layer.merge(layerThreadManagementProvided, layerOrchestratorProvided)),
    ),
@@ -2725,10 +2746,10 @@ index e6c9901f299754feecac7842a686798602539f20..4a11e6ba38ff9f683028a66b419ed0fc
                  id: input.messageId,
                  threadId: input.threadId,
 diff --git a/apps/server/src/peer/RemoteDelegation.test.ts b/apps/server/src/peer/RemoteDelegation.test.ts
-index 94818daa0492326a91e0e00f6234f1a36b0981e9..b4fae2952eb8db0cab19fe959d5edc0243fd9c73 100644
+index a29fcc865c99e518eaeb717cb2dcaa8e4aeb5272..090a4823f8785b828c549b738f35a277ada740d7 100644
 --- a/apps/server/src/peer/RemoteDelegation.test.ts
 +++ b/apps/server/src/peer/RemoteDelegation.test.ts
-@@ -583,6 +583,7 @@ const boxToolkitLayer = (thread: BoxThread) => {
+@@ -589,6 +589,7 @@ const boxToolkitLayer = (thread: BoxThread) => {
        Ref.update(thread.sent, (seen) => [...seen, input.text]).pipe(
          Effect.as({
            dispatch: { sequence: 0, storedEvents: [] },
@@ -2748,10 +2769,10 @@ index 8a86cf60971a55729989ae274c4e2498c5016526..0d8f590d8b6477470fb741ad1a8b33a4
 +  "mcpToolListJsonBytes": 66965
  }
 diff --git a/packages/contracts/src/orchestrationV2.ts b/packages/contracts/src/orchestrationV2.ts
-index 2f9b2a857da7fb90d2060442810f262b52081e16..e21ece6c5b29d4d243d53a0654b37aed173e449e 100644
+index 8d518ea84038dbb9da3fdf9bdf722c58b50f4f23..8473c668fcd16889f548c379d86de44ca3bcbe5e 100644
 --- a/packages/contracts/src/orchestrationV2.ts
 +++ b/packages/contracts/src/orchestrationV2.ts
-@@ -979,6 +979,7 @@ export const OrchestrationV2Run = Schema.Struct({
+@@ -981,6 +981,7 @@ export const OrchestrationV2Run = Schema.Struct({
    status: OrchestrationV2RunStatus,
    queuePosition: Schema.optional(Schema.NullOr(PositiveInt)),
    queueHeld: Schema.optional(Schema.Boolean),
@@ -2759,7 +2780,7 @@ index 2f9b2a857da7fb90d2060442810f262b52081e16..e21ece6c5b29d4d243d53a0654b37aed
    /** The sender asked for a separate turn; it holds back later auto sends only once it has waited a while. */
    explicitQueue: Schema.optional(Schema.Literal(true)),
    steerWhenReadyRunId: Schema.optional(RunId),
-@@ -1750,6 +1751,7 @@ export const OrchestrationV2ConversationMessage = Schema.Struct({
+@@ -1754,6 +1755,7 @@ export const OrchestrationV2ConversationMessage = Schema.Struct({
    /** A linked machine's question; only the server sets it. */
    linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
    idleCompaction: Schema.optional(OrchestrationV2IdleCompaction),
@@ -2767,7 +2788,7 @@ index 2f9b2a857da7fb90d2060442810f262b52081e16..e21ece6c5b29d4d243d53a0654b37aed
    /**
     * The message is the script a provider-native workflow run executes, not prose. Clients show
     * the workflow's opening instead and keep the script behind a disclosure.
-@@ -3953,6 +3955,7 @@ export const OrchestrationV2Command = Schema.Union([
+@@ -3957,6 +3959,7 @@ export const OrchestrationV2Command = Schema.Union([
      usageLimitRecoveryRequestId: Schema.optional(CommandId),
      deliveryIntent: Schema.optional(Schema.Literals(["auto", "steer", "restart"])),
      explicitQueue: Schema.optional(Schema.Literal(true)),
@@ -2775,7 +2796,7 @@ index 2f9b2a857da7fb90d2060442810f262b52081e16..e21ece6c5b29d4d243d53a0654b37aed
      delegatedCompletion: Schema.optional(
        Schema.Struct({
          parentRunId: RunId,
-@@ -4176,6 +4179,11 @@ export type OrchestrationV2Command = typeof OrchestrationV2Command.Type;
+@@ -4180,6 +4183,11 @@ export type OrchestrationV2Command = typeof OrchestrationV2Command.Type;
  
  // Excluded from dispatchCommand so only the server can send these.
  const OrchestrationV2InternalCommand = Schema.Union([
@@ -2788,10 +2809,10 @@ index 2f9b2a857da7fb90d2060442810f262b52081e16..e21ece6c5b29d4d243d53a0654b37aed
    Schema.Struct({
      type: Schema.Literal("run.output.submit"),
 diff --git a/packages/contracts/src/orchestratorMcp.ts b/packages/contracts/src/orchestratorMcp.ts
-index 1af0e8cd864c6413a159c3d4205529bf0e9ae670..c6f089e1a797643182e4af6ca81d8cf1ace028b2 100644
+index 3bfc27d388c7d7596f3bd0a528c641c0a43f6b57..20eb637f28a403053c37224016edcfaaeb3a7c2c 100644
 --- a/packages/contracts/src/orchestratorMcp.ts
 +++ b/packages/contracts/src/orchestratorMcp.ts
-@@ -658,6 +658,13 @@ export const OrchestratorMcpThreadSendResult = Schema.Struct({
+@@ -661,6 +661,13 @@ export const OrchestratorMcpThreadSendResult = Schema.Struct({
    delivery: Schema.Literals(["started", "queued", "steered", "restarted"]),
    /** With `steered`: whether the provider has read the message yet. */
    read: Schema.optional(Schema.Boolean),

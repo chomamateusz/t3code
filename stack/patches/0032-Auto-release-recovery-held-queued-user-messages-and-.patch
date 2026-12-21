@@ -43,6 +43,8 @@ Tests:
 Fix: Assert that restart-held follow-ups wait for recovery, then run after its clean completion, matching the auto-release promise.
 
 Port to 3419a689e7: heldForRecoveryOfRunId sits beside upstream's reworded explicitQueue field, and the Resume queue failure toast resolves through useMessages after upstream removed the global m. The Tests list names the restart story the patch already updated and drops a recovery-service test file that never existed.
+
+Port to f4710dbb115: Reconciled this patch with upstream changes while preserving its behavior.
 ---
  .../src/orchestration-v2/Orchestrator.ts      | 122 ++++-
  .../ProviderRuntimeRecoveryService.ts         |  83 +++-
@@ -55,10 +57,10 @@ Port to 3419a689e7: heldForRecoveryOfRunId sits beside upstream's reworded expli
  8 files changed, 843 insertions(+), 28 deletions(-)
 
 diff --git a/apps/server/src/orchestration-v2/Orchestrator.ts b/apps/server/src/orchestration-v2/Orchestrator.ts
-index f000deb01a61ff79459687936c9a6b651e4121c0..8541de55f69a32f91e8f495375f142b96fcce65b 100644
+index a16d361548e3a5627390ea9de5c06b0eff74649a..b0482ca4edef2f6c0c77c739649d8c55f0481f5e 100644
 --- a/apps/server/src/orchestration-v2/Orchestrator.ts
 +++ b/apps/server/src/orchestration-v2/Orchestrator.ts
-@@ -1268,10 +1268,37 @@ function nextQueuedRun(
+@@ -1287,10 +1287,37 @@ function nextQueuedRun(
  }
  
  function releasedQueuedRun(run: OrchestrationV2Run): OrchestrationV2Run {
@@ -97,7 +99,7 @@ index f000deb01a61ff79459687936c9a6b651e4121c0..8541de55f69a32f91e8f495375f142b9
  // Delegated completions, monitor notifications and queued messages that name no model never choose a
  // model, so a queued one runs on the thread's current pick rather than the one frozen at queue time.
  function followsCurrentConversation(
-@@ -3068,6 +3095,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -3123,6 +3150,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                  );
                });
          const now = yield* DateTime.now;
@@ -105,8 +107,8 @@ index f000deb01a61ff79459687936c9a6b651e4121c0..8541de55f69a32f91e8f495375f142b9
 +          providerFailed && !worktreeMissing && !instanceDisabled ? failedRun?.id : undefined;
          yield* writeSystemEvents(
            projection.runs
-             .filter((run) => run.status === "queued" && !wakes.some((wake) => wake.id === run.id))
-@@ -3077,7 +3106,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+             .filter((run) => run.status === "queued" && !unheld.includes(run))
+@@ -3132,7 +3161,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                runId: run.id,
                providerInstanceId: run.providerInstanceId,
                occurredAt: now,
@@ -119,8 +121,8 @@ index f000deb01a61ff79459687936c9a6b651e4121c0..8541de55f69a32f91e8f495375f142b9
 +                  : { ...withoutRecoveryHold(run), queueHeld: true },
              })),
          );
-         return wakes.length > 0;
-@@ -3299,7 +3333,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         return unheld.length > 0;
+@@ -3383,7 +3417,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                runId: run.id,
                providerInstanceId: run.providerInstanceId,
                occurredAt: now,
@@ -129,7 +131,7 @@ index f000deb01a61ff79459687936c9a6b651e4121c0..8541de55f69a32f91e8f495375f142b9
              })),
          );
          return;
-@@ -3997,6 +4031,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -4081,6 +4115,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
  
    // A hold waits for a person to review what they queued. Nobody reviews messages from agents,
    // the server or scheduled tasks, so a later completed run releases those unless it was stopped.
@@ -137,7 +139,7 @@ index f000deb01a61ff79459687936c9a6b651e4121c0..8541de55f69a32f91e8f495375f142b9
    const releaseUnattendedHolds = Effect.fn("Orchestrator.releaseUnattendedHolds")(function* (
      threadId: ThreadId,
      completedRunId: RunId,
-@@ -4015,12 +4050,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -4099,12 +4134,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
      );
      // Only the newest run completing shows the thread moved past the hold; a late or
      // bookkeeping update to an older run, overtaken by a failure or Stop, does not.
@@ -162,7 +164,7 @@ index f000deb01a61ff79459687936c9a6b651e4121c0..8541de55f69a32f91e8f495375f142b9
      const { messages } = projection;
      const unattended = new Set(
        messages
-@@ -4028,9 +4074,45 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -4112,9 +4158,45 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          .map((message) => message.id),
      );
      const now = yield* DateTime.now;
@@ -211,7 +213,7 @@ index f000deb01a61ff79459687936c9a6b651e4121c0..8541de55f69a32f91e8f495375f142b9
      if (released.length === 0) return;
      yield* writeSystemEvents(
        released.map((run) => ({
-@@ -4039,7 +4121,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -4123,7 +4205,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          runId: run.id,
          providerInstanceId: run.providerInstanceId,
          occurredAt: now,
@@ -220,7 +222,7 @@ index f000deb01a61ff79459687936c9a6b651e4121c0..8541de55f69a32f91e8f495375f142b9
        })),
      );
    });
-@@ -14822,6 +14904,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -15038,6 +15120,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
        },
      });
      const now = yield* DateTime.now;
@@ -247,7 +249,7 @@ index f000deb01a61ff79459687936c9a6b651e4121c0..8541de55f69a32f91e8f495375f142b9
      yield* Effect.forEach(
        absorbed,
        ({ run }) => emitQueuedRunCancellation({ command, events, projection, run, now }),
-@@ -15986,14 +16088,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -16202,14 +16304,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          );
          continue;
        }
@@ -265,7 +267,7 @@ index f000deb01a61ff79459687936c9a6b651e4121c0..8541de55f69a32f91e8f495375f142b9
      }
      const pullRequests = thread.pullRequests ?? [];
 diff --git a/apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts b/apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts
-index f10dabffe30e28285f36dc55f44d732496adbf1c..3710861f34a77d1f0524cc8c68ea8b8ecf1062c0 100644
+index 08be24ed7bd6d4d8e46f8beea24947675c0b67d6..b1d3bac298947666feefb20a4e0957c0aa77b089 100644
 --- a/apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts
 +++ b/apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts
 @@ -1,3 +1,4 @@
@@ -281,7 +283,7 @@ index f10dabffe30e28285f36dc55f44d732496adbf1c..3710861f34a77d1f0524cc8c68ea8b8e
    type OrchestrationV2RestartCancelledBackgroundWork,
    type OrchestrationV2Subagent,
    type OrchestrationV2ThreadProjection,
-@@ -582,6 +584,75 @@ export const make = Effect.gen(function* () {
+@@ -606,6 +608,75 @@ export const make = Effect.gen(function* () {
          });
        }
        runs = runs.filter((run) => !keptRuns.some((kept) => kept.id === run.id));
@@ -357,7 +359,7 @@ index f10dabffe30e28285f36dc55f44d732496adbf1c..3710861f34a77d1f0524cc8c68ea8b8e
        const heldRuns = [
          ...retryableRuns,
          ...queuedRunsInDeliveryOrder({ runs: queuedRuns, messages: queuedMessages }),
-@@ -592,6 +663,10 @@ export const make = Effect.gen(function* () {
+@@ -616,6 +687,10 @@ export const make = Effect.gen(function* () {
            continue;
          }
          if (run.queueHeld === true && retryableRuns.length === 0) continue;
@@ -368,7 +370,7 @@ index f10dabffe30e28285f36dc55f44d732496adbf1c..3710861f34a77d1f0524cc8c68ea8b8e
          events.push({
            id: yield* allocateEventId(),
            type: "run.updated",
-@@ -603,6 +678,7 @@ export const make = Effect.gen(function* () {
+@@ -627,6 +702,7 @@ export const make = Effect.gen(function* () {
              ...run,
              status: "queued",
              queueHeld: true,
@@ -376,7 +378,7 @@ index f10dabffe30e28285f36dc55f44d732496adbf1c..3710861f34a77d1f0524cc8c68ea8b8e
              ...(retryableRuns.length === 0 ? {} : { queuePosition: index + 1 }),
            },
          });
-@@ -1004,13 +1080,6 @@ export const make = Effect.gen(function* () {
+@@ -1028,13 +1104,6 @@ export const make = Effect.gen(function* () {
            },
          });
        }
@@ -391,7 +393,7 @@ index f10dabffe30e28285f36dc55f44d732496adbf1c..3710861f34a77d1f0524cc8c68ea8b8e
        // Normal upgrades must not exhaust an unfinished turn's crash allowance.
        if (
 diff --git a/apps/server/src/orchestration-v2/runtimeLayer.test.ts b/apps/server/src/orchestration-v2/runtimeLayer.test.ts
-index 7560ef82b5c6bda8c97b53f509becac5db0e08eb..a00e9f39bde822171d7fba0c30d4e1fc62eac877 100644
+index b3f292ee04860c9c6ff0909fdd76557e38896b0c..1de4cb9a9533b846ca37033bf9eca230693589c9 100644
 --- a/apps/server/src/orchestration-v2/runtimeLayer.test.ts
 +++ b/apps/server/src/orchestration-v2/runtimeLayer.test.ts
 @@ -4534,6 +4534,435 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
@@ -866,12 +868,12 @@ index 903cc8f0714ed2de1f856810df7787530487dcdb..f6f7d2e24db8fd11156f80ced87fec38
      },
    );
 diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
-index 3d83107f9c2563a30370d0ea70eb5e91c8ee76a9..fa4d81768596453466eb92e2d912e3dff4a3d1d8 100644
+index 0570e4e27c013618906ba88b60246244bc682921..6456ea61761b78389c05d2278b276585a9768fad 100644
 --- a/apps/web/src/components/ChatView.tsx
 +++ b/apps/web/src/components/ChatView.tsx
-@@ -3895,6 +3895,13 @@ export default function ChatView(props: ChatViewProps) {
-           optimisticMessages={optimisticUserMessages}
+@@ -3896,6 +3896,13 @@ export default function ChatView(props: ChatViewProps) {
            editingRunId={queuedRunEdit.editingRunId}
+           isSavingEdit={queuedRunEdit.isSaving}
            workspaceMissing={missingWorkspace !== null}
 +          onResumeQueue={resumableRunId !== null ? onComposerResumeStable : undefined}
 +          isResumingQueue={isResuming}
@@ -884,10 +886,10 @@ index 3d83107f9c2563a30370d0ea70eb5e91c8ee76a9..fa4d81768596453466eb92e2d912e3df
              { openQuestionCount: pendingUserInputs.length },
              messages,
 diff --git a/apps/web/src/components/chat/QueuedRunsControl.browser.test.tsx b/apps/web/src/components/chat/QueuedRunsControl.browser.test.tsx
-index b51d399b22a1ba6f0ac8e8a726783f56e09cbd9a..555b212f259c99ade771b7d76174ff30e16aab15 100644
+index c6b5e3a744ecfc217a9f970ab549deac56a4204f..ab79a3fd9f740e4686e5e000b3d457b9531926e7 100644
 --- a/apps/web/src/components/chat/QueuedRunsControl.browser.test.tsx
 +++ b/apps/web/src/components/chat/QueuedRunsControl.browser.test.tsx
-@@ -503,3 +503,129 @@ it("shows a queued code fragment with its first line's indentation", async () =>
+@@ -505,3 +505,129 @@ it("shows a queued code fragment with its first line's indentation", async () =>
    await expect.element(bubble).toBeVisible();
    expect(bubble.element().textContent).toBe(fragment);
  });
@@ -1018,7 +1020,7 @@ index b51d399b22a1ba6f0ac8e8a726783f56e09cbd9a..555b212f259c99ade771b7d76174ff30
 +  await expect.element(page.getByText("Queue paused", { exact: true })).not.toBeInTheDocument();
 +});
 diff --git a/apps/web/src/components/chat/QueuedRunsControl.tsx b/apps/web/src/components/chat/QueuedRunsControl.tsx
-index 190365bcf39b95705a7b1b105a0cfffb15cebaee..b71e3337fe38004f1f55c389135f732f6d70f2f8 100644
+index 41b25cc07bac10b649d8dcc791be7ca8bf2247a4..5825de2c8ba81e47ed8a4e6eb18778586716518b 100644
 --- a/apps/web/src/components/chat/QueuedRunsControl.tsx
 +++ b/apps/web/src/components/chat/QueuedRunsControl.tsx
 @@ -36,7 +36,9 @@ import {
@@ -1031,8 +1033,8 @@ index 190365bcf39b95705a7b1b105a0cfffb15cebaee..b71e3337fe38004f1f55c389135f732f
    XIcon,
  } from "lucide-react";
  import * as DateTime from "effect/DateTime";
-@@ -114,6 +116,9 @@ export function QueuedRunsControl({
-   readonly editingRunId: RunId | null;
+@@ -115,6 +117,9 @@ export function QueuedRunsControl({
+   readonly isSavingEdit?: boolean;
    /** Set while something else holds the composer, such as an open question. */
    readonly workspaceMissing?: boolean;
 +  readonly onResumeQueue?: (() => Promise<void> | void) | undefined;
@@ -1041,7 +1043,7 @@ index 190365bcf39b95705a7b1b105a0cfffb15cebaee..b71e3337fe38004f1f55c389135f732f
    readonly editBlockedReason: string | null;
    readonly onEditQueuedRun: (request: EditQueuedRunRequest) => void;
    readonly onCancelEdit: () => void;
-@@ -293,6 +298,45 @@ export function QueuedRunsControl({
+@@ -294,6 +299,45 @@ export function QueuedRunsControl({
      });
    };
  
@@ -1087,7 +1089,7 @@ index 190365bcf39b95705a7b1b105a0cfffb15cebaee..b71e3337fe38004f1f55c389135f732f
    const sendEach = async () => {
      const [first] = queuedRunIds;
      if (first === undefined || sendEachBlockedReason !== null || steerInFlightRef.current) return;
-@@ -399,14 +443,49 @@ export function QueuedRunsControl({
+@@ -401,14 +445,49 @@ export function QueuedRunsControl({
        className="relative mx-auto flex w-full max-w-(--chat-content-max-width) flex-col gap-2 pb-4"
      >
        <span className="sr-only" aria-live="polite">
@@ -1145,10 +1147,10 @@ index 190365bcf39b95705a7b1b105a0cfffb15cebaee..b71e3337fe38004f1f55c389135f732f
          {visibleItems.map((item, position) => {
            const previewText = isAttachmentOnlyBootstrapPrompt(item.text)
 diff --git a/packages/contracts/src/orchestrationV2.ts b/packages/contracts/src/orchestrationV2.ts
-index e21ece6c5b29d4d243d53a0654b37aed173e449e..c72653040b3bc4950d84d8255d75fbf67b3bb75b 100644
+index 8473c668fcd16889f548c379d86de44ca3bcbe5e..673ea75a7118a89fa84e4c4273621d32824190e8 100644
 --- a/packages/contracts/src/orchestrationV2.ts
 +++ b/packages/contracts/src/orchestrationV2.ts
-@@ -980,6 +980,7 @@ export const OrchestrationV2Run = Schema.Struct({
+@@ -982,6 +982,7 @@ export const OrchestrationV2Run = Schema.Struct({
    queuePosition: Schema.optional(Schema.NullOr(PositiveInt)),
    queueHeld: Schema.optional(Schema.Boolean),
    heldWhileSnoozedOrSettled: Schema.optional(Schema.Literal(true)),

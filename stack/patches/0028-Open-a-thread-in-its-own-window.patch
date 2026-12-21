@@ -130,6 +130,8 @@ Lint: Use the explicit desktop bridge, real connection runtime, router and app s
 Port to ed917ee4b86d: Adapt the preflight fixture to the current ready result and retain thread navigation, settings and preview-subscription assertions.
 
 Port to 3419a689e7: upstream moved the startup notices and route commands from appInit.tsx into AppRoot.tsx's AppNotifications, so the main-window-only gate for background announcements, the legacy migration toast, permission notices, guide run notifications and the desktop update notice moves there; chat route commands, command palette commands and host freeze toasts run in every window. appInit.tsx keeps its gates for keybinding toasts, thread notifications, previews, browser profile reporting, the thread-visited migration and the SSH password prompt queue. Upstream shows the HTML context menu on macOS, so localApi.ts loads the app-window icon only for the native menu on Windows and Linux. DesktopWindow.ts carries upstream's composition tracking, scrollBounce, pop-out concealment and focused-webview quit shortcut inside the shared app-window wiring. useOpenThreadWindow.ts takes messages from useMessages, and appInit.browser.test.tsx builds its client runtime from ClientState.layer(). DesktopWindow.test.ts drops the splash scenario and the Ctrl+wheel case that upstream deleted. GitHubStarPrompt.tsx stays hidden in secondary windows.
+
+Port to 965bb27cd41: Reconciled this patch with upstream changes while preserving its behavior.
 ---
  apps/desktop/src/app/DesktopApp.test.ts       |   2 +-
  apps/desktop/src/app/DesktopLifecycle.test.ts |  10 +-
@@ -162,6 +164,7 @@ Port to 3419a689e7: upstream moved the startup notices and route commands from a
  .../src/window/RemoteRequestHeaders.ts        |  28 +-
  apps/desktop/src/window/ThreadWindows.test.ts |  76 ++
  apps/desktop/src/window/ThreadWindows.ts      |  87 ++
+ .../src/orchestration-v2/Orchestrator.ts      |   1 -
  apps/web/src/AppRoot.tsx                      |  18 +-
  apps/web/src/appInit.browser.test.tsx         | 157 +++
  apps/web/src/appInit.tsx                      |  71 +-
@@ -196,7 +199,7 @@ Port to 3419a689e7: upstream moved the startup notices and route commands from a
  packages/contracts/src/ipc.ts                 |   9 +-
  packages/contracts/src/keybindings.ts         |   1 +
  packages/shared/src/keybindings.ts            |   1 +
- 65 files changed, 2045 insertions(+), 688 deletions(-)
+ 66 files changed, 2045 insertions(+), 689 deletions(-)
  create mode 100644 apps/desktop/src/ipc/methods/threadWindow.ts
  create mode 100644 apps/desktop/src/window/AppWindowRole.ts
  create mode 100644 apps/desktop/src/window/ThreadWindows.test.ts
@@ -206,7 +209,7 @@ Port to 3419a689e7: upstream moved the startup notices and route commands from a
  create mode 100644 apps/web/src/hooks/useOpenThreadWindow.ts
 
 diff --git a/apps/desktop/src/app/DesktopApp.test.ts b/apps/desktop/src/app/DesktopApp.test.ts
-index 396889e8b25ffbcb72acb1e89fe4720317d7d2b2..a308e6b69b07934785cf8b47e3b52b5f2db28ef5 100644
+index 5a4475965f2224e13520d8c563f059e5ac9a9f75..16ad54e0ed58a5a1cbaacecf4359d84195cdac3b 100644
 --- a/apps/desktop/src/app/DesktopApp.test.ts
 +++ b/apps/desktop/src/app/DesktopApp.test.ts
 @@ -243,7 +243,7 @@ const runStubbedDesktop = (stub: StubbedDesktop) =>
@@ -219,7 +222,7 @@ index 396889e8b25ffbcb72acb1e89fe4720317d7d2b2..a308e6b69b07934785cf8b47e3b52b5f
            Layer.mock(AppleSpeech.AppleSpeech, {}),
            Layer.mock(LoopbackTunnel.LoopbackTunnel, {}),
 diff --git a/apps/desktop/src/app/DesktopLifecycle.test.ts b/apps/desktop/src/app/DesktopLifecycle.test.ts
-index 3b6fb127cb096a02c07faed5960d24c84cec3218..5196c45fc8be7847c14cf4292cb764155ca00676 100644
+index 5a6bc556e67f674e21d28a37ab1a543b15cb2675..f7276c1554cb74e4e53e50da26408e5ee9bc4da3 100644
 --- a/apps/desktop/src/app/DesktopLifecycle.test.ts
 +++ b/apps/desktop/src/app/DesktopLifecycle.test.ts
 @@ -74,6 +74,10 @@ function layerElectronWindow(destroyAll: Effect.Effect<void> = Effect.void) {
@@ -255,10 +258,10 @@ index 3b6fb127cb096a02c07faed5960d24c84cec3218..5196c45fc8be7847c14cf4292cb76415
    });
  }
 diff --git a/apps/desktop/src/app/DesktopLifecycle.ts b/apps/desktop/src/app/DesktopLifecycle.ts
-index 75a467fab58eddc63293f60e378ca882a901592c..b04f0d0bf92f183b3600521bdb36e1f7865c6f82 100644
+index 484d12a7f7e420c56fc59ae52dc212b0e4f574dc..7e1da9059c1ee281969bfc86a42777d055e9087b 100644
 --- a/apps/desktop/src/app/DesktopLifecycle.ts
 +++ b/apps/desktop/src/app/DesktopLifecycle.ts
-@@ -103,6 +103,7 @@ const requestDesktopShutdownAndWait = Effect.fn("desktop.lifecycle.requestShutdo
+@@ -101,6 +101,7 @@ const requestDesktopShutdownAndWait = Effect.fn("desktop.lifecycle.requestShutdo
      const shutdown = yield* DesktopShutdown.DesktopShutdown;
      const desktopWindow = yield* DesktopWindow.DesktopWindow;
      yield* desktopWindow.flushMainWindowBounds;
@@ -523,10 +526,10 @@ index e59ab4f13b85540237694287ef06bcb63f283af6..3e056a1aef077ba5d60c92c92e961f19
          ? Effect.withSpan(encoded, "desktop.ipc.method", {
              attributes: { channel: method.channel },
 diff --git a/apps/desktop/src/ipc/DesktopIpcHandlers.ts b/apps/desktop/src/ipc/DesktopIpcHandlers.ts
-index b70247085150ca609597e3a3175004ca80b2a6e0..8ebe9cb07b2750edab8c0cdb6f061c6b923e1df1 100644
+index d848a7bd2910bd44a0c3d7d9d12beac13c22161e..5dbecef0b5c72ab9b0461ccf1c7afd3de2b8965a 100644
 --- a/apps/desktop/src/ipc/DesktopIpcHandlers.ts
 +++ b/apps/desktop/src/ipc/DesktopIpcHandlers.ts
-@@ -86,6 +86,7 @@ import {
+@@ -87,6 +87,7 @@ import {
    setSnapShotAnimationDestination,
    setSnapShotShortcutSuppressed,
  } from "./methods/snapShot.ts";
@@ -534,7 +537,7 @@ index b70247085150ca609597e3a3175004ca80b2a6e0..8ebe9cb07b2750edab8c0cdb6f061c6b
  import * as PreviewIpc from "./methods/preview.ts";
  import * as AppActivationIpc from "./methods/appActivation.ts";
  import * as WebLinksIpc from "./methods/webLinks.ts";
-@@ -187,6 +188,7 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
+@@ -189,6 +190,7 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
    yield* ipc.handle(revealWindow);
    yield* ipc.handle(allowThreadPopout);
    yield* ipc.handle(revealThreadPopout);
@@ -543,10 +546,10 @@ index b70247085150ca609597e3a3175004ca80b2a6e0..8ebe9cb07b2750edab8c0cdb6f061c6b
    yield* ipc.handle(probeRemoteEditors);
    yield* ipc.handle(getUpdateState);
 diff --git a/apps/desktop/src/ipc/channels.ts b/apps/desktop/src/ipc/channels.ts
-index 159cd1af2f32498b685e499d16e8179b94079c75..4fe8b72894dfe395b2a9d7050c67c8798b15330a 100644
+index db0fc7c99d52fd9425afb0b2de403d042fa00741..f8e05dd9a0f95f7dd8d456986e8ff85d556d6897 100644
 --- a/apps/desktop/src/ipc/channels.ts
 +++ b/apps/desktop/src/ipc/channels.ts
-@@ -12,6 +12,7 @@ export const OPEN_SYSTEM_SETTINGS_CHANNEL = "desktop:open-system-settings";
+@@ -13,6 +13,7 @@ export const OPEN_SYSTEM_SETTINGS_CHANNEL = "desktop:open-system-settings";
  export const PROBE_REMOTE_EDITORS_CHANNEL = "desktop:probe-remote-editors";
  export const MENU_ACTION_CHANNEL = "desktop:menu-action";
  export const PASTE_AS_TEXT_CHANNEL = "desktop:paste-as-text";
@@ -833,10 +836,10 @@ index 2e6908a48ba30f7b4d7a6a2d571dde9308d37987..33f45019ecce92d9ca845b5c6778cad7
    };
    const fromMainRenderer = { sender: { id: 1 } };
 diff --git a/apps/desktop/src/ipc/methods/window.ts b/apps/desktop/src/ipc/methods/window.ts
-index 71f54aee8cbf1f6250aa8c27ec4d97fd4102e352..c124f9aeb4247f15e544643cb8816b09affd11f6 100644
+index 9ec6e3cee07808535054989e545aed8fb5aefdc7..cd28bf62a68b8bc4461a40c7e2b499cf2dc93b09 100644
 --- a/apps/desktop/src/ipc/methods/window.ts
 +++ b/apps/desktop/src/ipc/methods/window.ts
-@@ -193,9 +193,9 @@ export const getPreferredSystemLanguages = DesktopIpc.makeSyncIpcMethod({
+@@ -194,9 +194,9 @@ export const getPreferredSystemLanguages = DesktopIpc.makeSyncIpcMethod({
  export const getWindowFullscreenState = DesktopIpc.makeSyncIpcMethod({
    channel: IpcChannels.GET_WINDOW_FULLSCREEN_STATE_CHANNEL,
    result: Schema.Boolean,
@@ -848,7 +851,7 @@ index 71f54aee8cbf1f6250aa8c27ec4d97fd4102e352..c124f9aeb4247f15e544643cb8816b09
      return Option.isSome(window) && window.value.isFullScreen();
    }),
  });
-@@ -468,15 +468,11 @@ export const readMedia = DesktopIpc.makeIpcMethod({
+@@ -469,15 +469,11 @@ export const readMedia = DesktopIpc.makeIpcMethod({
    payload: Schema.String,
    result: Schema.NullOr(DesktopMediaReadSchema),
    handler: Effect.fn("desktop.ipc.window.readMedia")(function* (url, event) {
@@ -869,7 +872,7 @@ index 71f54aee8cbf1f6250aa8c27ec4d97fd4102e352..c124f9aeb4247f15e544643cb8816b09
      const session = window.value.webContents.session;
      return yield* Effect.tryPromise({
        try: async () => {
-@@ -590,15 +586,9 @@ export const pasteAsText = DesktopIpc.makeIpcMethod({
+@@ -603,15 +599,9 @@ export const pasteAsText = DesktopIpc.makeIpcMethod({
    result: Schema.Void,
    handler: Effect.fn("desktop.ipc.window.pasteAsText")(function* (threadPopoutName, event) {
      const electronWindow = yield* ElectronWindow.ElectronWindow;
@@ -888,7 +891,7 @@ index 71f54aee8cbf1f6250aa8c27ec4d97fd4102e352..c124f9aeb4247f15e544643cb8816b09
      // The app prepared one window for this paste: the main window, or the pop-out it names. The
      // keyboard can move while the request is on its way, and another window is not prepared.
      const target =
-@@ -623,14 +613,9 @@ export const revealWindow = DesktopIpc.makeIpcMethod({
+@@ -636,14 +626,9 @@ export const revealWindow = DesktopIpc.makeIpcMethod({
    result: Schema.Void,
    handler: Effect.fn("desktop.ipc.window.revealWindow")(function* (_input, event) {
      const electronWindow = yield* ElectronWindow.ElectronWindow;
@@ -906,7 +909,7 @@ index 71f54aee8cbf1f6250aa8c27ec4d97fd4102e352..c124f9aeb4247f15e544643cb8816b09
      yield* electronWindow.reveal(window.value);
    }),
  });
-@@ -679,16 +664,10 @@ export const syncHtmlFullscreen = DesktopIpc.makeIpcMethod({
+@@ -692,16 +677,10 @@ export const syncHtmlFullscreen = DesktopIpc.makeIpcMethod({
    result: Schema.Void,
    handler: Effect.fn("desktop.ipc.window.syncHtmlFullscreen")(function* (fullscreen, event) {
      const electronWindow = yield* ElectronWindow.ElectronWindow;
@@ -928,7 +931,7 @@ index 71f54aee8cbf1f6250aa8c27ec4d97fd4102e352..c124f9aeb4247f15e544643cb8816b09
      if (fullscreen) {
        // macOS reports fullscreen until its exit animation ends, and Electron queues the re-entry.
 diff --git a/apps/desktop/src/preload.ts b/apps/desktop/src/preload.ts
-index 8b11918b68029c8b3de374fa423265055627ed67..4da1cd68d812b3bd580da187bbe736a2915c3a40 100644
+index b691254cdb8469bd83affac92a288b764ced2345..a1332c90938db0623a368a7ddccfe5c0fcd1d3da 100644
 --- a/apps/desktop/src/preload.ts
 +++ b/apps/desktop/src/preload.ts
 @@ -13,6 +13,7 @@ import { contextBridge, ipcRenderer, webFrame, webUtils } from "electron";
@@ -1528,10 +1531,10 @@ index 0675e232118b325388b9099825430f7f4a2d559e..e25511a3321fe78db5d77fd989bf61e6
 +  );
  });
 diff --git a/apps/desktop/src/window/DesktopWindow.ts b/apps/desktop/src/window/DesktopWindow.ts
-index 17b2a3c0620a7174e864d42aeb58e0f16e6378bc..01d34f3959adb46f56795ee377e24e23c5a8edcd 100644
+index 23ec3c4d4a373df466740186fd395463a82d144f..b480a63fd398e1de3898919e2c6c6adff33af584 100644
 --- a/apps/desktop/src/window/DesktopWindow.ts
 +++ b/apps/desktop/src/window/DesktopWindow.ts
-@@ -54,7 +54,15 @@ import * as DesktopRendererHistory from "../telemetry/DesktopRendererHistory.ts"
+@@ -56,7 +56,15 @@ import * as WslImagePaste from "./WslImagePaste.ts";
  import { makeAltMenuTap } from "./AltMenuTap.ts";
  import { makeQuitShortcutHandler } from "./QuitHold.ts";
  import { copyContextMenuImage } from "./ContextMenuImage.ts";
@@ -1548,7 +1551,7 @@ index 17b2a3c0620a7174e864d42aeb58e0f16e6378bc..01d34f3959adb46f56795ee377e24e23
  import { resolveSpellCheckerLanguages } from "./SpellCheckerLanguages.ts";
  import { holdBackgroundThrottlingOff } from "./backgroundThrottling.ts";
  
-@@ -101,8 +109,7 @@ function syncMacosWindowButtons(window: Electron.BrowserWindow): void {
+@@ -103,8 +111,7 @@ function syncMacosWindowButtons(window: Electron.BrowserWindow): void {
  const TITLEBAR_COLOR = "#01000000"; // #00000000 does not work correctly on Linux
  const TITLEBAR_LIGHT_SYMBOL_COLOR = "#1f2937";
  const TITLEBAR_DARK_SYMBOL_COLOR = "#f8fafc";
@@ -1558,7 +1561,7 @@ index 17b2a3c0620a7174e864d42aeb58e0f16e6378bc..01d34f3959adb46f56795ee377e24e23
  const THREAD_POPOUT_SIZE = { width: 1080, height: 800 } as const;
  const DEVELOPMENT_LOAD_RETRY_DELAYS_MS = [100, 250, 500, 1_000, 2_000] as const;
  const RENDERER_RECOVERY_RELOAD_DELAY_MS = 500;
-@@ -139,6 +146,7 @@ export type MainWindowContentsCommand = "reload" | "forceReload" | "toggleDevToo
+@@ -141,6 +148,7 @@ export type MainWindowContentsCommand = "reload" | "forceReload" | "toggleDevToo
  export class DesktopWindow extends Context.Service<
    DesktopWindow,
    {
@@ -1566,7 +1569,7 @@ index 17b2a3c0620a7174e864d42aeb58e0f16e6378bc..01d34f3959adb46f56795ee377e24e23
      readonly createMain: Effect.Effect<Electron.BrowserWindow, DesktopWindowError>;
      readonly ensureMain: Effect.Effect<Electron.BrowserWindow, DesktopWindowError>;
      readonly revealOrCreateMain: Effect.Effect<Electron.BrowserWindow, DesktopWindowError>;
-@@ -147,6 +155,7 @@ export class DesktopWindow extends Context.Service<
+@@ -149,6 +157,7 @@ export class DesktopWindow extends Context.Service<
      readonly showConnectingSplash: Effect.Effect<void>;
      readonly handleBackendReady: (httpBaseUrl: URL) => Effect.Effect<void, DesktopWindowError>;
      readonly handleBackendNotReady: Effect.Effect<void>;
@@ -1574,7 +1577,7 @@ index 17b2a3c0620a7174e864d42aeb58e0f16e6378bc..01d34f3959adb46f56795ee377e24e23
      readonly flushMainWindowBounds: Effect.Effect<void>;
      readonly prepareCaptureReveal: Effect.Effect<void>;
      readonly dispatchMenuAction: (
-@@ -156,14 +165,17 @@ export class DesktopWindow extends Context.Service<
+@@ -158,14 +167,17 @@ export class DesktopWindow extends Context.Service<
      readonly dispatchSnapShotEvent: (
        event: DesktopSnapShotEvent,
      ) => Effect.Effect<void, DesktopWindowError>;
@@ -1594,7 +1597,7 @@ index 17b2a3c0620a7174e864d42aeb58e0f16e6378bc..01d34f3959adb46f56795ee377e24e23
      readonly syncAppearance: Effect.Effect<void>;
    }
  >()("@t3tools/desktop/window/DesktopWindow") {}
-@@ -189,22 +201,6 @@ function getInitialWindowBackgroundColor(shouldUseDarkColors: boolean): string {
+@@ -191,22 +203,6 @@ function getInitialWindowBackgroundColor(shouldUseDarkColors: boolean): string {
  
  type DisplayBounds = Pick<Electron.Rectangle, "x" | "y" | "width" | "height">;
  
@@ -1617,7 +1620,7 @@ index 17b2a3c0620a7174e864d42aeb58e0f16e6378bc..01d34f3959adb46f56795ee377e24e23
  function overlapArea(left: DisplayBounds, right: DisplayBounds): number {
    const width = Math.min(left.x + left.width, right.x + right.width) - Math.max(left.x, right.x);
    const height = Math.min(left.y + left.height, right.y + right.height) - Math.max(left.y, right.y);
-@@ -433,14 +429,23 @@ export const make = Effect.gen(function* () {
+@@ -437,14 +433,23 @@ export const make = Effect.gen(function* () {
    const revealMain = Effect.fn("desktop.window.revealMain")((window: Electron.BrowserWindow) =>
      Effect.suspend(() => pendingMainReveals.get(window) ?? electronWindow.reveal(window)),
    );
@@ -1642,7 +1645,7 @@ index 17b2a3c0620a7174e864d42aeb58e0f16e6378bc..01d34f3959adb46f56795ee377e24e23
  
    const dismissConnectingSplash = Effect.gen(function* () {
      const splash = yield* Ref.getAndSet(splashWindowRef, Option.none());
-@@ -464,12 +469,14 @@ export const make = Effect.gen(function* () {
+@@ -468,12 +473,14 @@ export const make = Effect.gen(function* () {
    const zoomWindow = Effect.fn("desktop.window.zoomWindow")(function* (
      window: Electron.BrowserWindow,
      direction: MainWindowZoomDirection,
@@ -1657,7 +1660,7 @@ index 17b2a3c0620a7174e864d42aeb58e0f16e6378bc..01d34f3959adb46f56795ee377e24e23
      for (const popout of threadPopouts.values()) {
        popout.webContents.setZoomLevel(webContents.getZoomLevel());
        if (environment.platform === "darwin") syncMacosWindowButtons(popout);
-@@ -478,355 +485,172 @@ export const make = Effect.gen(function* () {
+@@ -482,356 +489,172 @@ export const make = Effect.gen(function* () {
      yield* previewManager.reapplyZoom();
    });
  
@@ -1725,6 +1728,7 @@ index 17b2a3c0620a7174e864d42aeb58e0f16e6378bc..01d34f3959adb46f56795ee377e24e23
 -      return Option.none();
 -    }
 -
+-    if (isWsl) WslImagePaste.trackWslImagePaste(window.webContents);
 -    pendingMainReveals.set(window, Effect.void);
 -    yield* rendererHistory.register(window.webContents, { surface: "main" });
 -    if (environment.platform === "darwin") {
@@ -2095,17 +2099,16 @@ index 17b2a3c0620a7174e864d42aeb58e0f16e6378bc..01d34f3959adb46f56795ee377e24e23
 +          source: Option.some(params.menuSourceType),
 +        }),
 +      );
-+    });
+     });
 +    contents.on("did-create-window", (popup) => {
 +      installContextMenu(popup, popup.webContents, isBrowserContents);
-     });
++    });
 +  };
  
 -    // Popups from every frame in this window arrive here without a caller, so only web links
 -    // pass. The app opens editors and other applications over IPC.
 -    const openWebLink = ({ url }: { readonly url: string }) => {
 -      if (Option.isSome(ElectronShell.parseWebExternalUrl(url))) {
--        void runPromise(electronShell.openExternal(url));
 +  const installAppWindowWiring = Effect.fn("desktop.window.installAppWindowWiring")(function* (
 +    window: Electron.BrowserWindow,
 +    {
@@ -2141,7 +2144,7 @@ index 17b2a3c0620a7174e864d42aeb58e0f16e6378bc..01d34f3959adb46f56795ee377e24e23
 +    // pass. The app opens editors and other applications over IPC.
 +    const openWebLink = ({ url }: { readonly url: string }) => {
 +      if (Option.isSome(ElectronShell.parseWebExternalUrl(url))) {
-+        void runPromise(electronShell.openExternal(url));
+         void runPromise(electronShell.openExternal(url));
        }
        return { action: "deny" } as const;
      };
@@ -2156,7 +2159,7 @@ index 17b2a3c0620a7174e864d42aeb58e0f16e6378bc..01d34f3959adb46f56795ee377e24e23
          return openWebLink(details);
        }
        const { workAreaSize } = Electron.screen.getDisplayMatching(window.getBounds());
-@@ -947,12 +771,8 @@ export const make = Effect.gen(function* () {
+@@ -953,12 +776,8 @@ export const make = Effect.gen(function* () {
          }
        });
      });
@@ -2170,7 +2173,7 @@ index 17b2a3c0620a7174e864d42aeb58e0f16e6378bc..01d34f3959adb46f56795ee377e24e23
      const altMenuTap =
        environment.platform === "darwin"
          ? undefined
-@@ -1017,24 +837,14 @@ export const make = Effect.gen(function* () {
+@@ -1023,24 +842,14 @@ export const make = Effect.gen(function* () {
      // Ctrl+wheel bypasses menus; guest contents emit their own zoom-changed event.
      window.webContents.on("zoom-changed", (_event, direction) => {
        if (window.isDestroyed()) return;
@@ -2196,7 +2199,7 @@ index 17b2a3c0620a7174e864d42aeb58e0f16e6378bc..01d34f3959adb46f56795ee377e24e23
      if (environment.platform === "darwin") {
        // Mouse drivers can deliver Back/Forward as macOS swipe gestures instead of buttons.
        window.on("swipe", (_event, direction) => {
-@@ -1143,7 +953,8 @@ export const make = Effect.gen(function* () {
+@@ -1149,7 +958,8 @@ export const make = Effect.gen(function* () {
              ? scheduleDevelopmentLoadRetry()
              : undefined;
          void runPromise(
@@ -2206,7 +2209,7 @@ index 17b2a3c0620a7174e864d42aeb58e0f16e6378bc..01d34f3959adb46f56795ee377e24e23
              errorCode,
              errorDescription,
              url: validatedURL,
-@@ -1153,7 +964,7 @@ export const make = Effect.gen(function* () {
+@@ -1159,7 +969,7 @@ export const make = Effect.gen(function* () {
        },
      );
      window.webContents.on("render-process-gone", (_event, details) => {
@@ -2215,7 +2218,7 @@ index 17b2a3c0620a7174e864d42aeb58e0f16e6378bc..01d34f3959adb46f56795ee377e24e23
        const recoverable =
          details.reason === "crashed" ||
          details.reason === "oom" ||
-@@ -1182,7 +993,8 @@ export const make = Effect.gen(function* () {
+@@ -1188,7 +998,8 @@ export const make = Effect.gen(function* () {
                    RENDERER_RECOVERY_RELOAD_DELAY_MS,
                    oldestAttempt + RENDERER_RECOVERY_WINDOW_MS - now,
                  );
@@ -2225,7 +2228,7 @@ index 17b2a3c0620a7174e864d42aeb58e0f16e6378bc..01d34f3959adb46f56795ee377e24e23
              reason: details.reason,
              exitCode: details.exitCode,
              recovering: shouldRecover,
-@@ -1215,33 +1027,270 @@ export const make = Effect.gen(function* () {
+@@ -1221,33 +1032,271 @@ export const make = Effect.gen(function* () {
        )
          return;
        firstRevealComplete = true;
@@ -2388,6 +2391,7 @@ index 17b2a3c0620a7174e864d42aeb58e0f16e6378bc..01d34f3959adb46f56795ee377e24e23
 +      return Option.none();
 +    }
 +
++    if (isWsl) WslImagePaste.trackWslImagePaste(window.webContents);
 +    pendingMainReveals.set(window, Effect.void);
 +    let boundsPersistenceEnabled = persistedBounds === null || restoredPersistedBounds;
 +    let lastPersistableState: {
@@ -2514,7 +2518,7 @@ index 17b2a3c0620a7174e864d42aeb58e0f16e6378bc..01d34f3959adb46f56795ee377e24e23
      loadApplication();
      if (environment.isDevelopment) {
        window.webContents.openDevTools({ mode: "detach" });
-@@ -1250,18 +1299,84 @@ export const make = Effect.gen(function* () {
+@@ -1256,18 +1305,84 @@ export const make = Effect.gen(function* () {
      window.on("closed", () => {
        closeThreadPopouts();
        if (!backendHasStarted) mainClosedDuringStartup = true;
@@ -2605,7 +2609,7 @@ index 17b2a3c0620a7174e864d42aeb58e0f16e6378bc..01d34f3959adb46f56795ee377e24e23
    const createMain = Effect.gen(function* () {
      const window = yield* createWindow();
      if (Option.isSome(window)) {
-@@ -1373,20 +1488,17 @@ export const make = Effect.gen(function* () {
+@@ -1379,20 +1494,17 @@ export const make = Effect.gen(function* () {
      Effect.withSpan("desktop.window.showConnectingSplash"),
    );
  
@@ -2633,7 +2637,7 @@ index 17b2a3c0620a7174e864d42aeb58e0f16e6378bc..01d34f3959adb46f56795ee377e24e23
      });
      // Send before best-effort reveal; another process may refuse to yield foreground focus.
      const dispatch = reveal
-@@ -1399,12 +1511,48 @@ export const make = Effect.gen(function* () {
+@@ -1405,12 +1517,48 @@ export const make = Effect.gen(function* () {
      yield* dispatch;
    });
  
@@ -2683,7 +2687,7 @@ index 17b2a3c0620a7174e864d42aeb58e0f16e6378bc..01d34f3959adb46f56795ee377e24e23
      createMain: createMain.pipe(Effect.flatMap(requireWindow)),
      ensureMain: ensureMain.pipe(Effect.flatMap(requireWindow)),
      revealOrCreateMain,
-@@ -1446,6 +1594,9 @@ export const make = Effect.gen(function* () {
+@@ -1452,6 +1600,9 @@ export const make = Effect.gen(function* () {
      handleBackendNotReady: Ref.set(backendReadyRef, false).pipe(
        Effect.withSpan("desktop.window.handleBackendNotReady"),
      ),
@@ -2693,7 +2697,7 @@ index 17b2a3c0620a7174e864d42aeb58e0f16e6378bc..01d34f3959adb46f56795ee377e24e23
      flushMainWindowBounds: Effect.suspend(() => flushMainWindowBounds).pipe(
        Effect.withSpan("desktop.window.flushMainWindowBounds"),
      ),
-@@ -1462,14 +1613,29 @@ export const make = Effect.gen(function* () {
+@@ -1468,14 +1619,29 @@ export const make = Effect.gen(function* () {
          reveal: event.type === "started",
        });
      }),
@@ -2729,7 +2733,7 @@ index 17b2a3c0620a7174e864d42aeb58e0f16e6378bc..01d34f3959adb46f56795ee377e24e23
      allowThreadPopout: Effect.fn("desktop.window.allowThreadPopout")(function* (name) {
        yield* Effect.sync(() => {
          allowedThreadPopoutNames.add(name);
-@@ -1483,16 +1649,6 @@ export const make = Effect.gen(function* () {
+@@ -1489,16 +1655,6 @@ export const make = Effect.gen(function* () {
        const popout = yield* Effect.sync(() => threadPopouts.get(name));
        return Option.filter(Option.fromNullishOr(popout), (open) => !open.isDestroyed());
      }),
@@ -3082,6 +3086,18 @@ index 0000000000000000000000000000000000000000..8156627cfcf138a7602b673be0260e54
 +    return false;
 +  }
 +}
+diff --git a/apps/server/src/orchestration-v2/Orchestrator.ts b/apps/server/src/orchestration-v2/Orchestrator.ts
+index 78888913de0b8a3aa7b80c002229c15586aedc29..a16d361548e3a5627390ea9de5c06b0eff74649a 100644
+--- a/apps/server/src/orchestration-v2/Orchestrator.ts
++++ b/apps/server/src/orchestration-v2/Orchestrator.ts
+@@ -9909,7 +9909,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+                 queuedRunStop?.skipsHeldQueue !== true)
+             ? { queueHeld: true }
+             : {}),
+->>>>>>> 51b53f9968d (🔕 Hold agent messages to snoozed or settled threads)
+         queuePosition:
+           queuedRunStop !== undefined
+             ? 1
 diff --git a/apps/web/src/AppRoot.tsx b/apps/web/src/AppRoot.tsx
 index 2c3f671ec0dbf51e6af217711473f7047cf4600d..109a3b543b7b89c7abde6ea6f705c9192e249baf 100644
 --- a/apps/web/src/AppRoot.tsx
@@ -3289,7 +3305,7 @@ index 0000000000000000000000000000000000000000..92eef2bf0bc18a6ae19eb88135154712
 +  await vi.waitFor(() => expect(router.state.location.pathname).toBe(currentThreadPath));
 +});
 diff --git a/apps/web/src/appInit.tsx b/apps/web/src/appInit.tsx
-index 705860594d9829a334c4d0df3d4b1a515344b68a..0d09674b33cf1eab7cccbc8d7c9eb1c3feff744b 100644
+index 338906cc8806c2459f5f0f9c89bc664d1d20558a..6426af6fe0e9992ad50e1d469eaeb105d42d24b8 100644
 --- a/apps/web/src/appInit.tsx
 +++ b/apps/web/src/appInit.tsx
 @@ -1,4 +1,5 @@
@@ -3298,7 +3314,7 @@ index 705860594d9829a334c4d0df3d4b1a515344b68a..0d09674b33cf1eab7cccbc8d7c9eb1c3
    scopedThreadKey,
    scopeProjectRef,
    scopeThreadRef,
-@@ -28,7 +29,7 @@ import { startAgentOpenedPreviews } from "./components/preview/agentOpenedPrevie
+@@ -29,7 +30,7 @@ import { startAgentOpenedPreviews } from "./components/preview/agentOpenedPrevie
  import { startMainAppLocationTracking } from "./components/sidebar/mainAppLocation";
  import { APP_BASE_NAME, APP_DISPLAY_NAME, APP_STAGE_LABEL } from "./branding";
  import { resolveServerBackedAppDisplayName, resolveWindowTitle } from "./branding.logic";
@@ -3307,7 +3323,7 @@ index 705860594d9829a334c4d0df3d4b1a515344b68a..0d09674b33cf1eab7cccbc8d7c9eb1c3
  import {
    subscribeComposerDraftModelReconciliation,
    subscribeDraftThreadPromotion,
-@@ -139,22 +140,29 @@ function startClientAppearance(): void {
+@@ -140,22 +141,29 @@ function startClientAppearance(): void {
    apply();
  }
  
@@ -3347,7 +3363,7 @@ index 705860594d9829a334c4d0df3d4b1a515344b68a..0d09674b33cf1eab7cccbc8d7c9eb1c3
    let onGuestPage = readOnGuestPage();
    const write = async () => {
      if (!isClientSettingsHydrated() || getClientSettings().broadcastMode) {
-@@ -168,12 +176,13 @@ function startDocumentTitle(router: AppRouter): void {
+@@ -169,12 +177,13 @@ function startDocumentTitle(router: AppRouter): void {
        openThreadRef === null
          ? null
          : appAtomRegistry.get(environmentThreadShells.quietThreadShellAtom(openThreadRef));
@@ -3363,7 +3379,7 @@ index 705860594d9829a334c4d0df3d4b1a515344b68a..0d09674b33cf1eab7cccbc8d7c9eb1c3
              ),
            );
      const title = resolveWindowTitle({
-@@ -208,19 +217,25 @@ function startDocumentTitle(router: AppRouter): void {
+@@ -209,19 +218,25 @@ function startDocumentTitle(router: AppRouter): void {
              write,
            );
    };
@@ -3393,7 +3409,7 @@ index 705860594d9829a334c4d0df3d4b1a515344b68a..0d09674b33cf1eab7cccbc8d7c9eb1c3
      write();
    };
    watchOpenThread();
-@@ -296,8 +311,10 @@ export function startAppServices(): AppRouter {
+@@ -297,8 +312,10 @@ export function startAppServices(): AppRouter {
    startClientAppearance();
    startI18n();
    void whenLocaleReady().then(() => startDocumentTitle(router));
@@ -3406,7 +3422,7 @@ index 705860594d9829a334c4d0df3d4b1a515344b68a..0d09674b33cf1eab7cccbc8d7c9eb1c3
    startHostEnvironmentLookup();
    appAtomRegistry.subscribe(primaryRelayTracingAllowedAtom, setServerRelayTelemetry, {
      immediate: true,
-@@ -308,10 +325,12 @@ export function startAppServices(): AppRouter {
+@@ -309,10 +326,12 @@ export function startAppServices(): AppRouter {
    startDefaultThemeAdoption();
    startModelPreferencesMigration();
    startGitHubStarPromptSync();
@@ -3423,7 +3439,7 @@ index 705860594d9829a334c4d0df3d4b1a515344b68a..0d09674b33cf1eab7cccbc8d7c9eb1c3
    registerOpenFavoriteEditorCommand();
    startThreadOverlayRetention(router);
    // Drafts promote as their server threads arrive, wherever the user is.
-@@ -336,8 +355,10 @@ export function startAppServices(): AppRouter {
+@@ -337,8 +356,10 @@ export function startAppServices(): AppRouter {
    installIdleThreadPages();
    startMainAppLocationTracking(router);
    startWorkspaceFocus(router);
@@ -3526,7 +3542,7 @@ index 8b68ff5e96aaab1b0b2d8ae4b5e9362e557be745..9c920d82cb9aaa06bd8ca46033d0bcbb
  
  export function rendersServerTabNatively(
 diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
-index 47c54dcd0e56bec9b990296e8bf3b461d0451d6c..3d83107f9c2563a30370d0ea70eb5e91c8ee76a9 100644
+index ae6872e0cadbf7cb765a16d921ecab1a27e89ae9..0570e4e27c013618906ba88b60246244bc682921 100644
 --- a/apps/web/src/components/ChatView.tsx
 +++ b/apps/web/src/components/ChatView.tsx
 @@ -200,7 +200,7 @@ import {
@@ -3668,7 +3684,7 @@ index 47c54dcd0e56bec9b990296e8bf3b461d0451d6c..3d83107f9c2563a30370d0ea70eb5e91
      canMaximizeRightPanel,
      rightPanelMaximized,
      supportsPullRequests,
-@@ -4780,7 +4796,11 @@ export default function ChatView(props: ChatViewProps) {
+@@ -4781,7 +4797,11 @@ export default function ChatView(props: ChatViewProps) {
                </div>
              </div>
  
@@ -3805,10 +3821,10 @@ index d5e0a698c23b040cb165b70b4594cbb9b907322a..a1ad57719ab73ca6ebe199f9d96ce131
        context: {
          previewFocus: true,
 diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
-index 442b764f6a3a4a941a654e42c174237fb7d241fe..14adebe79670c16f36a4658e1679f05cbf31d7c7 100644
+index 8843be7657e5ac8a3563980d4ef6ea96afcae12d..c8ca2fb137d270a106bb33e7afb467568c9df497 100644
 --- a/apps/web/src/components/Sidebar.tsx
 +++ b/apps/web/src/components/Sidebar.tsx
-@@ -101,7 +101,7 @@ import {
+@@ -104,7 +104,7 @@ import {
    squashAtomCommandFailure,
    type AtomCommandResult,
  } from "@t3tools/client-runtime/state/runtime";
@@ -3817,7 +3833,7 @@ index 442b764f6a3a4a941a654e42c174237fb7d241fe..14adebe79670c16f36a4658e1679f05c
  import { groupIconColor } from "../projectIconColors";
  import {
    resolveShortcutCommand,
-@@ -166,6 +166,7 @@ import {
+@@ -169,6 +169,7 @@ import {
    useMarkThreadVisited,
    useThreadActions,
  } from "../hooks/useThreadActions";
@@ -3825,7 +3841,7 @@ index 442b764f6a3a4a941a654e42c174237fb7d241fe..14adebe79670c16f36a4658e1679f05c
  import { useHandleNewThread } from "../hooks/useHandleNewThread";
  import { useProjectLinkedQuestions, useProjectPin } from "../hooks/useProjectGroupUpdate";
  import { useSidebarProjectGroups } from "../hooks/useSidebarProjectGroups";
-@@ -1097,6 +1098,7 @@ function readRouteThreadKey(router: AnyRouter): string | null {
+@@ -1102,6 +1103,7 @@ function readRouteThreadKey(router: AnyRouter): string | null {
  }
  
  export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReveal }) {
@@ -3833,7 +3849,7 @@ index 442b764f6a3a4a941a654e42c174237fb7d241fe..14adebe79670c16f36a4658e1679f05c
    const now = useNowMinute();
    const gt = useGT();
    const searchableSetting = useSearchableSetting();
-@@ -3647,6 +3649,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3655,6 +3657,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
            api.contextMenu.show(
              buildSidebarThreadMenuItems(
                {
@@ -3841,7 +3857,7 @@ index 442b764f6a3a4a941a654e42c174237fb7d241fe..14adebe79670c16f36a4658e1679f05c
                  canOperate: readEnvironmentScope(
                    threadRef.environmentId,
                    AuthOrchestrationOperateScope,
-@@ -3684,7 +3687,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3692,7 +3695,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                  canTurnIntoProject: canTurnThreadIntoProject(threadRef),
                  canRename: !fromSearch,
                  // With Labs off, an open window still offers its way back.
@@ -3852,7 +3868,7 @@ index 442b764f6a3a4a941a654e42c174237fb7d241fe..14adebe79670c16f36a4658e1679f05c
                  isPoppedOut: wasPoppedOut,
                  ...(threadKey === routeThreadKey
                    ? { shortcutLabel: (command) => shortcutLabelForCommand(keybindings, command) }
-@@ -3733,6 +3738,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3741,6 +3746,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
            case "ungroup":
              void setThreadGroups(ungrouped([thread]));
              return;
@@ -3985,10 +4001,10 @@ index 135b4bf9643f0dde728806ef34b97a711f66822d..cd2ec5e97e23c6cf7868156dd84ff86b
        // A closed panel opens straight into maximized.
        requestWorkspaceFocus({ area: "panel" }, view.document);
 diff --git a/apps/web/src/components/chat/useThreadLifecycle.tsx b/apps/web/src/components/chat/useThreadLifecycle.tsx
-index b354366c1a3d2f6ee2ed1ddfb703c79675d6acdd..a637eb7de3277d966c2239409df44e5da7f618cc 100644
+index 1ace3a5ebac4f84627c77b3ccaef0efe805be675..c7f503f8cd36eaabb98c0055c602e698241cec60 100644
 --- a/apps/web/src/components/chat/useThreadLifecycle.tsx
 +++ b/apps/web/src/components/chat/useThreadLifecycle.tsx
-@@ -91,6 +91,7 @@ import { Atom } from "effect/reactivity";
+@@ -92,6 +92,7 @@ import { Atom } from "effect/reactivity";
  import { environmentThreadDetails } from "../../state/threads";
  import { type SideThreadOpenIntent, sideThreadKindOf } from "@t3tools/client-runtime/side-thread";
  import { openSideThread, resolveThreadOpenRoute } from "../../lib/sideChatPane";
@@ -3996,7 +4012,7 @@ index b354366c1a3d2f6ee2ed1ddfb703c79675d6acdd..a637eb7de3277d966c2239409df44e5d
  import type { useLocalDispatchState } from "./useLocalDispatchState";
  const RELATED_THREAD_SHELL_WAIT_MS = 1_000;
  
-@@ -203,6 +204,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
+@@ -205,6 +206,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
    const navigate = useNavigate();
    const view = useOwnerWindow();
    const router = useRouter();
@@ -4004,7 +4020,7 @@ index b354366c1a3d2f6ee2ed1ddfb703c79675d6acdd..a637eb7de3277d966c2239409df44e5d
    const { settleThread, pinThread, confirmAndUnpinThread, markThreadUnread } = useThreadActions();
    const returnToMainWindow = useReturnToMainWindow();
    const canWriteSourceControl = useEnvironmentScope(environmentId, AuthSourceControlWriteScope);
-@@ -757,6 +759,11 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
+@@ -762,6 +764,11 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
          toastThreadActionFailure(messages(msg("Failed to settle thread"))),
        );
      },
@@ -4017,10 +4033,10 @@ index b354366c1a3d2f6ee2ed1ddfb703c79675d6acdd..a637eb7de3277d966c2239409df44e5d
        if (eventDocument(event).querySelector(TYPE_TO_FOCUS_FLOATING_LAYER_SELECTOR) !== null)
          return false;
 diff --git a/apps/web/src/components/settings/KeybindingsSettings.logic.ts b/apps/web/src/components/settings/KeybindingsSettings.logic.ts
-index edd91815250a3aba0fcf18474c1374dcfac4cc8f..f8c373d1172ab1ca10856b1117b3fb167bf627d5 100644
+index 4353238c3f64b15e6b1378c1c6561e0cf7b9afea..bd4e836084ec58d14c99fc63e90770848506b4ae 100644
 --- a/apps/web/src/components/settings/KeybindingsSettings.logic.ts
 +++ b/apps/web/src/components/settings/KeybindingsSettings.logic.ts
-@@ -629,6 +629,7 @@ const COMMAND_LABELS: Partial<Record<KeybindingCommand, string>> = {
+@@ -635,6 +635,7 @@ const COMMAND_LABELS: Partial<Record<KeybindingCommand, string>> = {
    "thread.settle": msg("Thread: Settle"),
    "thread.pin": msg("Thread: Pin"),
    "thread.popout": msg("Thread: Pop Out into Window"),
@@ -4761,10 +4777,10 @@ index a4635ceeef466740155d395277248dfc2be3bbed..62c07170f5b38a670979b9793a235339
        ) : null}
        {isWelcome ? (
 diff --git a/docs/user/thread-sidebar.md b/docs/user/thread-sidebar.md
-index 4436f7f9deab6499b5893c247278acc1fcf034ac..86ec9fc40156180eb3d06ad3fc2663991a1a5333 100644
+index f0b8c71d047c14809ad633b9252f094bc641b3c8..4d9ebd25dd0d32f41900f61aad1d542d94eb075b 100644
 --- a/docs/user/thread-sidebar.md
 +++ b/docs/user/thread-sidebar.md
-@@ -148,6 +148,10 @@ On web and desktop, subagents, side chats, and [threads on linked machines](./re
+@@ -147,6 +147,10 @@ On web and desktop, subagents, side chats, and [threads on linked machines](./re
  - From a right-panel tab, choose **Open in main view** to promote it.
  - On mobile, they open in the inspector where available, or full screen otherwise.
  
@@ -4775,7 +4791,7 @@ index 4436f7f9deab6499b5893c247278acc1fcf034ac..86ec9fc40156180eb3d06ad3fc266399
  ## Pop a thread out into its own window (beta)
  
  In the desktop app, enable **Settings → Labs → Thread pop-out windows**. Then choose **Pop out into window** from the thread's title menu, its right-click menu in the sidebar, or the command palette. You can also bind a key to `thread.popout`. The thread opens in its own window, so you can keep it on another screen while you work in the main window.
-@@ -158,6 +162,7 @@ In the desktop app, enable **Settings → Labs → Thread pop-out windows**. The
+@@ -157,6 +161,7 @@ In the desktop app, enable **Settings → Labs → Thread pop-out windows**. The
  - New threads, Settings, and the command palette open in the main window. The pop-out stays open.
  - A browser tab that the desktop app hosts stays in the main window. Its tab in the pop-out offers **Return to main window to view browser**. Side chats and other threads opened as right-panel tabs show again when the thread returns.
  - Pop-outs close with the main window.
@@ -4784,7 +4800,7 @@ index 4436f7f9deab6499b5893c247278acc1fcf034ac..86ec9fc40156180eb3d06ad3fc266399
  ## Side chats
  
 diff --git a/packages/contracts/src/ipc.ts b/packages/contracts/src/ipc.ts
-index cbb08866d6d835d48ac63a39b6cfff031b144326..5b9f18a9958d34932069afdedf24545477357d9e 100644
+index 9f3f2fa8fd70a1ba56c9b9b725d9048a0534c0c2..ae4226da2cb453e7449fe08381da432a5769dbbd 100644
 --- a/packages/contracts/src/ipc.ts
 +++ b/packages/contracts/src/ipc.ts
 @@ -3,7 +3,7 @@ import type { DatabaseMigrationProgress } from "./server.ts";

@@ -136,11 +136,13 @@ Lint: Initialize the actual authenticated session registry instead of mocking se
 Port to ed917ee4b86d: Keep machine-filter row fixtures compatible with the real environment session.
 
 Port to 3419a689e7: upstream 16397d2fb2 (#25069) added its own environment filter (a sidebarExcludedEnvironmentIds list in the UI state, an environment checklist inside the Projects menu, and matching filters in the sidebar lookups, threads, drafts, project grouping and the chat.new command). This commit's machine filter stays as it was, and that second filter is taken out so two filters never stack: the UI state no longer reads, keeps or writes sidebarExcludedEnvironmentIds (a list saved by an upstream build is ignored and dropped on the next save), SidebarEnvironmentFilter.tsx and its Projects-menu section, label and indicator go, buildSidebarProjectSnapshots, useSidebarProjectGroups and useSidebarDrafts lose the exclusion argument, filterSidebarProjectScopeKeysByEnvironment goes, and shouldCreateNewThreadInCurrentProject takes only the open and total project counts again, so chat.new and the New thread button no longer special-case a filtered environment list. Upstream's project-scope toggle that resolves saved keys through resolveSidebarProjectScopeKey is kept. sidebarEnvironmentScopeKeys joins upstream 45639b3a4b's (#56804) pending preferences so a machine change is saved without overwriting another tab's settings. The header follows upstream 07d005265e (#58774), which shows recent searches inline and drops the recent-searches menu. The thread-sidebar user guide describes the machine row instead of the removed environment checklist. uiStateStore.test.ts checks that a stored exclusion list is ignored and dropped on the next save; upstream's environment-filter cases in Sidebar.browser.test.tsx, chatRouteCommands.test.ts and environmentGrouping.test.ts go with the filter. Upstream moved the message resolver into gt-react, so sidebarEnvironmentScope.ts's label helpers default to mSource, and SidebarThreadRow.browser.test.tsx no longer passes snoozeWakeLabelText, which upstream's row no longer takes, and passes upstream's snoozedUntil instead.
+
+Port to 5427f05f217: Reconciled this patch with upstream changes while preserving its behavior.
 ---
- .../src/components/Sidebar.browser.test.tsx   |  81 +---
+ .../src/components/Sidebar.browser.test.tsx   | 114 +----
  apps/web/src/components/Sidebar.logic.test.ts | 129 ++++-
  apps/web/src/components/Sidebar.logic.ts      |  16 +-
- apps/web/src/components/Sidebar.tsx           | 301 ++++++++----
+ apps/web/src/components/Sidebar.tsx           | 302 ++++++++----
  .../settings/SidebarRowLayoutRow.tsx          |   7 +
  .../SidebarDraftBlock.browser.test.tsx        |   7 +-
  .../components/sidebar/SidebarDraftBlock.tsx  |  18 +-
@@ -175,7 +177,7 @@ Port to 3419a689e7: upstream 16397d2fb2 (#25069) added its own environment filte
  apps/web/src/uiStateStore.ts                  |  38 +-
  docs/user/thread-sidebar.md                   |   4 +-
  .../client-runtime/src/state/threadList.ts    |   5 +
- 38 files changed, 1567 insertions(+), 577 deletions(-)
+ 38 files changed, 1567 insertions(+), 611 deletions(-)
  delete mode 100644 apps/web/src/components/sidebar/SidebarEnvironmentFilter.tsx
  create mode 100644 apps/web/src/components/sidebar/SidebarMachineRow.css
  create mode 100644 apps/web/src/components/sidebar/SidebarMachineRow.tsx
@@ -184,10 +186,10 @@ Port to 3419a689e7: upstream 16397d2fb2 (#25069) added its own environment filte
  create mode 100644 apps/web/src/sidebarEnvironmentScope.ts
 
 diff --git a/apps/web/src/components/Sidebar.browser.test.tsx b/apps/web/src/components/Sidebar.browser.test.tsx
-index 69edfcefb86d3214e2094d7d8a866d9d52e46762..5ddec5669c08ddd43476bbaa6301f82703abed80 100644
+index f900975f5452417b3e2bfd7917797c97f4825f21..65efd885bd6e2bb6301a98397e39e231000cb14c 100644
 --- a/apps/web/src/components/Sidebar.browser.test.tsx
 +++ b/apps/web/src/components/Sidebar.browser.test.tsx
-@@ -161,57 +161,6 @@ describe("sidebar header new thread", () => {
+@@ -162,90 +162,6 @@ describe("sidebar header new thread", () => {
    });
  });
  
@@ -242,10 +244,43 @@ index 69edfcefb86d3214e2094d7d8a866d9d52e46762..5ddec5669c08ddd43476bbaa6301f827
 -  await expect.element(draft).toBeInTheDocument();
 -});
 -
+-it("offers a way back when the environment filter hides every thread", async () => {
+-  using stack = new DisposableStack();
+-  const ui = useUiStateStore.getState();
+-  stack.defer(() => useUiStateStore.setState(ui, true));
+-  const local = project("web");
+-  const remote = { ...project("api"), environmentId: EnvironmentId.make("remote") };
+-  useUiStateStore.setState({
+-    sidebarProjectScopeKeys: [],
+-    sidebarExcludedEnvironmentIds: [local.environmentId],
+-  });
+-  vi.mocked(useEnvironmentIdentities).mockReturnValue([
+-    { environmentId: local.environmentId, label: "Laptop" },
+-    { environmentId: remote.environmentId, label: "Studio" },
+-  ]);
+-  vi.mocked(useProjects).mockReturnValue([local, remote]);
+-  vi.mocked(useQuietThreadShells).mockReturnValue([threadShell(local.id, 0)]);
+-  stack.defer(() => vi.mocked(useEnvironmentIdentities).mockRestore());
+-  stack.defer(() => vi.mocked(useProjects).mockRestore());
+-  stack.defer(() => vi.mocked(useQuietThreadShells).mockRestore());
+-
+-  await using screen = await render(
+-    <SidebarProvider>
+-      <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+-    </SidebarProvider>,
+-  );
+-  await expect
+-    .element(screen.getByText("No threads in the selected environments"))
+-    .toBeInTheDocument();
+-  await screen.getByRole("button", { name: "Show all environments" }).click();
+-  await expect.element(screen.getByText("Thread 0").first()).toBeInTheDocument();
+-  expect(useUiStateStore.getState().sidebarExcludedEnvironmentIds).toEqual([]);
+-});
+-
  // regression: #38623 unsent drafts are listed above threads but mod+1..9 skipped them
  describe("sidebar numbered jumps", () => {
    it("numbers the unsent draft at the top before the threads below it", async () => {
-@@ -948,15 +897,25 @@ function overflowingParts(card: HTMLElement) {
+@@ -1045,15 +961,25 @@ function overflowingParts(card: HTMLElement) {
  describe("sidebar thread card layout", () => {
    const states = ["plain", "long", "linked", "working", "pinned"] as const;
    const RUNNING_TERMINALS = ["term-1"];
@@ -274,7 +309,7 @@ index 69edfcefb86d3214e2094d7d8a866d9d52e46762..5ddec5669c08ddd43476bbaa6301f827
      },
      {
        name: "everything on one line",
-@@ -1048,8 +1007,8 @@ describe("sidebar thread card layout", () => {
+@@ -1145,8 +1071,8 @@ describe("sidebar thread card layout", () => {
        // Under Fit, only the long title takes a second line; the hint stays at one line.
        name: "title wrapping onto two lines",
        layout: { middle: ["title:wrap"] },
@@ -285,7 +320,7 @@ index 69edfcefb86d3214e2094d7d8a866d9d52e46762..5ddec5669c08ddd43476bbaa6301f827
      },
      {
        // Same height reserves the second line on every card.
-@@ -1066,7 +1025,7 @@ describe("sidebar thread card layout", () => {
+@@ -1163,7 +1089,7 @@ describe("sidebar thread card layout", () => {
          bottom: ["environment:wide", "spacer", "pullRequest", "agents"],
          hidden: ["projectName"],
        },
@@ -294,7 +329,7 @@ index 69edfcefb86d3214e2094d7d8a866d9d52e46762..5ddec5669c08ddd43476bbaa6301f827
      },
      {
        // With the time hidden, a status still shows, at the end of the top line.
-@@ -1077,7 +1036,7 @@ describe("sidebar thread card layout", () => {
+@@ -1174,7 +1100,7 @@ describe("sidebar thread card layout", () => {
          bottom: ["branch", "spacer", "terminals", "pullRequest", "issues", "agents"],
          hidden: ["time"],
        },
@@ -303,7 +338,7 @@ index 69edfcefb86d3214e2094d7d8a866d9d52e46762..5ddec5669c08ddd43476bbaa6301f827
      },
      {
        // A time that ends the top line sits in the status slot, even after agents fold into it.
-@@ -1322,7 +1281,7 @@ describe("sidebar thread card layout", () => {
+@@ -1411,7 +1337,7 @@ describe("sidebar thread card layout", () => {
            timeLine === "top" ? 0 : timeLine === "bottom" ? lines.length - 1 : 1,
          );
        }
@@ -312,7 +347,7 @@ index 69edfcefb86d3214e2094d7d8a866d9d52e46762..5ddec5669c08ddd43476bbaa6301f827
        const resolved = resolveSidebarRowLayout(layout);
        const placesEnvironment = (["top", "middle", "bottom"] as const).some((line) =>
          resolved[line].some((token) => token.id === "environment"),
-@@ -1331,7 +1290,9 @@ describe("sidebar thread card layout", () => {
+@@ -1420,7 +1346,9 @@ describe("sidebar thread card layout", () => {
        const showsEnvironment =
          card.querySelector(`[aria-label="${environmentLabel}"]`) !== null ||
          card.textContent?.includes(environmentLabel) === true;
@@ -324,10 +359,10 @@ index 69edfcefb86d3214e2094d7d8a866d9d52e46762..5ddec5669c08ddd43476bbaa6301f827
        expect(title.getBoundingClientRect().width, state).toBeGreaterThan(0);
        // Hover swaps the status label for the row's controls.
 diff --git a/apps/web/src/components/Sidebar.logic.test.ts b/apps/web/src/components/Sidebar.logic.test.ts
-index 7f9d9951896ffb72f9e86f1bfbcc62dc6cae7baf..ed58136b3b2bad71730fe620ee98b276a7c8393a 100644
+index 7f4cf4edc0d2b690867908836506e121c3602ffe..96f0b95e53dcb5b09e85f010eeb8622e1cc929cb 100644
 --- a/apps/web/src/components/Sidebar.logic.test.ts
 +++ b/apps/web/src/components/Sidebar.logic.test.ts
-@@ -1000,18 +1000,132 @@ describe("resolveSidebarRouteReveal", () => {
+@@ -982,18 +982,132 @@ describe("resolveSidebarRouteReveal", () => {
    const hiddenKey = "environment-test:thread-test";
    const findThread = (key: string) => (key === hiddenKey ? hidden : undefined);
  
@@ -463,7 +498,7 @@ index 7f9d9951896ffb72f9e86f1bfbcc62dc6cae7baf..ed58136b3b2bad71730fe620ee98b276
    });
  });
  
-@@ -1073,11 +1187,10 @@ describe("groupSidebarThreadsByProject", () => {
+@@ -1055,11 +1169,10 @@ describe("groupSidebarThreadsByProject", () => {
  
  describe("shouldCreateNewThreadInCurrentProject", () => {
    it("opens the picker when several projects are open, or only archived ones exist", () => {
@@ -480,10 +515,10 @@ index 7f9d9951896ffb72f9e86f1bfbcc62dc6cae7baf..ed58136b3b2bad71730fe620ee98b276
  });
  
 diff --git a/apps/web/src/components/Sidebar.logic.ts b/apps/web/src/components/Sidebar.logic.ts
-index 7dfdd7df04888939140b1543ed7fba588b894787..0e4b508160194b4af5aa0b040f72ebe0042a8077 100644
+index c85e0d16647ab8292138d3bdf474a3c39c022d66..59c76c9c1c6f5447e708d848f965ea4d84bccfb5 100644
 --- a/apps/web/src/components/Sidebar.logic.ts
 +++ b/apps/web/src/components/Sidebar.logic.ts
-@@ -843,6 +843,17 @@ export async function deleteSelectedThreadEntries<
+@@ -842,6 +842,17 @@ export async function deleteSelectedThreadEntries<
    return { deletedThreadKeys, firstFailure };
  }
  
@@ -501,7 +536,7 @@ index 7dfdd7df04888939140b1543ed7fba588b894787..0e4b508160194b4af5aa0b040f72ebe0
  export function buildBulkTitleRegenerationContextMenuItem(
    input: {
      supportedCount: number;
-@@ -1041,13 +1052,12 @@ export function isSidebarNestedLinkClick(target: EventTarget | null): boolean {
+@@ -1040,13 +1051,12 @@ export function isSidebarNestedLinkClick(target: EventTarget | null): boolean {
    return nodeClosest(parent, "a[href]") !== null;
  }
  
@@ -518,10 +553,10 @@ index 7dfdd7df04888939140b1543ed7fba588b894787..0e4b508160194b4af5aa0b040f72ebe0
  
  /**
 diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
-index 00df0acc59e0e37f7cd9c4c2df300c98c810c25b..f87e0b5ddbc0f5c07eb15fb8af052a61b1830144 100644
+index 17d771e7772570e176c969c1bd5d5bce47da059f..2ed0d70b7f84b72712bc0b9e7cdee0ae70f48d6c 100644
 --- a/apps/web/src/components/Sidebar.tsx
 +++ b/apps/web/src/components/Sidebar.tsx
-@@ -124,11 +124,18 @@ import {
+@@ -127,11 +127,18 @@ import {
    buildSidebarProjectPickerEntries,
    projectGroupsSpanEnvironments,
    resolveSidebarProjectScope,
@@ -541,7 +576,7 @@ index 00df0acc59e0e37f7cd9c4c2df300c98c810c25b..f87e0b5ddbc0f5c07eb15fb8af052a61
  import { resolveProjectExpanded, useUiStateStore } from "../uiStateStore";
  import {
    getThreadKeysToDeselectAfterDelete,
-@@ -208,6 +215,9 @@ import {
+@@ -211,6 +218,9 @@ import {
    buildBulkTitleRegenerationContextMenuItem,
    buildBulkUnpinContextMenuItem,
    deleteSelectedThreadEntries,
@@ -551,23 +586,23 @@ index 00df0acc59e0e37f7cd9c4c2df300c98c810c25b..f87e0b5ddbc0f5c07eb15fb8af052a61
    isSidebarNestedLinkClick,
    isTrailingDoubleClick,
    orderItemsByPreferredIds,
-@@ -431,6 +441,7 @@ type SidebarOptimisticDrop = {
+@@ -435,6 +445,7 @@ type SidebarOptimisticDrop = {
  interface SidebarThreadPartitionInput {
    readonly threads: readonly EnvironmentThreadShell[];
    readonly scopedProjectKeys: ReadonlySet<string> | null;
 +  readonly scopedEnvironmentIds: ReadonlySet<EnvironmentId> | null;
    /** Tasks linked environments run for a listed thread; they show under it. */
    readonly delegatedUnderParent: ReadonlySet<string>;
-   readonly serverConfigs: ReadonlyMap<EnvironmentId, EnvironmentServerConfig>;
-@@ -524,6 +535,7 @@ function routeThreadOnly(
+   readonly serverConfigs: ReadonlySet<EnvironmentId>;
+@@ -528,6 +539,7 @@ function routeThreadOnly(
  function useSidebarThreads(input: {
    readonly projectScopeKey: string | null;
    readonly scopedProjectKeys: ReadonlySet<string> | null;
 +  readonly scopedEnvironmentIds: ReadonlySet<EnvironmentId> | null;
-   readonly serverConfigs: ReadonlyMap<EnvironmentId, EnvironmentServerConfig>;
+   readonly serverConfigs: ReadonlySet<EnvironmentId>;
    readonly connectedEnvironmentIds: readonly EnvironmentId[];
    readonly optimisticDrop: SidebarOptimisticDrop | null;
-@@ -539,6 +551,7 @@ function useSidebarThreads(input: {
+@@ -543,6 +555,7 @@ function useSidebarThreads(input: {
    const {
      projectScopeKey,
      scopedProjectKeys,
@@ -575,7 +610,7 @@ index 00df0acc59e0e37f7cd9c4c2df300c98c810c25b..f87e0b5ddbc0f5c07eb15fb8af052a61
      serverConfigs,
      connectedEnvironmentIds,
      optimisticDrop,
-@@ -578,21 +591,31 @@ function useSidebarThreads(input: {
+@@ -582,21 +595,31 @@ function useSidebarThreads(input: {
    const projectExpandedById = useUiStateStore((store) => store.projectExpandedById);
    const setProjectExpanded = useUiStateStore((store) => store.setProjectExpanded);
    const [showAllFolderKeys, setShowAllFolderKeys] = useState<ReadonlySet<string>>(() => new Set());
@@ -613,7 +648,7 @@ index 00df0acc59e0e37f7cd9c4c2df300c98c810c25b..f87e0b5ddbc0f5c07eb15fb8af052a61
      delegatedUnderParent,
      serverConfigs,
      connectedEnvironmentIds,
-@@ -607,7 +630,11 @@ function useSidebarThreads(input: {
+@@ -611,7 +634,11 @@ function useSidebarThreads(input: {
    // Older settled threads load in pages; the shelf lists them only as far as they are loaded.
    const olderSettledShelf = useOlderSettledShelf({
      scopes: resolveOlderSettledScopes({
@@ -626,7 +661,7 @@ index 00df0acc59e0e37f7cd9c4c2df300c98c810c25b..f87e0b5ddbc0f5c07eb15fb8af052a61
        scopedProjectKeys,
      }),
      expanded: settledShelfExpanded,
-@@ -704,7 +731,7 @@ function useSidebarThreads(input: {
+@@ -708,7 +735,7 @@ function useSidebarThreads(input: {
      hiddenSettledCount,
      showMoreSettled: () =>
        setSettledTail((current) => ({
@@ -635,7 +670,7 @@ index 00df0acc59e0e37f7cd9c4c2df300c98c810c25b..f87e0b5ddbc0f5c07eb15fb8af052a61
          count: current.count + THREAD_LIST_SETTLED_PAGE_COUNT,
        })),
      settledShelfExpanded,
-@@ -741,6 +768,7 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
+@@ -745,6 +772,7 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
    const {
      threads,
      scopedProjectKeys,
@@ -643,7 +678,7 @@ index 00df0acc59e0e37f7cd9c4c2df300c98c810c25b..f87e0b5ddbc0f5c07eb15fb8af052a61
      delegatedUnderParent,
      serverConfigs,
      optimisticDrop,
-@@ -753,6 +781,7 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
+@@ -757,6 +785,7 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
    const partition = partitionThreadList({
      threads,
      now: preciseNow,
@@ -651,7 +686,7 @@ index 00df0acc59e0e37f7cd9c4c2df300c98c810c25b..f87e0b5ddbc0f5c07eb15fb8af052a61
      scopedProjectKeys,
      delegatedUnderParent,
      workingShelfEnabled,
-@@ -917,16 +946,12 @@ function isOptimisticDropReleased(input: {
+@@ -922,16 +951,12 @@ function isOptimisticDropReleased(input: {
  }
  
  // Build maps in a hook so the compiler can prove they are frozen and cache them.
@@ -659,19 +694,19 @@ index 00df0acc59e0e37f7cd9c4c2df300c98c810c25b..f87e0b5ddbc0f5c07eb15fb8af052a61
 +function useSidebarLookups() {
    const projects = useProjects();
    const environments = useEnvironmentIdentities();
--  const allServerConfigs = useServerConfigs();
+-  const allServerConfigs = useServerConfigEnvironmentIds();
 -  const serverConfigs =
 -    excludedEnvironmentIds.size === 0
 -      ? allServerConfigs
--      : new Map([...allServerConfigs].filter(([id]) => !excludedEnvironmentIds.has(id)));
-+  const serverConfigs = useServerConfigs();
+-      : new Set([...allServerConfigs].filter((id) => !excludedEnvironmentIds.has(id)));
++  const serverConfigs = useServerConfigEnvironmentIds();
    const providerEntriesByEnvironment = useAtomValue(sidebarProviderEntriesAtom);
 -  const projectGroups = useSidebarProjectGroups(excludedEnvironmentIds);
 +  const projectGroups = useSidebarProjectGroups();
    const groupingSettings = useClientSettings(selectProjectGroupingSettings);
    const projectIconFallbacksByKey = useAtomValue(projectIconFallbacksByKeyAtom(groupingSettings));
    const environmentLabelById = new Map(
-@@ -1014,8 +1039,6 @@ function readRouteThreadKey(router: AnyRouter): string | null {
+@@ -1019,8 +1044,6 @@ function readRouteThreadKey(router: AnyRouter): string | null {
  export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReveal }) {
    const gt = useGT();
    const messages = useMessages();
@@ -680,7 +715,7 @@ index 00df0acc59e0e37f7cd9c4c2df300c98c810c25b..f87e0b5ddbc0f5c07eb15fb8af052a61
    const {
      environments,
      projects,
-@@ -1026,7 +1049,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1031,7 +1054,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      projectByKey,
      projectDisplayNameByKey,
      projectIconFallbacksByKey,
@@ -689,7 +724,7 @@ index 00df0acc59e0e37f7cd9c4c2df300c98c810c25b..f87e0b5ddbc0f5c07eb15fb8af052a61
    const delegatedUnderParent = useDelegatedUnderParent();
    const router = useRouter();
    const { isMobile, setOpenMobile } = useSidebarMobile();
-@@ -1132,6 +1155,25 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1138,6 +1161,25 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
    const projectGroupsRef = useRef(projectGroups);
    const persistedProjectScopeKeys = useUiStateStore((store) => store.sidebarProjectScopeKeys);
    const setPersistedProjectScopeKeys = useUiStateStore((store) => store.setSidebarProjectScopeKeys);
@@ -715,7 +750,7 @@ index 00df0acc59e0e37f7cd9c4c2df300c98c810c25b..f87e0b5ddbc0f5c07eb15fb8af052a61
    const allProjectSnapshotsReady = useAllEnvironmentProjectSnapshotsReady();
    const allProjectConfigsReady = useAtomValue(environmentProjects.projectConfigsReadyAtom);
    // Hold dropped rows until server placement is confirmed; block another pickup from replacing the hold.
-@@ -1144,9 +1186,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1150,9 +1192,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
    const [searchHighlightKey, setSearchHighlightKey] = useState<string | null>(null);
    const [scrollActiveSearchResult, setScrollActiveSearchResult] = useState(true);
    const [isKeyboardSearchHighlight, setIsKeyboardSearchHighlight] = useState(false);
@@ -726,7 +761,7 @@ index 00df0acc59e0e37f7cd9c4c2df300c98c810c25b..f87e0b5ddbc0f5c07eb15fb8af052a61
    const queuePendingFileDrop = useSidebarPendingFileDropStore((s) => s.queuePendingFileDrop);
    const clearPendingFileDrop = useSidebarPendingFileDropStore((s) => s.clearPendingFileDrop);
    const [renamingThreadRef, setRenamingThreadRef] = useState<ScopedThreadRef | null>(null);
-@@ -1218,26 +1258,39 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1224,26 +1264,39 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
    });
    // A scope whose project is gone reads as all projects once every snapshot has
    // loaded. The stored keys are left alone, so the scope returns with its project.
@@ -782,7 +817,7 @@ index 00df0acc59e0e37f7cd9c4c2df300c98c810c25b..f87e0b5ddbc0f5c07eb15fb8af052a61
    const promotingDraftThreadKeys = usePromotingDraftThreadKeys();
    const listedThreads =
      promotingDraftThreadKeys.length === 0
-@@ -1269,12 +1322,16 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1275,12 +1328,16 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
    // scrolled away; a remount starts at the top, so each mount scrolls to the open
    // thread once. Render decides the widening, so the first frame of the new route
    // already lists the row; the active row's ref callback scrolls to it.
@@ -800,7 +835,7 @@ index 00df0acc59e0e37f7cd9c4c2df300c98c810c25b..f87e0b5ddbc0f5c07eb15fb8af052a61
      delegatedUnderParent,
      // An unsent draft's key names no thread, so it never scans the list.
      findThread: (key) =>
-@@ -1282,24 +1339,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1288,24 +1345,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
          ? threads.find((candidate) => threadShellKey(candidate) === key)
          : undefined,
    });
@@ -827,7 +862,7 @@ index 00df0acc59e0e37f7cd9c4c2df300c98c810c25b..f87e0b5ddbc0f5c07eb15fb8af052a61
    const toggleProjectScopeKey = useStableCallback((key: string) =>
      setProjectScopeKeys(
        projectScopeKeys.includes(key)
-@@ -1320,10 +1361,50 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1326,10 +1367,50 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
    // navigation handler can make the write.
    // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- writes a route reveal's widened project scope back to the persisted sidebar scope and clears selection
    useEffect(() => {
@@ -881,7 +916,7 @@ index 00df0acc59e0e37f7cd9c4c2df300c98c810c25b..f87e0b5ddbc0f5c07eb15fb8af052a61
    const revealActiveRow = useActiveRowReveal(routeReveal, routeRevealKey, routeKeyInPlace);
    const [departingThreadKey, setDepartingThreadKey] = useState<string | null>(null);
    if (departingThreadKey !== null && departingThreadKey !== routeThreadKey) {
-@@ -1332,11 +1413,33 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1338,11 +1419,33 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
    const departRouteThread = (threadKey: string) => setDepartingThreadKey(threadKey);
    const stayOnRouteThread = (threadKey: string) =>
      setDepartingThreadKey((current) => (current === threadKey ? null : current));
@@ -918,7 +953,7 @@ index 00df0acc59e0e37f7cd9c4c2df300c98c810c25b..f87e0b5ddbc0f5c07eb15fb8af052a61
    const searchEnvironmentLabels =
      environmentLabelById.size > 1
        ? Object.fromEntries(
-@@ -1346,8 +1449,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1352,8 +1455,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
            }),
          )
        : undefined;
@@ -932,7 +967,7 @@ index 00df0acc59e0e37f7cd9c4c2df300c98c810c25b..f87e0b5ddbc0f5c07eb15fb8af052a61
        ? {}
        : { projectIdsByEnvironment: groupProjectIdsByEnvironment(scopedProjectRefs) }),
      ...(searchEnvironmentLabels === undefined
-@@ -1491,6 +1597,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1497,6 +1603,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
    } = useSidebarThreads({
      projectScopeKey,
      scopedProjectKeys,
@@ -940,7 +975,7 @@ index 00df0acc59e0e37f7cd9c4c2df300c98c810c25b..f87e0b5ddbc0f5c07eb15fb8af052a61
      serverConfigs,
      connectedEnvironmentIds,
      optimisticDrop,
-@@ -1499,9 +1606,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1505,9 +1612,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      routeRowThreadKey,
      departingThreadKey,
      folderGroups: boringSidebarEnabled
@@ -955,7 +990,7 @@ index 00df0acc59e0e37f7cd9c4c2df300c98c810c25b..f87e0b5ddbc0f5c07eb15fb8af052a61
          : scopedProjectGroups
        : null,
      keepEmptyFolders: (group) =>
-@@ -1639,9 +1748,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1643,9 +1752,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
  
    const { draftIds, routeDraftComposer } = useSidebarDrafts(
      scopedProjectKeys,
@@ -966,7 +1001,7 @@ index 00df0acc59e0e37f7cd9c4c2df300c98c810c25b..f87e0b5ddbc0f5c07eb15fb8af052a61
    );
    // Draft rows sit above the threads, so jumps and traversal reach them first.
    // Search hides them, so they drop out while it is open.
-@@ -2455,15 +2564,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2459,16 +2568,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      !hasProjectFolders &&
      pinnedThreads.length + activeThreads.length + workingThreads.length + snoozedThreads.length ===
        0 &&
@@ -978,13 +1013,14 @@ index 00df0acc59e0e37f7cd9c4c2df300c98c810c25b..f87e0b5ddbc0f5c07eb15fb8af052a61
        !Object.entries(store.draftThreadsByThreadKey).some(
          ([draftKey, session]) =>
            session.promotedTo == null &&
+-          !excludedEnvironmentIds.has(session.environmentId) &&
 -          (scopedProjectKeys === null ||
 -            scopedProjectKeys.has(`${session.environmentId}:${session.projectId}`)) &&
 +          isInSidebarScope(session, scopedProjectKeys, scopedEnvironmentIds) &&
            (draftTerminalLabel(session, draftTerminalLabels) !== null ||
              composerDraftHasUserContent(store.draftsByThreadKey[draftKey])),
        ),
-@@ -3686,21 +3794,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3695,21 +3802,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      : null;
  
    const viewed = newThreadContext.activeThread ?? newThreadContext.activeDraftThread;
@@ -1008,7 +1044,7 @@ index 00df0acc59e0e37f7cd9c4c2df300c98c810c25b..f87e0b5ddbc0f5c07eb15fb8af052a61
        viewed,
      });
      if (scopedProjectRef) {
-@@ -3760,12 +3862,18 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3769,12 +3870,18 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
              }}
            >
              <SidebarThreadHeader
@@ -1031,7 +1067,7 @@ index 00df0acc59e0e37f7cd9c4c2df300c98c810c25b..f87e0b5ddbc0f5c07eb15fb8af052a61
                    scopeGroups={scopeGroups}
                    scopedProjectGroups={scopedProjectGroups}
                    projectScopeKeys={projectScopeKeys}
-@@ -3978,13 +4086,18 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3987,13 +4094,18 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                ) : scopedProjectGroups.length > 0 ? (
                  <>
                    <span>
@@ -1057,7 +1093,7 @@ index 00df0acc59e0e37f7cd9c4c2df300c98c810c25b..f87e0b5ddbc0f5c07eb15fb8af052a61
                    </span>
                    <button
                      type="button"
-@@ -3995,7 +4108,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -4017,7 +4129,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                    </button>
                  </>
                ) : (
@@ -1069,7 +1105,7 @@ index 00df0acc59e0e37f7cd9c4c2df300c98c810c25b..f87e0b5ddbc0f5c07eb15fb8af052a61
                )}
              </div>
            ) : null}
-@@ -4139,6 +4255,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -4161,6 +4276,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                            environmentMachine={
                              environmentMachineById.get(thread.environmentId) ?? "server"
                            }
@@ -1872,10 +1908,10 @@ index 0000000000000000000000000000000000000000..a8690a4fb1e4c26318908e9f9d65431b
 +  );
 +});
 diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
-index ed3a4eb73040ad166341d5c7b605e47a8684dc68..155e30145fdde6a13994029402e5c517ebe4a54c 100644
+index d00f9ef5674a3bb91ce9313edfac5cd924138bc5..9c0cbc90aa08117a88e93940968e465c018fdeb8 100644
 --- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
 +++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
-@@ -920,6 +920,7 @@ type SidebarThreadRowProps = {
+@@ -915,6 +915,7 @@ type SidebarThreadRowProps = {
    jumpLabel: string | null;
    environmentLabel: string | null;
    environmentMachine: EnvironmentMachineKind;
@@ -1883,7 +1919,7 @@ index ed3a4eb73040ad166341d5c7b605e47a8684dc68..155e30145fdde6a13994029402e5c517
    project: EnvironmentProject | null;
    /** Projects whose icons the row tries, in order, when its own checkout has none. */
    projectIconFallbacks?: ReadonlyArray<EnvironmentProject> | undefined;
-@@ -1159,6 +1160,9 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+@@ -1154,6 +1155,9 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
      : formatModelSlugName(thread.modelSelection.model);
  
    const projectIconFallbacks = props.projectIconFallbacks ?? [];
@@ -1893,7 +1929,7 @@ index ed3a4eb73040ad166341d5c7b605e47a8684dc68..155e30145fdde6a13994029402e5c517
    const detailsTooltip = (
      <SidebarThreadTooltip
        thread={checkoutThread}
-@@ -1572,17 +1576,17 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+@@ -1567,17 +1571,17 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
      />
    ) : null;
    const compactEnvironment =
@@ -1914,7 +1950,7 @@ index ed3a4eb73040ad166341d5c7b605e47a8684dc68..155e30145fdde6a13994029402e5c517
        >
          {environmentIcon}
        </SharedTooltipTrigger>
-@@ -1647,6 +1651,25 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+@@ -1642,6 +1646,25 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
    ) : topStatus ? (
      <ThreadTopStatusLabel topStatus={topStatus} status={status} thread={thread} />
    ) : null;
@@ -1940,7 +1976,7 @@ index ed3a4eb73040ad166341d5c7b605e47a8684dc68..155e30145fdde6a13994029402e5c517
    const itemNode = (token: SidebarRowToken): ReactNode => {
      switch (token.id) {
        case "projectIcon":
-@@ -1664,7 +1687,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+@@ -1659,7 +1682,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
            </span>
          ) : null;
        case "environment":
@@ -1950,7 +1986,7 @@ index ed3a4eb73040ad166341d5c7b605e47a8684dc68..155e30145fdde6a13994029402e5c517
          return token.form === "compact" ? (
            compactEnvironment
          ) : (
-@@ -1675,26 +1699,13 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+@@ -1670,26 +1694,13 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
              )}
            >
              {environmentIcon}
@@ -2143,7 +2179,7 @@ index e71a289a975e855e634fc05ab976ead72d57a49a..230499f2d50ec438755a1e24cea3a08e
        settings: groupingSettings,
        primaryEnvironmentId,
 diff --git a/apps/web/src/i18n/translations/de.json b/apps/web/src/i18n/translations/de.json
-index dab1d7367a2f7986efbcf5d8deccd3a3c027d734..a03d069f70ca314c558da2e89fc572aa70a2cf80 100644
+index d0002114cc654f413dfdcd6b1b00322578c19b8e..241d0001f66776bcc9d74e86d4e26ca2794e3e5b 100644
 --- a/apps/web/src/i18n/translations/de.json
 +++ b/apps/web/src/i18n/translations/de.json
 @@ -8012,7 +8012,6 @@
@@ -2154,7 +2190,7 @@ index dab1d7367a2f7986efbcf5d8deccd3a3c027d734..a03d069f70ca314c558da2e89fc572aa
    "985e9f1dac7c604e": "Projekte durchsuchen",
    "c5411f9b4e5753a8": "Projekte durchsuchen...",
    "a39800db88f2d5c6": ["Projekteinstellungen für ", ["project"]],
-@@ -22377,7 +22376,6 @@
+@@ -22401,7 +22400,6 @@
        }
      ]
    ],
@@ -2163,7 +2199,7 @@ index dab1d7367a2f7986efbcf5d8deccd3a3c027d734..a03d069f70ca314c558da2e89fc572aa
    "d66fb5526257009b": "Wird gescannt…",
    "9e0cde6ba449c59f": "Bereit",
 diff --git a/apps/web/src/i18n/translations/en.json b/apps/web/src/i18n/translations/en.json
-index 1145c32ed40c08a24066328e0dd95a11e6854af4..5adff7b3d421829da357a6a207ee048c8de44484 100644
+index a13e3531d4ba79d361728ed90495c6d3050f53bb..44fc0b9cd5126147dc1597cd29971417b0d21df2 100644
 --- a/apps/web/src/i18n/translations/en.json
 +++ b/apps/web/src/i18n/translations/en.json
 @@ -7811,7 +7811,6 @@
@@ -2174,7 +2210,7 @@ index 1145c32ed40c08a24066328e0dd95a11e6854af4..5adff7b3d421829da357a6a207ee048c
    "985e9f1dac7c604e": "Search projects",
    "c5411f9b4e5753a8": "Search projects...",
    "a39800db88f2d5c6": ["Project settings for ", ["project"]],
-@@ -22008,7 +22007,6 @@
+@@ -22032,7 +22031,6 @@
        }
      ]
    ],
@@ -2183,7 +2219,7 @@ index 1145c32ed40c08a24066328e0dd95a11e6854af4..5adff7b3d421829da357a6a207ee048c
    "d66fb5526257009b": "Scanning…",
    "9e0cde6ba449c59f": "Ready",
 diff --git a/apps/web/src/i18n/translations/es.json b/apps/web/src/i18n/translations/es.json
-index 8a158f705b90bc24a04c10031a289f81ff22f91e..bf244f0662cb5fa89e6ec75eec340d969f336880 100644
+index aecebe0bad5e838ea7ac95b3c4310e0b5c26a2c5..4edc0b4fcf0ea936b30a5b0b355266571f486bcb 100644
 --- a/apps/web/src/i18n/translations/es.json
 +++ b/apps/web/src/i18n/translations/es.json
 @@ -7950,7 +7950,6 @@
@@ -2194,7 +2230,7 @@ index 8a158f705b90bc24a04c10031a289f81ff22f91e..bf244f0662cb5fa89e6ec75eec340d96
    "985e9f1dac7c604e": "Buscar proyectos",
    "c5411f9b4e5753a8": "Buscar proyectos...",
    "a39800db88f2d5c6": ["Ajustes del proyecto ", ["project"]],
-@@ -22284,7 +22283,6 @@
+@@ -22308,7 +22307,6 @@
        }
      ]
    ],
@@ -2203,7 +2239,7 @@ index 8a158f705b90bc24a04c10031a289f81ff22f91e..bf244f0662cb5fa89e6ec75eec340d96
    "d66fb5526257009b": "Escaneando…",
    "9e0cde6ba449c59f": "Listo",
 diff --git a/apps/web/src/i18n/translations/fr.json b/apps/web/src/i18n/translations/fr.json
-index 97b7a2430a509372288ce8e46d9f59556c4b03c0..5a35163c06464c8d4d2842ed279435cd5f7dd17e 100644
+index 31189cef75b2bdebc35241d59d23dedb89d12f74..1a4996adf830b29156aa41122806e3b621aefd34 100644
 --- a/apps/web/src/i18n/translations/fr.json
 +++ b/apps/web/src/i18n/translations/fr.json
 @@ -7997,7 +7997,6 @@
@@ -2214,7 +2250,7 @@ index 97b7a2430a509372288ce8e46d9f59556c4b03c0..5a35163c06464c8d4d2842ed279435cd
    "985e9f1dac7c604e": "Rechercher des projets",
    "c5411f9b4e5753a8": "Rechercher des projets...",
    "a39800db88f2d5c6": ["Paramètres du projet ", ["project"]],
-@@ -22400,7 +22399,6 @@
+@@ -22424,7 +22423,6 @@
        }
      ]
    ],
@@ -2223,7 +2259,7 @@ index 97b7a2430a509372288ce8e46d9f59556c4b03c0..5a35163c06464c8d4d2842ed279435cd
    "d66fb5526257009b": "Analyse…",
    "9e0cde6ba449c59f": "Prêt",
 diff --git a/apps/web/src/i18n/translations/ja.json b/apps/web/src/i18n/translations/ja.json
-index 224561fcc743c789e5e74a17f1dd19ce501cec24..167485f7a87619b6ac3a8f44d32e221eab45e6ad 100644
+index aece4394a9f5e771a6c97642a238be353ccd3b2f..35d5e524317a943ff552c81396b4776b34e5ec23 100644
 --- a/apps/web/src/i18n/translations/ja.json
 +++ b/apps/web/src/i18n/translations/ja.json
 @@ -7569,7 +7569,6 @@
@@ -2234,7 +2270,7 @@ index 224561fcc743c789e5e74a17f1dd19ce501cec24..167485f7a87619b6ac3a8f44d32e221e
    "985e9f1dac7c604e": "プロジェクトを検索",
    "c5411f9b4e5753a8": "プロジェクトを検索...",
    "a39800db88f2d5c6": [["project"], " のプロジェクト設定"],
-@@ -21316,7 +21315,6 @@
+@@ -21339,7 +21338,6 @@
        }
      ]
    ],
@@ -2243,7 +2279,7 @@ index 224561fcc743c789e5e74a17f1dd19ce501cec24..167485f7a87619b6ac3a8f44d32e221e
    "d66fb5526257009b": "スキャン中…",
    "9e0cde6ba449c59f": "準備完了",
 diff --git a/apps/web/src/i18n/translations/ko.json b/apps/web/src/i18n/translations/ko.json
-index 14ae1f9c030af9f48914557e96b5a3178d7b0e76..f8f853c49230379db060de522f0d36dec449ecf7 100644
+index efb77895582351055303afda0449073fdffa2f23..40ded9421bcef68aaa14d192027186c7267f8aa5 100644
 --- a/apps/web/src/i18n/translations/ko.json
 +++ b/apps/web/src/i18n/translations/ko.json
 @@ -7463,7 +7463,6 @@
@@ -2254,7 +2290,7 @@ index 14ae1f9c030af9f48914557e96b5a3178d7b0e76..f8f853c49230379db060de522f0d36de
    "985e9f1dac7c604e": "프로젝트 검색",
    "c5411f9b4e5753a8": "프로젝트 검색...",
    "a39800db88f2d5c6": [["project"], " 프로젝트 설정"],
-@@ -21155,7 +21154,6 @@
+@@ -21178,7 +21177,6 @@
        }
      ]
    ],
@@ -2263,7 +2299,7 @@ index 14ae1f9c030af9f48914557e96b5a3178d7b0e76..f8f853c49230379db060de522f0d36de
    "d66fb5526257009b": "스캔 중…",
    "9e0cde6ba449c59f": "준비됨",
 diff --git a/apps/web/src/i18n/translations/pl.json b/apps/web/src/i18n/translations/pl.json
-index baacbebaadf5a7d5d8ba520f4779705e90628aa2..72dbeb31d54824b7a6c72316cfca56b406dabd98 100644
+index c0f0f175f84a91b6057873dda5d6501890218079..6e17e38b2fa896e132b449f6d448cacf421e6003 100644
 --- a/apps/web/src/i18n/translations/pl.json
 +++ b/apps/web/src/i18n/translations/pl.json
 @@ -8724,7 +8724,6 @@
@@ -2274,7 +2310,7 @@ index baacbebaadf5a7d5d8ba520f4779705e90628aa2..72dbeb31d54824b7a6c72316cfca56b4
    "985e9f1dac7c604e": "Szukaj projektów",
    "c5411f9b4e5753a8": "Szukaj projektów...",
    "a39800db88f2d5c6": ["Ustawienia projektu dla ", ["project"]],
-@@ -23969,7 +23968,6 @@
+@@ -23995,7 +23994,6 @@
        }
      ]
    ],
@@ -2283,7 +2319,7 @@ index baacbebaadf5a7d5d8ba520f4779705e90628aa2..72dbeb31d54824b7a6c72316cfca56b4
    "d66fb5526257009b": "Skanowanie…",
    "9e0cde6ba449c59f": "Gotowe",
 diff --git a/apps/web/src/i18n/translations/pt-BR.json b/apps/web/src/i18n/translations/pt-BR.json
-index a449e6209c485456e6363e02777e9bdc048b1052..2127712b0e1cf06cdeef6133ce9112582fce06e1 100644
+index 30506bc8cf2245d503ffb368dd28540e198a24f2..23639f308161e1074b5a7c905f454f09b6b9481a 100644
 --- a/apps/web/src/i18n/translations/pt-BR.json
 +++ b/apps/web/src/i18n/translations/pt-BR.json
 @@ -7950,7 +7950,6 @@
@@ -2294,7 +2330,7 @@ index a449e6209c485456e6363e02777e9bdc048b1052..2127712b0e1cf06cdeef6133ce911258
    "985e9f1dac7c604e": "Pesquisar projetos",
    "c5411f9b4e5753a8": "Pesquisar projetos...",
    "a39800db88f2d5c6": ["Configurações do projeto ", ["project"]],
-@@ -22309,7 +22308,6 @@
+@@ -22333,7 +22332,6 @@
        }
      ]
    ],
@@ -2303,7 +2339,7 @@ index a449e6209c485456e6363e02777e9bdc048b1052..2127712b0e1cf06cdeef6133ce911258
    "d66fb5526257009b": "Verificando…",
    "9e0cde6ba449c59f": "Pronto",
 diff --git a/apps/web/src/i18n/translations/ru.json b/apps/web/src/i18n/translations/ru.json
-index 1645942b496b8e00b1b0bf838349fcd5f46f35b2..94ba491866eb7dc00435a779f399fa3688b9f95c 100644
+index 2f05a48fdfb9f53e911dea494d1c06cd827352f9..fe65a0862424406a02ed416a26688f4cb5d77501 100644
 --- a/apps/web/src/i18n/translations/ru.json
 +++ b/apps/web/src/i18n/translations/ru.json
 @@ -8650,7 +8650,6 @@
@@ -2314,7 +2350,7 @@ index 1645942b496b8e00b1b0bf838349fcd5f46f35b2..94ba491866eb7dc00435a779f399fa36
    "985e9f1dac7c604e": "Поиск проектов",
    "c5411f9b4e5753a8": "Поиск проектов...",
    "a39800db88f2d5c6": ["Настройки проекта ", ["project"]],
-@@ -23797,7 +23796,6 @@
+@@ -23823,7 +23822,6 @@
        }
      ]
    ],
@@ -2323,7 +2359,7 @@ index 1645942b496b8e00b1b0bf838349fcd5f46f35b2..94ba491866eb7dc00435a779f399fa36
    "d66fb5526257009b": "Сканирование…",
    "9e0cde6ba449c59f": "Готово",
 diff --git a/apps/web/src/i18n/translations/sv.json b/apps/web/src/i18n/translations/sv.json
-index 7101c35c822a91d0ba31310eaacf61b2187b79ef..06da7070afd4ffe77312b282ef3302ffe18f7c76 100644
+index 8f43c6498722c155b91da77da16aeb56d5e490a0..bf25d299429e33448c35a1eb575e4eefe1a30435 100644
 --- a/apps/web/src/i18n/translations/sv.json
 +++ b/apps/web/src/i18n/translations/sv.json
 @@ -7888,7 +7888,6 @@
@@ -2334,7 +2370,7 @@ index 7101c35c822a91d0ba31310eaacf61b2187b79ef..06da7070afd4ffe77312b282ef3302ff
    "985e9f1dac7c604e": "Sök projekt",
    "c5411f9b4e5753a8": "Sök projekt...",
    "a39800db88f2d5c6": ["Projektinställningar för ", ["project"]],
-@@ -22140,7 +22139,6 @@
+@@ -22164,7 +22163,6 @@
        }
      ]
    ],
@@ -2343,7 +2379,7 @@ index 7101c35c822a91d0ba31310eaacf61b2187b79ef..06da7070afd4ffe77312b282ef3302ff
    "d66fb5526257009b": "Genomsöker…",
    "9e0cde6ba449c59f": "Klar",
 diff --git a/apps/web/src/i18n/translations/zh.json b/apps/web/src/i18n/translations/zh.json
-index 3148606c12b27070c0a06fe55863eda32b374aeb..7d275de3689b6b4003e825bfa4f0edaf69891c5a 100644
+index 2417d8a0c62133e4bcd8ad1216ad8beedbe9402f..41e6943de1dcc6de09c5edd0879007ad52ef3837 100644
 --- a/apps/web/src/i18n/translations/zh.json
 +++ b/apps/web/src/i18n/translations/zh.json
 @@ -7289,7 +7289,6 @@
@@ -2354,7 +2390,7 @@ index 3148606c12b27070c0a06fe55863eda32b374aeb..7d275de3689b6b4003e825bfa4f0edaf
    "985e9f1dac7c604e": "搜索项目",
    "c5411f9b4e5753a8": "搜索项目…",
    "a39800db88f2d5c6": [["project"], " 的项目设置"],
-@@ -20778,7 +20777,6 @@
+@@ -20801,7 +20800,6 @@
        }
      ]
    ],
@@ -3410,7 +3446,7 @@ index 3c52d92ed0911cc2cf2407a1ce99327c82d1b6da..e55b023a0f868af704b5ee5642c1fd3e
      pendingPreferences.defaultAdvertisedEndpointKey = state.defaultAdvertisedEndpointKey;
    }
 diff --git a/docs/user/thread-sidebar.md b/docs/user/thread-sidebar.md
-index 07816e932b12a35e23fe2a52609355ac99790881..d6c3542fd1d24e5501a5563b49ad632f740c6b74 100644
+index 2a52da5c65dc60d1151997fa654c3cbb6f7f0e30..6b0e77c67ca9fec6fe2873a68302e88d5317d892 100644
 --- a/docs/user/thread-sidebar.md
 +++ b/docs/user/thread-sidebar.md
 @@ -4,9 +4,7 @@ Use a separate thread for each task. Choose **New worktree** when a task needs i
