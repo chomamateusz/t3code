@@ -34,17 +34,17 @@ Tests:
 
 Port to 3419a689e7: upstream's newer composer paths also skip without a draft key: waitForDraft, the voice controller's readSelection (falls back to the menu selection), selection memory in onChangeDraftMessage and after an accepted suggestion, and the live insertion passed to a menu pick. useSubmitAfterNativeImages keeps upstream's rewritten per-draft paste queue and only widens its draftKey to string | null.
 
-Port to bdca8190c7: upstream's mobile paste path now reads the retained draft once with getComposerDraftAfterSelection; it is null without a draft key, so the kept queued-edit attachment count and the attach check also treat a missing draft as no room.
+Port to bdca8190c7: upstream's mobile paste path now reads the retained draft once with getComposerDraftAfterSelection; it is null without a draft key, so the kept queued-edit attachment count and the attach check also treat a missing draft as no room. Upstream 431cfeb14f (#60929) added secrets from the composer: without a draft key the composer offers no Add secret entry or /secret command, skips the pasted-key check, and drops a reference from a sheet opened before the key went away, so no secret lands in the future thread's draft.
 ---
- .../src/features/threads/ThreadComposer.tsx   | 61 +++++++++++++------
+ .../src/features/threads/ThreadComposer.tsx   | 81 +++++++++++++------
  .../threads/useSubmitAfterNativeImages.ts     |  2 +-
- .../src/state/new-task-draft-key.test.ts      | 14 +++++
- apps/mobile/src/state/new-task-draft-key.ts   |  8 +++
- 4 files changed, 67 insertions(+), 18 deletions(-)
+ .../src/state/new-task-draft-key.test.ts      | 14 ++++
+ apps/mobile/src/state/new-task-draft-key.ts   |  8 ++
+ 4 files changed, 81 insertions(+), 24 deletions(-)
  create mode 100644 apps/mobile/src/state/new-task-draft-key.test.ts
 
 diff --git a/apps/mobile/src/features/threads/ThreadComposer.tsx b/apps/mobile/src/features/threads/ThreadComposer.tsx
-index 1e2946d8a4098d11692cd6b6b6e394db89f998c1..0198cf017961215d4bcca598ee2fc17e39d31691 100644
+index 1e2946d8a4098d11692cd6b6b6e394db89f998c1..f4aa12cd9f0e83a7be750ecb98ac3175ea9b76d5 100644
 --- a/apps/mobile/src/features/threads/ThreadComposer.tsx
 +++ b/apps/mobile/src/features/threads/ThreadComposer.tsx
 @@ -81,6 +81,7 @@ import {
@@ -86,7 +86,35 @@ index 1e2946d8a4098d11692cd6b6b6e394db89f998c1..0198cf017961215d4bcca598ee2fc17e
      });
    };
    const { onSendMessage, onChangeDraftMessage, onShowUsageLimits } = props;
-@@ -550,7 +555,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
+@@ -479,11 +484,16 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
+   const mayStorePastedSecret = useAtomValue(
+     serverEnvironment.storePastedSecret.permissionAtom(props.environmentId),
+   );
+-  const canAddSecret = props.canOperateThread && mayStorePastedSecret && supportsPastedSecretFiles;
++  const canAddSecret =
++    props.canOperateThread &&
++    mayStorePastedSecret &&
++    supportsPastedSecretFiles &&
++    composerDraftKey !== null;
+   const offerToSecurePastedKeys = useSecurePastedKeys({
+     environmentId: props.environmentId,
+     threadId: props.selectedThread.id,
+-    draftKey: composerDraftKey,
++    // Unused without a draft key: onChangeText skips the paste check then.
++    draftKey: composerDraftKey ?? "",
+     canStore: canAddSecret,
+     canFill: props.canOperateThread,
+   });
+@@ -499,7 +509,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
+     });
+   const insertSecretReference = (reference: string) => {
+     const target = addingSecret?.target;
+-    if (!target) return;
++    if (!target || composerDraftKey === null) return;
+     const before = target.text[target.start - 1];
+     const prefix = before !== undefined && !/\s/u.test(before) ? " " : "";
+     insertComposerDraftText(composerDraftKey, `${prefix}${reference} `, target);
+@@ -550,7 +560,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
      disabled: composerLocked,
      ownerKey: composerDraftKey,
      recordingHandler:
@@ -95,7 +123,7 @@ index 1e2946d8a4098d11692cd6b6b6e394db89f998c1..0198cf017961215d4bcca598ee2fc17e
          ? (uri, { signal }) =>
              attachVoiceRecording({
                draftKey: composerDraftKey,
-@@ -569,13 +574,21 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
+@@ -569,13 +579,21 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
              })
          : null,
      label: props.selectedThread.title || gt`Untitled thread`,
@@ -120,7 +148,7 @@ index 1e2946d8a4098d11692cd6b6b6e394db89f998c1..0198cf017961215d4bcca598ee2fc17e
        setComposerDraftText(composerDraftKey, text);
        rememberComposerDraftSelection(composerDraftKey, text, selection);
      },
-@@ -616,6 +629,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
+@@ -616,6 +634,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
    };
    const isEditorLocked = composerLocked || voiceInput.freezesEditor;
    const isSubmissionLocked = composerLocked || voiceInput.blocksSubmission;
@@ -128,7 +156,7 @@ index 1e2946d8a4098d11692cd6b6b6e394db89f998c1..0198cf017961215d4bcca598ee2fc17e
    const [voiceHistoryOpen, setVoiceHistoryOpen] = useState(false);
    const openVoiceHistory = () => {
      Keyboard.dismiss();
-@@ -703,6 +717,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
+@@ -703,6 +722,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
    // Dictation adds the content and lifts its own lock before the queued send runs.
    const canSendAfterDictation =
      (props.canOperateThread || props.connectionState !== "connected") &&
@@ -136,7 +164,7 @@ index 1e2946d8a4098d11692cd6b6b6e394db89f998c1..0198cf017961215d4bcca598ee2fc17e
      !contextImports[composerDraftKey] &&
      props.interactionLocked !== true &&
      queuedEdit?.saving !== true &&
-@@ -758,7 +773,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
+@@ -758,7 +778,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
      onEditorFocusChange?.(false);
    };
    const handleSend = async (followUp?: ActiveTurnComposerAction) => {
@@ -145,7 +173,7 @@ index 1e2946d8a4098d11692cd6b6b6e394db89f998c1..0198cf017961215d4bcca598ee2fc17e
      // Native can accept a paste before the render that disables Send.
      if (nativePasteSubmit.deferSend(followUp)) return;
      if (usageLimitsOffered && isUsageLimitsCommand(draftMessage) && draftAttachments.length === 0) {
-@@ -1038,7 +1053,12 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
+@@ -1038,7 +1058,12 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                        generation !== readResetGeneration()
                      )
                        return;
@@ -159,7 +187,31 @@ index 1e2946d8a4098d11692cd6b6b6e394db89f998c1..0198cf017961215d4bcca598ee2fc17e
                    }}
                  />
                ) : null}
-@@ -1222,7 +1242,9 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
+@@ -1126,7 +1151,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
+                 }
+                 onPickMedia={props.onPickDraftMedia}
+                 onPickFiles={props.onPickDraftFiles}
+-                {...(canAddSecret
++                {...(canAddSecret && composerDraftKey !== null
+                   ? {
+                       onAddSecret: () =>
+                         openAddSecret(captureComposerDraftInsertion(composerDraftKey)),
+@@ -1210,9 +1235,12 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
+                       );
+                       return;
+                     }
+-                    const previous = getComposerDraftSnapshot(composerDraftKey).text;
++                    const previous =
++                      composerDraftKey === null
++                        ? null
++                        : getComposerDraftSnapshot(composerDraftKey).text;
+                     props.onChangeDraftMessage(text);
+-                    offerToSecurePastedKeys(previous, text);
++                    if (previous !== null) offerToSecurePastedKeys(previous, text);
+                   }}
+                   onSelectionChange={(selection) => {
+                     const accepted = acceptedSuggestionRef.current;
+@@ -1222,7 +1250,9 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                        return;
                      }
                      const caret = { start: accepted.length, end: accepted.length };
@@ -170,7 +222,7 @@ index 1e2946d8a4098d11692cd6b6b6e394db89f998c1..0198cf017961215d4bcca598ee2fc17e
                      composerMenu.onSelectionChange(caret);
                    }}
                    onPasteImages={(uris) => {
-@@ -1253,16 +1275,21 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
+@@ -1253,16 +1283,21 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                          Math.max(0, paste.selection.end - paste.selection.start) +
                          paste.text.length >
                        PROVIDER_SEND_TURN_MAX_INPUT_CHARS;
@@ -197,7 +249,7 @@ index 1e2946d8a4098d11692cd6b6b6e394db89f998c1..0198cf017961215d4bcca598ee2fc17e
                        retained.attachments.length + keptCount <
                          PROVIDER_SEND_TURN_MAX_ATTACHMENTS &&
                        new TextEncoder().encode(paste.text).byteLength <= maxBytes;
-@@ -1358,7 +1385,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
+@@ -1358,7 +1393,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                    statusLabel={voicePresentation.statusLabel}
                    rawAudio={acceptsAudio && rawAudioEnabled === true}
                    isAvailable={voiceInput.isAvailable}
@@ -206,7 +258,7 @@ index 1e2946d8a4098d11692cd6b6b6e394db89f998c1..0198cf017961215d4bcca598ee2fc17e
                    onStart={startVoiceInput}
                    onStop={voiceInput.stop}
                    onCancel={voiceInput.cancel}
-@@ -1407,7 +1434,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
+@@ -1407,7 +1442,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
        {voiceHistoryOpen ? (
          <VoiceTranscriptHistorySheet
            onClose={() => setVoiceHistoryOpen(false)}
