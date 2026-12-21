@@ -266,7 +266,7 @@ Port to 852d5c9dd8: Combine ask-link schema growth with upstream sidebar-row too
 
 Port to 3419a689e7: upstream bcfc77284a (#58222) now ends a replaced link's session at the peer when a machine is linked again, so this commit no longer carries its own relink path: PeerLinks.ts keeps upstream's link and revokeAtPeer and adds only the ask-links incompatibility check, and the link result type with replacedEndedThere is gone from contracts (peerLink.ts, rpc.ts), the CLI, the web settings and PeerLinks.test.ts; the user doc drops the relink sentence. Upstream's adapter files lost their V2 suffix: the Claude changes live in ClaudeAdapter.ts, the toolless-turn capability in ClaudeAdapterSupport.ts, and the boot check that refuses verbatim prompts on a Claude CLI that does not honour them runs in upstream's openQuery; the integration and link-origin tests take CodexProviderCapabilities from CodexAdapterSupport.ts. The ask toolkit registers through toolkitRegistration with LinkedQuestions.layer. ContextHandoffService.ts follows upstream's getHandoffItems for fork history and reads turn items through getThreadRecords only when a turn-item type filter is given (linked-question context); a rolled-back run counts as completed only when read through a fork, so the asked thread's own rewound runs stay hidden. Client-runtime: upstream #57011 moved command permission tests into stories, so the linked-questions permission case is in stories/CommandPermissions.story.ts; setLinkedQuestions is a guarded command wrapped in upstream's inThreadOrder, and its optimistic update is ThreadShellUpdates.setLinkedQuestions in threadShellUpdates.ts. The mobile row is thread-list-items.tsx and the environments map logic is client-runtime environmentsMap.ts. ProjectSetupScriptRunner.test.ts runs the question-thread cases on upstream's real-store harness with a getThreadShell override; SubagentProjection.test.ts folds the linked-question assertions into upstream's issue-links case; upstream c555ad9bce (#56221) adds the t3code/no-mock-soup-in-tests lint rule, so the ask-link tool listing case in McpHttpServer.test.ts runs the tools on the real service graph upstream's AgentContextBudget.test.ts builds, which moves to testkit/McpToolServices.ts so both tests share it, instead of a mocked service bag in McpToolAccess.testkit.ts, which stays upstream's; the case overrides only resolve on McpSessionRegistry.testkit.ts's registry, McpOAuth.test.ts gives a complete ServerEnvironment for the Box descriptor, and linkOrigin.test.ts's ingestor takes the real GitVcsDriver layer and upstream's empty provider instance registry; linkOrigin.test.ts provides the toolless adapter registry to the ask toolkit. Upstream's AgentAwarenessRelay.test.ts and DeviceService.test.ts need no change here. policy/fixtures/current.json lists linkedEnvironmentsInboundMaxAccess. agentContextBudget.json: mcpToolListJsonBytes is 66400, as AgentContextBudget.test.ts measures it on this commit. LinkedQuestions.test.ts uses the project opt-in and answer-by-default setting that the Answer linked questions commit adds, as in the series before, so it compiles and passes from that commit on.
 
-Port to 55fbeab600d: Reconciled this patch with upstream changes while preserving its behavior.
+Port to bdca8190c7: upstream added ThreadManagementService.hasAcceptedReceipt(commandId) itself, so this commit no longer adds it; it widens upstream's method to (commandId, threadId), so a receipt counts only for the thread it was accepted on, and ThreadMessageIntake.ts passes the thread id. Upstream's peer client-pairing route now issues the pairing inside one pipeline, and issue can fail with a credential error because it passes the caller's session id; the route keeps that order, authenticates through InboundCap, maps an above-cap link to 403 and credential errors after issue to 401, and returns the issued pairing. serverSettings.ts's test settings observe the inbound cap inside upstream's rewritten update. agentContextBudget.json: mcpToolListJsonBytes is 66387, as AgentContextBudget.test.ts measures it on this commit.
 ---
  .../src/features/home/HomeRouteScreen.tsx     |   2 +
  apps/mobile/src/features/home/HomeScreen.tsx  |   8 +
@@ -339,7 +339,7 @@ Port to 55fbeab600d: Reconciled this patch with upstream changes while preservin
  apps/server/src/peer/PeerThreadRelay.test.ts  |  63 ++-
  apps/server/src/peer/PeerThreadRelay.ts       |  20 +-
  apps/server/src/peer/handoff/ThreadHandoff.ts |  11 +-
- apps/server/src/peer/http.ts                  |  34 +-
+ apps/server/src/peer/http.ts                  |  12 +-
  apps/server/src/peer/inboundCap.test.ts       | 135 +++++
  apps/server/src/peer/inboundCap.ts            |  93 +++
  apps/server/src/peer/linkThreadHttp.ts        |  42 +-
@@ -402,7 +402,7 @@ Port to 55fbeab600d: Reconciled this patch with upstream changes while preservin
  packages/contracts/src/settings.ts            |  12 +-
  .../src/server/ProviderAdapter.ts             |   2 +
  .../src/server/subagentProjection.ts          |   5 +-
- 134 files changed, 5931 insertions(+), 742 deletions(-)
+ 134 files changed, 5923 insertions(+), 728 deletions(-)
  create mode 100644 apps/server/src/mcp/toolkits/ask/handlers.ts
  create mode 100644 apps/server/src/mcp/toolkits/ask/tools.ts
  create mode 100644 apps/server/src/orchestration-v2/linkedQuestionFailures.ts
@@ -7754,7 +7754,7 @@ index 8f10720321b7f0c0fc1e947c5a47c44580fc4697..b657b4a872b390a7f0627b20bd6e576f
              }
              if (scratch) return { ...destination, projectId: null, reason: null };
 diff --git a/apps/server/src/peer/http.ts b/apps/server/src/peer/http.ts
-index 566033fdc5c32c8d500b59d14829b1593dd702f9..818c86ebbe75b8e7917855d91f7982f3563849c7 100644
+index 566033fdc5c32c8d500b59d14829b1593dd702f9..4912fcd437d45724cbb4701d26693c20fa41c1d8 100644
 --- a/apps/server/src/peer/http.ts
 +++ b/apps/server/src/peer/http.ts
 @@ -10,6 +10,9 @@ import * as HttpEffect from "effect/http/HttpEffect";
@@ -7776,42 +7776,27 @@ index 566033fdc5c32c8d500b59d14829b1593dd702f9..818c86ebbe75b8e7917855d91f7982f3
      const issuer = yield* PeerClientPairing.PeerClientPairingIssuer;
      return handlers.handle(
        "clientPairing",
-@@ -40,21 +45,20 @@ export const layer = HttpApiBuilder.group(
+@@ -40,7 +45,10 @@ export const layer = HttpApiBuilder.group(
              message: "This route does not accept browser requests.",
            });
          }
 -        return yield* auth.authenticateMcpClient(request).pipe(
--          Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, () =>
--            Effect.fail(
--              new EnvironmentHttpInternalServerError({
--                message: "The session could not be checked.",
--              }),
--            ),
--          ),
--          Effect.flatMap((caller) => issuer.issue(caller, args.payload)),
--          Effect.catchIf(EnvironmentAuth.isServerAuthCredentialError, () =>
--            Effect.fail(
--              new EnvironmentHttpUnauthorizedError({
--                message: "Only a linked environment's session is accepted here.",
--              }),
--            ),
-+        const caller = yield* InboundCap.authenticateMcpClient(request).pipe(
++        return yield* InboundCap.authenticateMcpClient(request).pipe(
 +          Effect.provideService(EnvironmentAuth.EnvironmentAuth, auth),
 +          Effect.provideService(ServerSettings.ServerSettingsService, settings),
 +          Effect.provideService(ServerEnvironment.ServerEnvironment, environment),
-+          Effect.mapError((error) =>
-+            error._tag === "LinkAboveInboundCapError"
-+              ? new EnvironmentHttpForbiddenError({ message: error.message })
-+              : EnvironmentAuth.isServerAuthCredentialError(error)
-+                ? new EnvironmentHttpUnauthorizedError({
-+                    message: "Only a linked environment's session is accepted here.",
-+                  })
-+                : new EnvironmentHttpInternalServerError({
-+                    message: "The session could not be checked.",
-+                  }),
+           Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, () =>
+             Effect.fail(
+               new EnvironmentHttpInternalServerError({
+@@ -57,6 +65,8 @@ export const layer = HttpApiBuilder.group(
+             ),
            ),
            Effect.catchTags({
++            LinkAboveInboundCapError: (error) =>
++              Effect.fail(new EnvironmentHttpForbiddenError({ message: error.message })),
              PeerClientPairingRefused: (error) =>
+               Effect.fail(new EnvironmentHttpForbiddenError({ message: error.message })),
+           }),
 diff --git a/apps/server/src/peer/inboundCap.test.ts b/apps/server/src/peer/inboundCap.test.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..3c45ae8d20e4f2fa3db0d94d0e9d6743801662aa
@@ -8712,7 +8697,7 @@ index b47ab86cd72b75f2a58c8153f16b51c55c8ae4ed..851a58e1de6f40c2f2ee5f1f84774017
    });
  }
 diff --git a/apps/server/src/provider/agentContextBudget.json b/apps/server/src/provider/agentContextBudget.json
-index dec8efdd87dc2bfbe56bded58cac9236256c4e3f..ad90bffb7ae4b9544f2deb0900e54edd59631923 100644
+index dec8efdd87dc2bfbe56bded58cac9236256c4e3f..70c8255872d67602ff757eb08ebe1ecc61d5d5a1 100644
 --- a/apps/server/src/provider/agentContextBudget.json
 +++ b/apps/server/src/provider/agentContextBudget.json
 @@ -1,5 +1,5 @@
@@ -8720,7 +8705,7 @@ index dec8efdd87dc2bfbe56bded58cac9236256c4e3f..ad90bffb7ae4b9544f2deb0900e54edd
    "claudeSystemAppendBytes": 6972,
    "codexAdditionalContextBytes": 8763,
 -  "mcpToolListJsonBytes": 65189
-+  "mcpToolListJsonBytes": 66400
++  "mcpToolListJsonBytes": 66387
  }
 diff --git a/apps/server/src/relay/AgentAwarenessRelay.ts b/apps/server/src/relay/AgentAwarenessRelay.ts
 index 48185e13cde5297aef46992f9ccda36e3056b58a..212a9c7b4b864e658196bf636a81fed26f704af4 100644
@@ -9301,7 +9286,7 @@ index e69eca34eeb9e42c247b6d11caeb8f4ac9a1e655..82beb7297a9fb98b9d8f4df169138e84
                                  isPreparingWorktree={isPreparingWorktree && !sendQueuesBehindSetup}
                                  scrollToEndShown={showScrollToBottom && !isThreadFindActive}
 diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
-index 9cb43d79422032d55bbfc356a317cf1e029b6634..fc604053dc36f82ae0884382b20e93935e2f942d 100644
+index bc32ccdaae1e9070442f3b820c5c4f7c753266a9..7e40622516b07987c42314b0c64561dad13e5faa 100644
 --- a/apps/web/src/components/Sidebar.tsx
 +++ b/apps/web/src/components/Sidebar.tsx
 @@ -161,6 +161,7 @@ import {
