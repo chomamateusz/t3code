@@ -142,6 +142,8 @@ Port to 19fcd0ed0b: DesktopWindow.ts: upstream's window state reader (makeWindow
 Port to bd4434deca: DesktopWindow.ts is built on upstream's reworked file (closing to the tray, leaving fullscreen, copying a PNG). Closing the main window to the tray leaves thread windows open. Upstream's new coordinators (permission notices, guide run, update launch notice) run in the main window only, and its copyFile uses the sender's window.
 
 Port to feb433be1e: ElectronWindow.ts: upstream b52ad2b6d8 (#65801) closes the main window before destroyAll destroys the rest; its closeMain becomes closeAppWindow and runs for every registered app window in turn. While quitting on Windows and Linux, main's closed event leaves the thread windows to destroyAll. Upstream's test for it covers two windows, their order, a failing close and two pages that do not answer. DesktopWindow.test.ts covers main's closed event with and without a quit.
+
+Port to dec8daca0e: DesktopWindow.ts: upstream 7fa1e81ed5 (#66450) fits a window that macOS un-maximizes onto a display that is gone. The main window tracks its display through the bounds persistence listener and pop-outs read it when maximized, both as upstream does. A thread window gets the same protection and tracks its own display. Upstream's test now runs for the main window and for a thread window.
 ---
  apps/desktop/src/app/DesktopApp.test.ts       |    2 +-
  apps/desktop/src/app/DesktopLifecycle.test.ts |   10 +-
@@ -158,7 +160,7 @@ Port to feb433be1e: ElectronWindow.ts: upstream b52ad2b6d8 (#65801) closes the m
  apps/desktop/src/ipc/methods/fileDrag.ts      |    7 +-
  .../src/ipc/methods/localEnvironment.test.ts  |    8 +-
  apps/desktop/src/ipc/methods/threadWindow.ts  |   16 +
- apps/desktop/src/ipc/methods/window.test.ts   |  128 ++-
+ apps/desktop/src/ipc/methods/window.test.ts   |  128 +-
  apps/desktop/src/ipc/methods/window.ts        |   55 +-
  apps/desktop/src/preload.ts                   |    3 +
  .../src/preview/LoopbackTunnel.test.ts        |    1 +
@@ -170,8 +172,8 @@ Port to feb433be1e: ElectronWindow.ts: upstream b52ad2b6d8 (#65801) closes the m
  apps/desktop/src/window/AppWindowRole.ts      |    1 +
  .../src/window/DesktopApplicationMenu.test.ts |    8 +-
  .../src/window/DesktopApplicationMenu.ts      |   35 +-
- apps/desktop/src/window/DesktopWindow.test.ts |  181 ++-
- apps/desktop/src/window/DesktopWindow.ts      | 1020 ++++++++++-------
+ apps/desktop/src/window/DesktopWindow.test.ts |  211 +++-
+ apps/desktop/src/window/DesktopWindow.ts      | 1036 ++++++++++-------
  .../src/window/RemoteRequestHeaders.test.ts   |   54 +-
  .../src/window/RemoteRequestHeaders.ts        |   28 +-
  apps/desktop/src/window/ThreadWindows.test.ts |   76 ++
@@ -197,7 +199,7 @@ Port to feb433be1e: ElectronWindow.ts: upstream b52ad2b6d8 (#65801) closes the m
  apps/web/src/contextMenuFallback.ts           |   27 +
  apps/web/src/env.ts                           |    2 +
  apps/web/src/hooks/useOpenThreadWindow.ts     |   53 +
- ...useRightPanelSurfaceClose.browser.test.tsx |  129 +++
+ ...useRightPanelSurfaceClose.browser.test.tsx |  129 ++
  .../src/hooks/useRightPanelSurfaceClose.ts    |   14 +-
  apps/web/src/hooks/useThreadActionMenu.ts     |    6 +
  apps/web/src/i18n/translations/de.json        |    6 +
@@ -221,7 +223,7 @@ Port to feb433be1e: ElectronWindow.ts: upstream b52ad2b6d8 (#65801) closes the m
  packages/contracts/src/ipc.ts                 |    9 +-
  packages/contracts/src/keybindings.ts         |    1 +
  packages/shared/src/keybindings.ts            |    1 +
- 78 files changed, 2268 insertions(+), 739 deletions(-)
+ 78 files changed, 2303 insertions(+), 750 deletions(-)
  create mode 100644 apps/desktop/src/ipc/methods/threadWindow.ts
  create mode 100644 apps/desktop/src/window/AppWindowRole.ts
  create mode 100644 apps/desktop/src/window/ThreadWindows.test.ts
@@ -1556,7 +1558,7 @@ index fbdbcc5cb44f6d2bab04d3a66914ec0c02f55932..f4b065273ba990e863a1508cf4d051de
            {
              label: m(msg("Use Custom Frontend…")),
 diff --git a/apps/desktop/src/window/DesktopWindow.test.ts b/apps/desktop/src/window/DesktopWindow.test.ts
-index ed3daab68491f967866a961eab191d6428822918..e403bdf1ad5c5567caaafdfa9398f5738cd984ca 100644
+index 41651e0dbce63df899a8dfdc1e86e6d224f1f553..65cb5e158c5ff935962b652fd5caa51fa458297a 100644
 --- a/apps/desktop/src/window/DesktopWindow.test.ts
 +++ b/apps/desktop/src/window/DesktopWindow.test.ts
 @@ -29,9 +29,18 @@ vi.mock("electron", async (importOriginal) => ({
@@ -1600,7 +1602,15 @@ index ed3daab68491f967866a961eab191d6428822918..e403bdf1ad5c5567caaafdfa9398f573
    readonly createCount: Ref.Ref<number>;
    readonly mainWindow: Ref.Ref<Option.Option<Electron.BrowserWindow>>;
    readonly createdWindowOptions?: Electron.BrowserWindowConstructorOptions[];
-@@ -273,7 +287,9 @@ function layerTest(input: {
+@@ -262,6 +276,7 @@ function layerTest(input: {
+   readonly clientSettings?: DesktopClientSettings.DesktopClientSettings["Service"];
+   readonly mainWindowBoundsUpdates?: DesktopAppSettings.DesktopWindowBounds[];
+   readonly mainWindowMaximizedUpdates?: boolean[];
++  readonly threadWindowBoundsUpdates?: DesktopAppSettings.DesktopWindowBounds[];
+   readonly beforeMainWindowBoundsUpdate?: (
+     bounds: DesktopAppSettings.DesktopWindowBounds,
+   ) => Effect.Effect<void>;
+@@ -273,7 +288,9 @@ function layerTest(input: {
    readonly onPopupTemplate?: (input: ElectronMenu.ElectronMenuTemplateInput) => Effect.Effect<void>;
    readonly previewZoomReapplies?: number[];
    readonly onReveal?: (window: Electron.BrowserWindow) => void;
@@ -1610,15 +1620,21 @@ index ed3daab68491f967866a961eab191d6428822918..e403bdf1ad5c5567caaafdfa9398f573
    readonly fallbackWindow?: Electron.BrowserWindow;
    readonly platform?: NodeJS.Platform;
    readonly appearanceWindows?: ReadonlyArray<{
-@@ -289,6 +305,7 @@ function layerTest(input: {
+@@ -289,6 +306,13 @@ function layerTest(input: {
      getPreferences: Effect.sync(() => desktopSettings),
      load: Effect.sync(() => desktopSettings),
      setRendererCacheVersion: () => Effect.die("unexpected renderer cache version update"),
-+    setThreadWindowBounds: () => Effect.die("unexpected thread window bounds update"),
++    setThreadWindowBounds: (bounds) =>
++      input.threadWindowBoundsUpdates === undefined
++        ? Effect.die("unexpected thread window bounds update")
++        : Effect.sync(() => {
++            input.threadWindowBoundsUpdates?.push(bounds);
++            return { settings: desktopSettings, changed: true };
++          }),
      setMainWindowBounds: (bounds, isMaximized) =>
        Effect.gen(function* () {
          if (input.beforeMainWindowBoundsUpdate) {
-@@ -324,13 +341,14 @@ function layerTest(input: {
+@@ -324,13 +348,14 @@ function layerTest(input: {
  
    const layerElectronWindow = Layer.succeed(ElectronWindow.ElectronWindow, {
      create: (options) =>
@@ -1639,7 +1655,7 @@ index ed3daab68491f967866a961eab191d6428822918..e403bdf1ad5c5567caaafdfa9398f573
      main: Ref.get(input.mainWindow),
      currentMainOrFirst: Ref.get(input.mainWindow).pipe(
        Effect.map(Option.orElse(() => Option.fromNullishOr(input.fallbackWindow ?? null))),
-@@ -339,6 +357,13 @@ function layerTest(input: {
+@@ -339,6 +364,13 @@ function layerTest(input: {
        input.focusedWindow === undefined
          ? Ref.get(input.mainWindow)
          : Effect.succeedSome(input.focusedWindow),
@@ -1653,7 +1669,7 @@ index ed3daab68491f967866a961eab191d6428822918..e403bdf1ad5c5567caaafdfa9398f573
      setMain: (window) => Ref.set(input.mainWindow, Option.some(window)),
      clearMain: () => Ref.set(input.mainWindow, Option.none()),
      prepareReveal: () => Effect.succeed(false),
-@@ -375,7 +400,9 @@ function layerTest(input: {
+@@ -375,7 +407,9 @@ function layerTest(input: {
          layerDesktopServerExposure,
          DesktopState.layer,
          layerElectronApp,
@@ -1664,7 +1680,7 @@ index ed3daab68491f967866a961eab191d6428822918..e403bdf1ad5c5567caaafdfa9398f573
          Layer.succeed(ElectronMenu.ElectronMenu, {
            pasteAndMatchStyle: Effect.void,
            setApplicationMenu: () => Effect.void,
-@@ -630,10 +657,10 @@ describe("DesktopWindow", () => {
+@@ -630,10 +664,10 @@ describe("DesktopWindow", () => {
          const desktopWindow = yield* DesktopWindow.DesktopWindow;
          yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
  
@@ -1679,7 +1695,7 @@ index ed3daab68491f967866a961eab191d6428822918..e403bdf1ad5c5567caaafdfa9398f573
  
          assert.deepEqual(
            fakeWindow.setZoomLevel.mock.calls.map(([level]) => level),
-@@ -645,36 +672,42 @@ describe("DesktopWindow", () => {
+@@ -645,36 +679,42 @@ describe("DesktopWindow", () => {
      }),
    );
  
@@ -1734,7 +1750,69 @@ index ed3daab68491f967866a961eab191d6428822918..e403bdf1ad5c5567caaafdfa9398f573
  
          const openSettingsWhileLoading = Effect.gen(function* () {
            fakeWindow.window.webContents.isLoadingMainFrame = () => true;
-@@ -969,6 +1002,38 @@ describe("DesktopWindow", () => {
+@@ -821,9 +861,9 @@ describe("DesktopWindow", () => {
+       }),
+   );
+ 
+-  it.effect(
+-    "keeps a window unmaximized after its display was removed inside the remaining one",
+-    () =>
++  it.effect.each(["main", "thread"] as const)(
++    "keeps a %s window unmaximized after its display was removed inside the remaining one",
++    (surface) =>
+       Effect.gen(function* () {
+         const workArea = { x: 0, y: 33, width: 1512, height: 949 };
+         const display = { id: 1, bounds: { x: 0, y: 0, width: 1512, height: 982 }, workArea };
+@@ -833,27 +873,36 @@ describe("DesktopWindow", () => {
+         const getDisplayMatching = vi.mocked(Electron.screen.getDisplayMatching);
+         const initialDisplayMatching = getDisplayMatching.getMockImplementation()!;
+         getAllDisplays.mockReturnValue([display, removedDisplay] as unknown as Electron.Display[]);
+-        getDisplayMatching.mockReturnValue(display as unknown as Electron.Display);
++        getDisplayMatching.mockImplementation(
++          ({ y }) => (y < 0 ? removedDisplay : display) as unknown as Electron.Display,
++        );
+         const fakeWindow = makeFakeBrowserWindow();
+         let bounds: Electron.Rectangle = removedBounds;
+         fakeWindow.getBounds.mockImplementation(() => bounds);
++        fakeWindow.getNormalBounds.mockImplementation(() => bounds);
+         fakeWindow.setBounds.mockImplementation((next: Partial<Electron.Rectangle>) => {
+           bounds = { ...bounds, ...next };
+         });
+         fakeWindow.isMaximized.mockReturnValue(true);
+         const createCount = yield* Ref.make(0);
+         const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+-        const mainWindowBoundsUpdates: DesktopAppSettings.DesktopWindowBounds[] = [];
++        const boundsUpdates: DesktopAppSettings.DesktopWindowBounds[] = [];
+         const layer = layerTest({
+           window: fakeWindow.window,
++          windows: surface === "main" ? [] : [makeFakeBrowserWindow().window],
+           createCount,
+           mainWindow,
+-          mainWindowBoundsUpdates,
++          ...(surface === "main"
++            ? { mainWindowBoundsUpdates: boundsUpdates }
++            : { threadWindowBoundsUpdates: boundsUpdates }),
+         });
+ 
+         yield* Effect.gen(function* () {
+           const desktopWindow = yield* DesktopWindow.DesktopWindow;
+           yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
++          if (surface === "thread") {
++            yield* desktopWindow.openThreadWindow({ environmentId: "local", threadId: "thread-1" });
++          }
+ 
+           fakeWindow.windowListeners.get("maximize")?.();
+           getAllDisplays.mockReturnValue([display] as unknown as Electron.Display[]);
+@@ -868,7 +917,7 @@ describe("DesktopWindow", () => {
+           yield* TestClock.adjust(500);
+           yield* Effect.promise(() => Promise.resolve());
+ 
+-          const persisted = mainWindowBoundsUpdates.at(-1);
++          const persisted = boundsUpdates.at(-1);
+           assert.isDefined(persisted);
+           for (const actual of [bounds, persisted]) {
+             assert.isAtLeast(actual.x, workArea.x);
+@@ -1034,6 +1083,38 @@ describe("DesktopWindow", () => {
        }),
    );
  
@@ -1773,7 +1851,7 @@ index ed3daab68491f967866a961eab191d6428822918..e403bdf1ad5c5567caaafdfa9398f573
    it.effect("opens safe off-origin renderer navigations in the system browser", () =>
      Effect.gen(function* () {
        const fakeWindow = makeFakeBrowserWindow();
-@@ -1450,4 +1515,70 @@ describe("DesktopWindow", () => {
+@@ -1515,4 +1596,70 @@ describe("DesktopWindow", () => {
        }).pipe(Effect.provide(layer));
      }),
    );
@@ -1845,7 +1923,7 @@ index ed3daab68491f967866a961eab191d6428822918..e403bdf1ad5c5567caaafdfa9398f573
 +  );
  });
 diff --git a/apps/desktop/src/window/DesktopWindow.ts b/apps/desktop/src/window/DesktopWindow.ts
-index 3478d550bed45e948fdf99410180ac6f44c59810..7e45cc1745a6e85d83883a174e8da4ead4ecc88d 100644
+index e9b4631b22e40f55666c827b7a8f2ccfd2774397..c169fd684c79d33ecd4b7318ca305192b794b57d 100644
 --- a/apps/desktop/src/window/DesktopWindow.ts
 +++ b/apps/desktop/src/window/DesktopWindow.ts
 @@ -58,7 +58,15 @@ import { linuxTrayHostAvailable } from "./LinuxTrayHost.ts";
@@ -1934,7 +2012,7 @@ index 3478d550bed45e948fdf99410180ac6f44c59810..7e45cc1745a6e85d83883a174e8da4ea
  function overlapArea(left: DisplayBounds, right: DisplayBounds): number {
    const width = Math.min(left.x + left.width, right.x + right.width) - Math.max(left.x, right.x);
    const height = Math.min(left.y + left.height, right.y + right.height) - Math.max(left.y, right.y);
-@@ -527,14 +523,23 @@ export const make = Effect.gen(function* () {
+@@ -555,14 +551,23 @@ export const make = Effect.gen(function* () {
    const revealMain = Effect.fn("desktop.window.revealMain")((window: Electron.BrowserWindow) =>
      Effect.suspend(() => pendingMainReveals.get(window) ?? electronWindow.reveal(window)),
    );
@@ -1959,7 +2037,7 @@ index 3478d550bed45e948fdf99410180ac6f44c59810..7e45cc1745a6e85d83883a174e8da4ea
  
    const dismissConnectingSplash = Effect.gen(function* () {
      const splash = yield* Ref.getAndSet(splashWindowRef, Option.none());
-@@ -558,12 +563,14 @@ export const make = Effect.gen(function* () {
+@@ -586,12 +591,14 @@ export const make = Effect.gen(function* () {
    const zoomWindow = Effect.fn("desktop.window.zoomWindow")(function* (
      window: Electron.BrowserWindow,
      direction: MainWindowZoomDirection,
@@ -1974,7 +2052,7 @@ index 3478d550bed45e948fdf99410180ac6f44c59810..7e45cc1745a6e85d83883a174e8da4ea
      for (const popout of threadPopouts.values()) {
        popout.webContents.setZoomLevel(webContents.getZoomLevel());
        if (environment.platform === "darwin") syncMacosWindowButtons(popout);
-@@ -572,322 +579,159 @@ export const make = Effect.gen(function* () {
+@@ -600,324 +607,159 @@ export const make = Effect.gen(function* () {
      yield* previewManager.reapplyZoom();
    });
  
@@ -2081,8 +2159,10 @@ index 3478d550bed45e948fdf99410180ac6f44c59810..7e45cc1745a6e85d83883a174e8da4ea
 -      );
 -      return pendingBoundsPersistFiber;
 -    };
+-    let lastDisplayId: number | undefined;
 -    const scheduleBoundsPersist = () => {
 -      const state = readPersistableState();
+-      lastDisplayId = state?.displayId;
 -      if (
 -        !boundsPersistenceEnabled &&
 -        (state === null ||
@@ -2432,7 +2512,7 @@ index 3478d550bed45e948fdf99410180ac6f44c59810..7e45cc1745a6e85d83883a174e8da4ea
  
      // Popups from every frame in this window arrive here without a caller, so only web links
      // pass. The app opens editors and other applications over IPC.
-@@ -897,8 +741,13 @@ export const make = Effect.gen(function* () {
+@@ -927,8 +769,13 @@ export const make = Effect.gen(function* () {
        }
        return { action: "deny" } as const;
      };
@@ -2447,7 +2527,7 @@ index 3478d550bed45e948fdf99410180ac6f44c59810..7e45cc1745a6e85d83883a174e8da4ea
          return openWebLink(details);
        }
        const { workAreaSize } = Electron.screen.getDisplayMatching(window.getBounds());
-@@ -1030,12 +879,8 @@ export const make = Effect.gen(function* () {
+@@ -1064,12 +911,8 @@ export const make = Effect.gen(function* () {
          }
        });
      });
@@ -2461,7 +2541,7 @@ index 3478d550bed45e948fdf99410180ac6f44c59810..7e45cc1745a6e85d83883a174e8da4ea
      const altMenuTap =
        environment.platform === "darwin"
          ? undefined
-@@ -1114,55 +959,14 @@ export const make = Effect.gen(function* () {
+@@ -1148,55 +991,14 @@ export const make = Effect.gen(function* () {
      // Ctrl+wheel bypasses menus; guest contents emit their own zoom-changed event.
      window.webContents.on("zoom-changed", (_event, direction) => {
        if (window.isDestroyed()) return;
@@ -2518,7 +2598,7 @@ index 3478d550bed45e948fdf99410180ac6f44c59810..7e45cc1745a6e85d83883a174e8da4ea
      // While a pop-out holds throttling off, this page reads as visible even when minimized or hidden.
      const sendHiddenState = () => {
        if (window.isDestroyed()) return;
-@@ -1173,12 +977,8 @@ export const make = Effect.gen(function* () {
+@@ -1207,15 +1009,9 @@ export const make = Effect.gen(function* () {
      };
      window.on("minimize", sendHiddenState);
      window.on("restore", sendHiddenState);
@@ -2529,9 +2609,12 @@ index 3478d550bed45e948fdf99410180ac6f44c59810..7e45cc1745a6e85d83883a174e8da4ea
      window.on("show", sendHiddenState);
 -
      if (environment.platform === "darwin") {
+-      // scheduleBoundsPersist has just read the display for the same maximize event.
+-      fitUnmaximizedWindowAfterDisplayRemoval(window, () => lastDisplayId);
        // Mouse drivers can deliver Back/Forward as macOS swipe gestures instead of buttons.
        window.on("swipe", (_event, direction) => {
-@@ -1287,7 +1087,8 @@ export const make = Effect.gen(function* () {
+         if (direction !== "left" && direction !== "right") return;
+@@ -1323,7 +1119,8 @@ export const make = Effect.gen(function* () {
              ? scheduleDevelopmentLoadRetry()
              : undefined;
          void runPromise(
@@ -2541,7 +2624,7 @@ index 3478d550bed45e948fdf99410180ac6f44c59810..7e45cc1745a6e85d83883a174e8da4ea
              errorCode,
              errorDescription,
              url: validatedURL,
-@@ -1297,7 +1098,7 @@ export const make = Effect.gen(function* () {
+@@ -1333,7 +1130,7 @@ export const make = Effect.gen(function* () {
        },
      );
      window.webContents.on("render-process-gone", (_event, details) => {
@@ -2550,7 +2633,7 @@ index 3478d550bed45e948fdf99410180ac6f44c59810..7e45cc1745a6e85d83883a174e8da4ea
        const recoverable =
          details.reason === "crashed" ||
          details.reason === "oom" ||
-@@ -1326,7 +1127,8 @@ export const make = Effect.gen(function* () {
+@@ -1362,7 +1159,8 @@ export const make = Effect.gen(function* () {
                    RENDERER_RECOVERY_RELOAD_DELAY_MS,
                    oldestAttempt + RENDERER_RECOVERY_WINDOW_MS - now,
                  );
@@ -2560,7 +2643,7 @@ index 3478d550bed45e948fdf99410180ac6f44c59810..7e45cc1745a6e85d83883a174e8da4ea
              reason: details.reason,
              exitCode: details.exitCode,
              recovering: shouldRecover,
-@@ -1359,33 +1161,280 @@ export const make = Effect.gen(function* () {
+@@ -1395,33 +1193,286 @@ export const make = Effect.gen(function* () {
        )
          return;
        firstRevealComplete = true;
@@ -2741,8 +2824,10 @@ index 3478d550bed45e948fdf99410180ac6f44c59810..7e45cc1745a6e85d83883a174e8da4ea
 +      if (state === null) return undefined;
 +      return desktopSettings.setMainWindowBounds(state.bounds, state.isMaximized);
 +    }, "main");
++    let lastDisplayId: number | undefined;
 +    const scheduleBoundsPersist = () => {
 +      const state = readPersistableState();
++      lastDisplayId = state?.displayId;
 +      if (
 +        !boundsPersistenceEnabled &&
 +        (state === null ||
@@ -2806,6 +2891,10 @@ index 3478d550bed45e948fdf99410180ac6f44c59810..7e45cc1745a6e85d83883a174e8da4ea
 +    window.on("move", scheduleBoundsPersist);
 +    window.on("maximize", scheduleBoundsPersist);
 +    window.on("unmaximize", scheduleBoundsPersist);
++    if (environment.platform === "darwin") {
++      // scheduleBoundsPersist has just read the display for the same maximize event.
++      fitUnmaximizedWindowAfterDisplayRemoval(window, () => lastDisplayId);
++    }
 +    const shouldHideOnClose = Effect.gen(function* () {
 +      if (yield* Ref.get(desktopState.quitting)) return false;
 +      return yield* Ref.get(desktopState.closeToTray);
@@ -2858,7 +2947,7 @@ index 3478d550bed45e948fdf99410180ac6f44c59810..7e45cc1745a6e85d83883a174e8da4ea
      loadApplication();
      if (environment.isDevelopment) {
        window.webContents.openDevTools({ mode: "detach" });
-@@ -1394,18 +1443,95 @@ export const make = Effect.gen(function* () {
+@@ -1430,18 +1481,101 @@ export const make = Effect.gen(function* () {
      window.on("closed", () => {
        closeThreadPopouts();
        if (!backendHasStarted) mainClosedDuringStartup = true;
@@ -2937,6 +3026,12 @@ index 3478d550bed45e948fdf99410180ac6f44c59810..7e45cc1745a6e85d83883a174e8da4ea
 +      runFork(persistence.flush);
 +    });
 +    window.once("closed", persistence.clear);
++    if (environment.platform === "darwin") {
++      fitUnmaximizedWindowAfterDisplayRemoval(
++        window,
++        () => Electron.screen.getDisplayMatching(window.getBounds()).id,
++      );
++    }
 +    if (environment.platform === "win32") {
 +      const readThreadWindowState = makeWindowStateReader(window, null);
 +      readThreadWindowState();
@@ -2960,7 +3055,7 @@ index 3478d550bed45e948fdf99410180ac6f44c59810..7e45cc1745a6e85d83883a174e8da4ea
    const createMain = Effect.gen(function* () {
      const window = yield* createWindow();
      if (Option.isSome(window)) {
-@@ -1517,21 +1643,16 @@ export const make = Effect.gen(function* () {
+@@ -1553,21 +1687,16 @@ export const make = Effect.gen(function* () {
      Effect.withSpan("desktop.window.showConnectingSplash"),
    );
  
@@ -2988,7 +3083,7 @@ index 3478d550bed45e948fdf99410180ac6f44c59810..7e45cc1745a6e85d83883a174e8da4ea
          // A new window starts listening only after this load, so its address carries the request.
          const url = `${getDesktopUrl(environment.isDevelopment)}#/settings`;
          void targetWindow.loadURL(url).catch(() => undefined);
-@@ -1550,12 +1671,51 @@ export const make = Effect.gen(function* () {
+@@ -1586,12 +1715,51 @@ export const make = Effect.gen(function* () {
      yield* dispatch;
    });
  
@@ -3041,7 +3136,7 @@ index 3478d550bed45e948fdf99410180ac6f44c59810..7e45cc1745a6e85d83883a174e8da4ea
      createMain: createMain.pipe(Effect.flatMap(requireWindow)),
      ensureMain: ensureMain.pipe(Effect.flatMap(requireWindow)),
      revealOrCreateMain,
-@@ -1597,6 +1757,9 @@ export const make = Effect.gen(function* () {
+@@ -1633,6 +1801,9 @@ export const make = Effect.gen(function* () {
      handleBackendNotReady: Ref.set(backendReadyRef, false).pipe(
        Effect.withSpan("desktop.window.handleBackendNotReady"),
      ),
@@ -3051,7 +3146,7 @@ index 3478d550bed45e948fdf99410180ac6f44c59810..7e45cc1745a6e85d83883a174e8da4ea
      flushMainWindowBounds: Effect.suspend(() => flushMainWindowBounds).pipe(
        Effect.withSpan("desktop.window.flushMainWindowBounds"),
      ),
-@@ -1613,14 +1776,29 @@ export const make = Effect.gen(function* () {
+@@ -1649,14 +1820,29 @@ export const make = Effect.gen(function* () {
          reveal: event.type === "started",
        });
      }),
@@ -3087,7 +3182,7 @@ index 3478d550bed45e948fdf99410180ac6f44c59810..7e45cc1745a6e85d83883a174e8da4ea
      allowThreadPopout: Effect.fn("desktop.window.allowThreadPopout")(function* (name) {
        yield* Effect.sync(() => {
          allowedThreadPopoutNames.add(name);
-@@ -1634,16 +1812,6 @@ export const make = Effect.gen(function* () {
+@@ -1670,16 +1856,6 @@ export const make = Effect.gen(function* () {
        const popout = yield* Effect.sync(() => threadPopouts.get(name));
        return Option.filter(Option.fromNullishOr(popout), (open) => !open.isDestroyed());
      }),
