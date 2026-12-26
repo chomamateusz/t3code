@@ -42,14 +42,86 @@ Port to 852d5c9dd8: Keep linked-question settle-script exclusion together with u
 Port to 3419a689e7: ThreadSettlementService.ts: upstream's cleanUpSettledThread now enqueues the pending settle script inside the settle condition, so the question-thread exclusion sits before that enqueue and a question thread is never queued. No behaviour change.
 
 Port to bdca8190c7: upstream replaced settleActionRunAt with settleActions and dropped that check from cleanUpSettledThread's settle condition, so the question-thread exclusion sits after the settledAt check with its comment and the condition no longer reads settleActionRunAt. A leftover merge marker line is gone. No behaviour change.
----
- .../src/orchestration-v2/ProjectionStore.ts   |  1 +
- .../ThreadSettlementService.test.ts           | 22 +++++++++++++
- .../ThreadSettlementService.ts                | 31 +++++++++++++++++--
- 3 files changed, 52 insertions(+), 2 deletions(-)
 
+Port to feb433be1e: upstream 8e989afad3 (#60811) reads settlement candidates through SweepThread, which strips every thread field it does not list. ProjectionStore.ts lists linkedQuestionOf there, so the sweep still recognises a question thread, settles it when its answer ends and waits for its snooze time. The other linkedQuestionOf reads load the whole thread and are unaffected.
+
+Tests:
+- apps/server/src/orchestration-v2/ProjectionSettlement.test.ts (the sweep over the real getSettlementCandidates query settles answered and failed question threads, and leaves ordinary, answering and snoozed ones)
+---
+ .../ProjectionSettlement.test.ts              | 55 +++++++++++++++++++
+ .../src/orchestration-v2/ProjectionStore.ts   |  2 +
+ .../ThreadSettlementService.test.ts           | 22 ++++++++
+ .../ThreadSettlementService.ts                | 31 ++++++++++-
+ 4 files changed, 108 insertions(+), 2 deletions(-)
+
+diff --git a/apps/server/src/orchestration-v2/ProjectionSettlement.test.ts b/apps/server/src/orchestration-v2/ProjectionSettlement.test.ts
+index 480cc04eb1bc07b46d7a762c83dc5587c195ca6b..7e89bfd7acff19dbb0bca1b9f0014cdf6bf715fc 100644
+--- a/apps/server/src/orchestration-v2/ProjectionSettlement.test.ts
++++ b/apps/server/src/orchestration-v2/ProjectionSettlement.test.ts
+@@ -507,6 +507,61 @@ it.effect("a shared branch lookup settles only threads that linked the PR before
+   }),
+ );
+ 
++it.effect(
++  "a question thread settles when its answer ends, unless its snooze is still running",
++  () =>
++    Effect.gen(function* () {
++      yield* TestClock.setTime(DateTime.toEpochMillis(now));
++      const dependencies = Layer.mergeAll(
++        PendingSettleScripts.layer,
++        pullRequestServiceTestLayer(),
++        gitManagerTestLayer({}),
++      ).pipe(
++        Layer.provideMerge(
++          makeMcpTestBaseLayer({
++            settings: { sidebarAutoSettleOnMerge: false, sidebarAutoSettleAfterDays: null },
++          }),
++        ),
++      );
++      yield* Effect.gen(function* () {
++        const store = yield* ProjectionStore.ProjectionStoreV2;
++        const ordinary = yield* createThread("asked");
++        yield* createRun(ordinary);
++        const answered = yield* createThread("answered", { linkedQuestionOf: ordinary });
++        yield* createRun(answered);
++        const failed = yield* createThread("failed-answer", { linkedQuestionOf: ordinary });
++        yield* createRun(failed, "failed");
++        const answering = yield* createThread("answering", { linkedQuestionOf: ordinary });
++        yield* createRun(answering, "running");
++        const snoozed = yield* createThread("snoozed-failure", {
++          linkedQuestionOf: ordinary,
++          snoozedAt: DateTime.subtract(old, { days: 1 }),
++          snoozedUntil: DateTime.add(now, { days: 1 }),
++        });
++        yield* createRun(snoozed, "failed");
++        const swept = yield* Deferred.make<void>();
++        const service = yield* ThreadSettlementService.make.pipe(
++          Effect.provideService(ProjectionStore.ProjectionStoreV2, {
++            ...store,
++            getSettlementCandidates: (threadId) =>
++              store
++                .getSettlementCandidates(threadId)
++                .pipe(Effect.tap(() => Deferred.succeed(swept, undefined))),
++          }),
++        );
++        yield* service.start();
++        yield* Deferred.await(swept);
++        yield* service.drain;
++        const settled = yield* Effect.filter(
++          [ordinary, answered, failed, answering, snoozed],
++          (id) =>
++            store.getThread(id).pipe(Effect.map((thread) => thread.settledOverride === "settled")),
++        );
++        assert.deepEqual(settled, [answered, failed]);
++      }).pipe(Effect.provide(dependencies));
++    }),
++);
++
+ it.effect("sql: lists only active threads with pull request links, oldest first", () =>
+   Effect.gen(function* () {
+     const store = yield* ProjectionStore.ProjectionStoreV2;
 diff --git a/apps/server/src/orchestration-v2/ProjectionStore.ts b/apps/server/src/orchestration-v2/ProjectionStore.ts
-index 9b2d1acd82d43659032e4b896a3a3d0a68472540..fbf01d646c0ffd592dafbeb7210a877f3e08e4de 100644
+index 9b2d1acd82d43659032e4b896a3a3d0a68472540..08cea8cb47a3d6d6c56886d7ef9dd13866ee53d5 100644
 --- a/apps/server/src/orchestration-v2/ProjectionStore.ts
 +++ b/apps/server/src/orchestration-v2/ProjectionStore.ts
 @@ -323,6 +323,7 @@ export type ProjectionSettlementCandidate = Pick<
@@ -60,6 +132,14 @@ index 9b2d1acd82d43659032e4b896a3a3d0a68472540..fbf01d646c0ffd592dafbeb7210a877f
  > &
    Pick<OrchestrationV2AppThread, "lastSnoozeWakeAt"> & {
      /** Latest user or MCP agent message; automatic server and provider wakes are excluded. */
+@@ -2140,6 +2141,7 @@ const SweepThread = OrchestrationV2AppThreadJsonSchema.mapFields((fields) => ({
+   snoozedUntil: fields.snoozedUntil,
+   snoozedAt: fields.snoozedAt,
+   lastSnoozeWakeAt: fields.lastSnoozeWakeAt,
++  linkedQuestionOf: fields.linkedQuestionOf,
+ }));
+ const decodeSweepThread = Schema.decodeUnknownEffect(Schema.fromJsonString(SweepThread));
+ 
 diff --git a/apps/server/src/orchestration-v2/ThreadSettlementService.test.ts b/apps/server/src/orchestration-v2/ThreadSettlementService.test.ts
 index 191397dc7fb6a862a1adb5e5db4597ffb3908856..bd80d24c0f835a119eba34fb4fc68d4c68112f29 100644
 --- a/apps/server/src/orchestration-v2/ThreadSettlementService.test.ts

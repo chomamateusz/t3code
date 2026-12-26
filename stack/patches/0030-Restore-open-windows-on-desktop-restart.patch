@@ -10,6 +10,7 @@ Content-Transfer-Encoding: 8bit
 - Persist the main window's restorable hash route alongside its bounds and maximized state in desktop settings.
 - Persist all open secondary thread windows (route, display bounds, maximized state) on open, navigation, move, resize, maximize, unmaximize, user close, and shutdown, while ignoring modal and non-restorable routes.
 - Mark desktop state as quitting before destroying windows in before-quit-for-update and when closing secondary windows with main on Windows/Linux so restarts and updates preserve the open window set.
+- Keep the saved window set as it was once a secondary window closes during a quit or update, because windows now close one at a time and a later save would drop those already gone.
 - Restore the main window route and every saved secondary window once on initial startup, placing windows back on connected displays or cascading onto the active monitor while preserving off-monitor bounds until moved.
 
 Port to a53baa8e05: Keep upstream display workAreaSize alongside the bounds and workArea used to restore windows. DesktopWindow.test.ts: the getDisplayMatching mock's workAreaSize is written in the formatter's layout. No assertion changed.
@@ -40,17 +41,19 @@ Port to bdca8190c7: context only. DesktopLifecycle.ts follows upstream's make(qu
 Port to 19fcd0ed0b: DesktopWindow.ts: upstream's makeWindowStateReader now reads through this commit's readWindowPersistableState, and this commit's state type is upstream's WindowState; the main window keeps upstream's reader seeded with the restored bounds, and every secondary window (opened or restored) returns to its display after a Windows restore from its tracked state, so the thread-window reader the previous commit added folds into createSecondaryWindow. DesktopWindow.test.ts keeps this commit's listener lists, which already call every listener registered for an event, in place of upstream's chained listeners.
 
 Port to bd4434deca: the main window's close handler joins this commit's flush of all windows with upstream's hide to the tray, and an update quit counts as quitting before upstream's asynchronous destroyAll.
+
+Port to feb433be1e: DesktopWindow.ts: destroyAll now closes secondary windows instead of destroying them at once, so the first one to close while quitting freezes the saved window set. DesktopWindow.test.ts flushes once more after that close.
 ---
  apps/desktop/src/app/DesktopLifecycle.test.ts |  29 +-
  apps/desktop/src/app/DesktopLifecycle.ts      |   8 +-
  .../src/settings/DesktopAppSettings.test.ts   | 103 +++-
  .../src/settings/DesktopAppSettings.ts        | 176 +++++-
  .../desktop/src/updates/updatesTestHarness.ts |   3 +-
- apps/desktop/src/window/DesktopWindow.test.ts | 576 +++++++++++++++++-
- apps/desktop/src/window/DesktopWindow.ts      | 458 +++++++++++---
+ apps/desktop/src/window/DesktopWindow.test.ts | 577 +++++++++++++++++-
+ apps/desktop/src/window/DesktopWindow.ts      | 460 +++++++++++---
  apps/desktop/src/window/ThreadWindows.test.ts |  81 ++-
  apps/desktop/src/window/ThreadWindows.ts      |  55 +-
- 9 files changed, 1363 insertions(+), 126 deletions(-)
+ 9 files changed, 1366 insertions(+), 126 deletions(-)
 
 diff --git a/apps/desktop/src/app/DesktopLifecycle.test.ts b/apps/desktop/src/app/DesktopLifecycle.test.ts
 index 3babc8975b3789246aa29b66029de32ea087752b..c4cd5d678efbd48c9236a3d64aab79909d5ad152 100644
@@ -581,7 +584,7 @@ index 2acd4f65b34dbeea2a0504fedfca90501a45ae8d..363727f5a0e5bbe4be84d920e504c091
            setTailscaleServe: () => Effect.die("unexpected Tailscale Serve update"),
            setUpdateChannel: (channel) =>
 diff --git a/apps/desktop/src/window/DesktopWindow.test.ts b/apps/desktop/src/window/DesktopWindow.test.ts
-index 0945d5662c6fdd03fe2a89712d5e54aff485770c..ced86023ba9797219e8d5cf79ef1940a415d3bfd 100644
+index 0945d5662c6fdd03fe2a89712d5e54aff485770c..d10ff55e8244958d94429a1996dc50e7c0bf1b30 100644
 --- a/apps/desktop/src/window/DesktopWindow.test.ts
 +++ b/apps/desktop/src/window/DesktopWindow.test.ts
 @@ -29,9 +29,18 @@ vi.mock("electron", async (importOriginal) => ({
@@ -768,7 +771,7 @@ index 0945d5662c6fdd03fe2a89712d5e54aff485770c..ced86023ba9797219e8d5cf79ef1940a
      main: Ref.get(input.mainWindow),
      currentMainOrFirst: Ref.get(input.mainWindow).pipe(
        Effect.map(Option.orElse(() => Option.fromNullishOr(input.fallbackWindow ?? null))),
-@@ -1473,6 +1548,473 @@ describe("DesktopWindow", () => {
+@@ -1473,6 +1548,474 @@ describe("DesktopWindow", () => {
      }),
    );
  
@@ -863,6 +866,7 @@ index 0945d5662c6fdd03fe2a89712d5e54aff485770c..ced86023ba9797219e8d5cf79ef1940a
 +        yield* desktopWindow.flushThreadWindowBounds;
 +        secondaryOne.windowListeners.get("closed")?.();
 +        yield* Effect.yieldNow;
++        yield* desktopWindow.flushThreadWindowBounds;
 +
 +        assert.deepEqual(threadWindowsUpdates.at(-1), [
 +          {
@@ -1243,7 +1247,7 @@ index 0945d5662c6fdd03fe2a89712d5e54aff485770c..ced86023ba9797219e8d5cf79ef1940a
      "notifies all live thread windows on resume without revealing or reopening main (main open: %s)",
      (mainOpen) =>
 diff --git a/apps/desktop/src/window/DesktopWindow.ts b/apps/desktop/src/window/DesktopWindow.ts
-index 7179d2a002979d61e73e41132219213e4c66f125..a65e197195e4876cd84af0c0ba0839bb2131b8fe 100644
+index 7179d2a002979d61e73e41132219213e4c66f125..0a0878111f4b8960dcc2e39e604ed7722452a9c0 100644
 --- a/apps/desktop/src/window/DesktopWindow.ts
 +++ b/apps/desktop/src/window/DesktopWindow.ts
 @@ -61,7 +61,10 @@ import { copyContextMenuImage } from "./ContextMenuImage.ts";
@@ -1505,7 +1509,7 @@ index 7179d2a002979d61e73e41132219213e4c66f125..a65e197195e4876cd84af0c0ba0839bb
        beforeReveal: () => {
          pendingMainReveals.delete(window);
          if (persistedSettings.mainWindowMaximized) window.maximize();
-@@ -1446,95 +1566,265 @@ export const make = Effect.gen(function* () {
+@@ -1446,95 +1566,267 @@ export const make = Effect.gen(function* () {
        boundsPersistence.clear();
        void runPromise(electronWindow.clearMain(Option.some(window)));
        if (environment.platform !== "darwin") {
@@ -1638,6 +1642,8 @@ index 7179d2a002979d61e73e41132219213e4c66f125..a65e197195e4876cd84af0c0ba0839bb
 +      });
 +      window.once("closed", () => {
 +        secondaryWindows.delete(window);
++        // Quitting closes windows one at a time; a later save would drop those already gone.
++        if (Ref.getUnsafe(desktopState.quitting)) threadWindowsFrozen = true;
 +        if (closingSecondaryWithMain.has(window) || restoringThreadWindows) return;
 +        runFork(
 +          Ref.get(desktopState.quitting).pipe(
@@ -1826,7 +1832,7 @@ index 7179d2a002979d61e73e41132219213e4c66f125..a65e197195e4876cd84af0c0ba0839bb
      }
      return window;
    }).pipe(Effect.withSpan("desktop.window.createMain"));
-@@ -1755,7 +2045,7 @@ export const make = Effect.gen(function* () {
+@@ -1755,7 +2047,7 @@ export const make = Effect.gen(function* () {
      handleBackendNotReady: Ref.set(backendReadyRef, false).pipe(
        Effect.withSpan("desktop.window.handleBackendNotReady"),
      ),
