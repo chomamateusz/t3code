@@ -69,8 +69,10 @@ pending, and the drop-time operation check passes upstream's messages
 argument.
 
 Port to bdca8190c7: context only. The thread partition drops sortActiveBySend beside upstream's new sortSettled argument. No behaviour change.
+
+Port to bd4434deca: upstream 98c2521fc2 (#64033) opens Move to project when a thread is dropped on another project's folder. That drop still works beside this commit's in-folder order, and Sidebar.browser.test.tsx gains a drag test for it. Code unchanged.
 ---
- .../src/components/Sidebar.browser.test.tsx   |  27 ++-
+ .../src/components/Sidebar.browser.test.tsx   |  97 +++++++-
  apps/web/src/components/Sidebar.drag.test.ts  | 201 ++++++++++++++++
  apps/web/src/components/Sidebar.drag.ts       |  49 +++-
  apps/web/src/components/Sidebar.logic.test.ts | 217 ++++++++++++++++++
@@ -78,13 +80,32 @@ Port to bdca8190c7: context only. The thread partition drops sortActiveBySend be
  apps/web/src/components/Sidebar.tsx           | 100 ++++----
  .../components/sidebar/SidebarThreadRow.tsx   |   2 +
  docs/user/thread-sidebar.md                   |   2 +-
- 8 files changed, 610 insertions(+), 52 deletions(-)
+ 8 files changed, 679 insertions(+), 53 deletions(-)
 
 diff --git a/apps/web/src/components/Sidebar.browser.test.tsx b/apps/web/src/components/Sidebar.browser.test.tsx
-index 4906e523dc604133f0ba5f23a9bb4aa349632c49..9a294daa37ddfae8b970fe55c6210624ed23aa8f 100644
+index b2eb5266a68401d4f7bee4a7c2e390701056a08f..0eb835690d3ef5c3ef63feee0a92736c7995b1c5 100644
 --- a/apps/web/src/components/Sidebar.browser.test.tsx
 +++ b/apps/web/src/components/Sidebar.browser.test.tsx
-@@ -1666,16 +1666,26 @@ describe("grouped sidebar", () => {
+@@ -52,7 +52,9 @@ import {
+   useServerConfigEnvironmentIds,
+ } from "../state/entities";
+ import { projectFaviconUrlAtom } from "../state/assets";
+-import { useEnvironmentIdentities } from "../state/environments";
++import { useConnectedEnvironmentIds, useEnvironmentIdentities } from "../state/environments";
++import { useEnvironmentScope } from "../state/session";
++import { canMoveThreadWorkspace, openThreadWorkspaceDialog } from "../state/threadWorkspace";
+ import { useOrchestrationCommand } from "../state/use-orchestration-command";
+ import { useThreadRunningTerminalIds } from "../state/terminalSessions";
+ import { useTerminalUiStateStore } from "../terminalUiStateStore";
+@@ -81,6 +83,7 @@ vi.mock("../hooks/useSidebarProjectRowData", { spy: true });
+ vi.mock("../hooks/useThreadRouteTarget", { spy: true });
+ vi.mock("./sidebar/SidebarThreadRow", { spy: true });
+ vi.mock("../state/session", { spy: true });
++vi.mock("../state/threadWorkspace", { spy: true });
+ vi.mock("../state/use-orchestration-command", { spy: true });
+ vi.mock("../localApi", { spy: true });
+ vi.mock("../state/terminalSessions", { spy: true });
+@@ -1764,16 +1767,26 @@ describe("grouped sidebar", () => {
      );
      vi.mocked(useProjects).mockReturnValue(projects);
      vi.mocked(readProjects).mockReturnValue(projects);
@@ -114,7 +135,7 @@ index 4906e523dc604133f0ba5f23a9bb4aa349632c49..9a294daa37ddfae8b970fe55c6210624
      vi.mocked(useHandleNewThread).mockReturnValue({
        activeDraftThread: null,
        activeThread: null,
-@@ -1693,13 +1703,18 @@ describe("grouped sidebar", () => {
+@@ -1791,13 +1804,18 @@ describe("grouped sidebar", () => {
      const alpha = screen.getByRole("button", { name: /^alpha/ });
      const beta = screen.getByRole("button", { name: /^beta/ });
  
@@ -136,8 +157,78 @@ index 4906e523dc604133f0ba5f23a9bb4aa349632c49..9a294daa37ddfae8b970fe55c6210624
        expect(
          card.closest("li")?.previousElementSibling?.matches("[data-testid=sidebar-project-folder]"),
        ).toBe(true);
+@@ -1813,4 +1831,69 @@ describe("grouped sidebar", () => {
+     await expect.element(alpha).toHaveAttribute("aria-expanded", "true");
+     await expect.element(beta).toHaveAttribute("aria-expanded", "true");
+   });
++
++  it("moves a dragged card to another project when it drops on that project's folder", async () => {
++    using stack = new DisposableStack();
++    const style = document.createElement("style");
++    style.textContent = appCss;
++    document.head.append(style);
++    stack.defer(() => style.remove());
++    const previousSettings = getClientSettings();
++    stack.defer(() => __setClientSettingsForTests(previousSettings));
++    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, boringSidebarEnabled: true });
++    useUiStateStore.setState(useUiStateStore.getInitialState(), true);
++    const projects = [project("alpha"), project("beta")];
++    const thread = threadShell(projects[0]!.id, 0);
++    vi.mocked(useProjects).mockReturnValue(projects);
++    vi.mocked(useQuietThreadShells).mockReturnValue([thread, threadShell(projects[1]!.id, 1)]);
++    vi.mocked(useThreadRouteTarget).mockReturnValue(null);
++    vi.mocked(useServerConfigEnvironmentIds).mockReturnValue(new Set([thread.environmentId]));
++    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([thread.environmentId]);
++    vi.mocked(useEnvironmentScope).mockReturnValue(true);
++    vi.mocked(canMoveThreadWorkspace).mockReturnValue(true);
++    vi.mocked(openThreadWorkspaceDialog).mockReset();
++    stack.defer(() => {
++      vi.mocked(useProjects).mockReset();
++      vi.mocked(useQuietThreadShells).mockReset();
++      vi.mocked(useThreadRouteTarget).mockReset();
++      vi.mocked(useServerConfigEnvironmentIds).mockReset();
++      vi.mocked(useConnectedEnvironmentIds).mockReset();
++      vi.mocked(useEnvironmentScope).mockReset();
++      vi.mocked(canMoveThreadWorkspace).mockReset();
++      vi.mocked(openThreadWorkspaceDialog).mockReset();
++    });
++    await using screen = await render(
++      <SidebarProvider>
++        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
++      </SidebarProvider>,
++    );
++    const card = screen.getByTestId("sidebar-row-card").first();
++    await expect.element(card).toBeVisible();
++    const from = card.element().getBoundingClientRect();
++    const folder = screen.getByRole("button", { name: /^beta/ }).element().getBoundingClientRect();
++    const point = (type: string, y: number, buttons: number) =>
++      new PointerEvent(type, {
++        bubbles: true,
++        cancelable: true,
++        isPrimary: true,
++        pointerId: 1,
++        button: 0,
++        buttons,
++        clientX: from.x + 40,
++        clientY: y,
++      });
++    const start = from.y + from.height / 2;
++    const end = folder.y + folder.height / 2;
++    await act(() => card.element().dispatchEvent(point("pointerdown", start, 1)));
++    await act(() => document.dispatchEvent(point("pointermove", start + 10, 1)));
++    await act(() => document.dispatchEvent(point("pointermove", folder.y - 1, 1)));
++    await act(() => document.dispatchEvent(point("pointermove", end, 1)));
++    await act(() => document.dispatchEvent(point("pointerup", end, 0)));
++
++    expect(openThreadWorkspaceDialog).toHaveBeenCalledExactlyOnceWith(
++      scopeThreadRef(thread.environmentId, thread.id),
++      "project",
++      projects[1]!.id,
++    );
++  });
+ });
 diff --git a/apps/web/src/components/Sidebar.drag.test.ts b/apps/web/src/components/Sidebar.drag.test.ts
-index 7ec30c3463747432704d6678487111ba4d6a84a2..f8e50511976294fd7e67d883f2c227f4929e8715 100644
+index ac0e66d339ee4d5e85caed836e5dade70a41aa0e..d38d717c438e5a0289945e58df09748c107068a6 100644
 --- a/apps/web/src/components/Sidebar.drag.test.ts
 +++ b/apps/web/src/components/Sidebar.drag.test.ts
 @@ -9,6 +9,8 @@ import {
@@ -149,7 +240,7 @@ index 7ec30c3463747432704d6678487111ba4d6a84a2..f8e50511976294fd7e67d883f2c227f4
    sidebarListItemId,
    sidebarMarkerId,
    type SidebarListItem,
-@@ -252,6 +254,100 @@ describe("sidebar collision detection", () => {
+@@ -309,6 +311,100 @@ describe("sidebar collision detection", () => {
        expect(at(317)).toBe("pinned");
      },
    );
@@ -250,7 +341,7 @@ index 7ec30c3463747432704d6678487111ba4d6a84a2..f8e50511976294fd7e67d883f2c227f4
  });
  
  describe("sidebar drag projection", () => {
-@@ -420,6 +516,111 @@ describe("sidebar drag projection", () => {
+@@ -477,6 +573,111 @@ describe("sidebar drag projection", () => {
        }
      },
    );
@@ -363,7 +454,7 @@ index 7ec30c3463747432704d6678487111ba4d6a84a2..f8e50511976294fd7e67d883f2c227f4
    it("updates the projection when the target or measured geometry changes", () => {
      const strategy = createSidebarSortingStrategy({
 diff --git a/apps/web/src/components/Sidebar.drag.ts b/apps/web/src/components/Sidebar.drag.ts
-index fa41c62d3859c2785ca066ce9d761e0e7818995e..0f4127caa41c3b9faa7a7628b3930b80417c97d6 100644
+index 3cae0df310b17fa47e1b16f80fe98e757880c173..8d342b1114a3354287b2c7349ce90a91c94d4642 100644
 --- a/apps/web/src/components/Sidebar.drag.ts
 +++ b/apps/web/src/components/Sidebar.drag.ts
 @@ -1,5 +1,5 @@
@@ -402,7 +493,7 @@ index fa41c62d3859c2785ca066ce9d761e0e7818995e..0f4127caa41c3b9faa7a7628b3930b80
  export function createSidebarCollisionDetection(
    isValidTarget: (id: string) => boolean,
    options: {
-@@ -123,6 +145,13 @@ export function createSidebarCollisionDetection(
+@@ -124,6 +146,13 @@ export function createSidebarCollisionDetection(
      const source = items?.find(
        (item): item is Row => item.kind !== "marker" && item.key === active.id,
      );
@@ -416,7 +507,7 @@ index fa41c62d3859c2785ca066ce9d761e0e7818995e..0f4127caa41c3b9faa7a7628b3930b80
      const boundary = args.droppableContainers
        .find((container) => container.id === dividerId)
        ?.node.current?.querySelector(".sidebar-drag-boundary-label")
-@@ -135,7 +164,14 @@ export function createSidebarCollisionDetection(
+@@ -140,7 +169,14 @@ export function createSidebarCollisionDetection(
      };
      if (items && source?.kind === "group")
        return [{ id: groupDragOver(items, source, args, valid) }];
@@ -439,9 +530,9 @@ index fa41c62d3859c2785ca066ce9d761e0e7818995e..0f4127caa41c3b9faa7a7628b3930b80
 -    nearest ??= closestCenter(args)[0]?.id;
 +    if (!groupCards) nearest ??= closestCenter(args)[0]?.id;
      if (nearest === undefined) return [];
-     if (nearest === active.id) return [{ id: nearest }];
-     return [{ id: valid(String(nearest)) ? nearest : active.id }];
-@@ -366,6 +402,13 @@ export function createSidebarSortingStrategy(input: {
+     if (nearest === active.id || valid(String(nearest))) return [{ id: nearest }];
+     // In a short list the card stops at the list's end with its middle still nearer to the shelf
+@@ -376,6 +412,13 @@ export function createSidebarSortingStrategy(input: {
    }
  
    return (args) => {
@@ -456,10 +547,10 @@ index fa41c62d3859c2785ca066ce9d761e0e7818995e..0f4127caa41c3b9faa7a7628b3930b80
        previous?.rects !== args.rects ||
        previous.activeIndex !== args.activeIndex ||
 diff --git a/apps/web/src/components/Sidebar.logic.test.ts b/apps/web/src/components/Sidebar.logic.test.ts
-index d7fc9c2ca2dbac01fe92512e198f9fc6073c910f..e9e1209376aa23e33f40ae39452e6c8f6fb4eaef 100644
+index ba9d015c268335a3fa1c320bda59c187e0061e8c..68f9677d2d780505680e502b23c5d54bf067e8f6 100644
 --- a/apps/web/src/components/Sidebar.logic.test.ts
 +++ b/apps/web/src/components/Sidebar.logic.test.ts
-@@ -30,6 +30,9 @@ import {
+@@ -32,6 +32,9 @@ import {
    sameSidebarProjectBadgeThreads,
    resolveThreadStatusPill,
    resolveSidebarDropTarget,
@@ -469,7 +560,7 @@ index d7fc9c2ca2dbac01fe92512e198f9fc6073c910f..e9e1209376aa23e33f40ae39452e6c8f
    sidebarMarkerId,
    planSidebarGroupMove,
    planSidebarThreadDrop,
-@@ -621,6 +624,220 @@ describe("Working shelf (beta)", () => {
+@@ -622,6 +625,220 @@ describe("Working shelf (beta)", () => {
        expect(resolveSidebarDropVerb("active", "working")).toBeNull();
      });
  
@@ -691,10 +782,10 @@ index d7fc9c2ca2dbac01fe92512e198f9fc6073c910f..e9e1209376aa23e33f40ae39452e6c8f
        const member = (key: string, group: string, hidden = false): SidebarListItem => ({
          kind: "thread",
 diff --git a/apps/web/src/components/Sidebar.logic.ts b/apps/web/src/components/Sidebar.logic.ts
-index a784b4fe96baf270a841fe372d44665e700e9cd8..91364c67f1c58f52a731a61912d0299dc2b8a4a3 100644
+index a33bb661a71de3e65ca66139d78a969addd85fa2..4d77a37be15fd00b715628735424cce8fd92b229 100644
 --- a/apps/web/src/components/Sidebar.logic.ts
 +++ b/apps/web/src/components/Sidebar.logic.ts
-@@ -242,6 +242,8 @@ export type SidebarListItem =
+@@ -238,6 +238,8 @@ export type SidebarListItem =
        readonly group?: string;
        /** A member of a collapsed group. It keeps its place in the order and draws no row. */
        readonly hidden?: true;
@@ -703,7 +794,7 @@ index a784b4fe96baf270a841fe372d44665e700e9cd8..91364c67f1c58f52a731a61912d0299d
      }
    | {
        /** A thread group's heading. Its members follow it. */
-@@ -253,6 +255,8 @@ export type SidebarListItem =
+@@ -249,6 +251,8 @@ export type SidebarListItem =
      }
    | { readonly kind: "marker"; readonly marker: SidebarListMarker };
  
@@ -712,7 +803,7 @@ index a784b4fe96baf270a841fe372d44665e700e9cd8..91364c67f1c58f52a731a61912d0299d
  export function sidebarListItemId(item: SidebarListItem): string {
    return item.kind === "marker" ? sidebarMarkerId(item.marker) : item.key;
  }
-@@ -448,6 +452,46 @@ export function resolveSidebarDropTarget(
+@@ -444,6 +448,46 @@ export function resolveSidebarDropTarget(
    };
  }
  
@@ -759,7 +850,7 @@ index a784b4fe96baf270a841fe372d44665e700e9cd8..91364c67f1c58f52a731a61912d0299d
  type SidebarThreadDropPlan =
    | { readonly kind: "none" }
    | {
-@@ -768,6 +812,26 @@ export function planSidebarThreadDrop(input: {
+@@ -764,6 +808,26 @@ export function planSidebarThreadDrop(input: {
    }
  }
  
@@ -787,10 +878,10 @@ index a784b4fe96baf270a841fe372d44665e700e9cd8..91364c67f1c58f52a731a61912d0299d
    T extends Pick<
      SidebarThreadSummary,
 diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
-index 2b92a93097cf339e3f75f9651b033bdc30d853b6..650aed4ca072a492da5d58c693f302c5ba72fc4b 100644
+index 5c488613db38ac3ef37895597e2c0c9d0246f1ce..1ec9600c3b4ed53baee6bd51b7959e633eff23b0 100644
 --- a/apps/web/src/components/Sidebar.tsx
 +++ b/apps/web/src/components/Sidebar.tsx
-@@ -250,9 +250,12 @@ import {
+@@ -251,9 +251,12 @@ import {
    resolveAdjacentThreadId,
    resolveSidebarSweepKeys,
    resolveSidebarDropTarget,
@@ -803,7 +894,7 @@ index 2b92a93097cf339e3f75f9651b033bdc30d853b6..650aed4ca072a492da5d58c693f302c5
    sidebarBadgeWakeClock,
    sidebarListItemId,
    sidebarThreadKeyAtY,
-@@ -472,8 +475,6 @@ interface SidebarThreadPartitionInput {
+@@ -477,8 +480,6 @@ interface SidebarThreadPartitionInput {
    readonly connectedEnvironmentIds: readonly EnvironmentId[];
    readonly optimisticDrop: SidebarOptimisticDrop | null;
    readonly workingShelfEnabled: boolean;
@@ -812,7 +903,7 @@ index 2b92a93097cf339e3f75f9651b033bdc30d853b6..650aed4ca072a492da5d58c693f302c5
    // Snooze wakes and the Working shelf's exit grace depend on the clock, so the
    // precise snooze-wake tick and the inbox tracker's expiry version are inputs:
    // a new key repartitions without waking the root on every wall-clock minute.
-@@ -645,7 +646,6 @@ function useSidebarThreads(input: {
+@@ -650,7 +651,6 @@ function useSidebarThreads(input: {
      connectedEnvironmentIds,
      optimisticDrop,
      workingShelfEnabled,
@@ -820,7 +911,7 @@ index 2b92a93097cf339e3f75f9651b033bdc30d853b6..650aed4ca072a492da5d58c693f302c5
      clockKey: `${snoozeWakeClock}:${inboxReturnsVersion}`,
    });
  
-@@ -743,20 +743,18 @@ function useSidebarThreads(input: {
+@@ -748,20 +748,18 @@ function useSidebarThreads(input: {
    ] as const) {
      for (const thread of list) sectionByThreadKey.set(threadShellKey(thread), section);
    }
@@ -849,7 +940,7 @@ index 2b92a93097cf339e3f75f9651b033bdc30d853b6..650aed4ca072a492da5d58c693f302c5
      settledVisibleCount,
      settledCount,
      olderSettledShelf,
-@@ -789,6 +787,9 @@ function useSidebarThreads(input: {
+@@ -794,6 +792,9 @@ function useSidebarThreads(input: {
      visibleWorkingThreads,
      orderedThreadKeys: orderedThreads.map(threadShellKey),
      threadByKey: new Map(orderedThreads.map((thread) => [threadShellKey(thread), thread] as const)),
@@ -859,7 +950,7 @@ index 2b92a93097cf339e3f75f9651b033bdc30d853b6..650aed4ca072a492da5d58c693f302c5
      settledThreadKeys: new Set(settledThreads.map(threadShellKey)),
      snoozedThreadKeys: new Set(snoozedThreads.map(threadShellKey)),
      sectionByThreadKey,
-@@ -806,7 +807,6 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
+@@ -811,7 +812,6 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
      serverConfigs,
      optimisticDrop,
      workingShelfEnabled,
@@ -867,7 +958,7 @@ index 2b92a93097cf339e3f75f9651b033bdc30d853b6..650aed4ca072a492da5d58c693f302c5
    } = input;
    const preciseNow = new Date().toISOString();
    const inboxObservation = inboxReturns.observe(workingShelfEnabled ? threads : null);
-@@ -818,7 +818,6 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
+@@ -823,7 +823,6 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
      scopedProjectKeys,
      delegatedUnderParent,
      workingShelfEnabled,
@@ -875,7 +966,7 @@ index 2b92a93097cf339e3f75f9651b033bdc30d853b6..650aed4ca072a492da5d58c693f302c5
      isWorking: inboxObservation.isWorking,
      inboxReturnAt: inboxObservation.returnedAt,
      sortSettled,
-@@ -1714,6 +1713,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -1720,6 +1719,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      visibleWorkingThreads,
      orderedThreadKeys: allOrderedThreadKeys,
      threadByKey,
@@ -883,7 +974,7 @@ index 2b92a93097cf339e3f75f9651b033bdc30d853b6..650aed4ca072a492da5d58c693f302c5
      settledThreadKeys,
      snoozedThreadKeys,
      sectionByThreadKey,
-@@ -2283,10 +2283,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2314,10 +2314,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      };
    };
  
@@ -900,7 +991,7 @@ index 2b92a93097cf339e3f75f9651b033bdc30d853b6..650aed4ca072a492da5d58c693f302c5
      dragState?.contextDrag === true ||
      dragState?.activeSection === "working";
    const dragTargetSection = isContextDrag ? null : (dragState?.targetSection ?? null);
-@@ -2613,10 +2616,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2644,10 +2647,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      if (list && header) {
        const listRect = list.getBoundingClientRect();
        const scale = list.offsetWidth > 0 ? listRect.width / list.offsetWidth : 1;
@@ -913,7 +1004,7 @@ index 2b92a93097cf339e3f75f9651b033bdc30d853b6..650aed4ca072a492da5d58c693f302c5
      } else {
        dragLabelOffsetRef.current = 0;
      }
-@@ -2751,9 +2755,21 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2782,9 +2786,21 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      }
      const items: SidebarListItem[] = [{ kind: "marker", marker: "pinned-header" }];
      const pinnedRows = rowsOf(pinnedThreads, "pinned");
@@ -937,7 +1028,7 @@ index 2b92a93097cf339e3f75f9651b033bdc30d853b6..650aed4ca072a492da5d58c693f302c5
      items.push({ kind: "marker", marker: "active-placeholder" });
      items.push(...activeRows);
      if (workingThreads.length > 0) {
-@@ -2782,7 +2798,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2813,7 +2829,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
              ? ":" + item.group + (item.hidden ? ":hidden" : "")
              : item.kind === "group" && item.collapsed
                ? ":collapsed"
@@ -947,7 +1038,7 @@ index 2b92a93097cf339e3f75f9651b033bdc30d853b6..650aed4ca072a492da5d58c693f302c5
      )
      .join("\n");
    const [sidebarListItemsState, setSidebarListItems] = useState(sidebarListItemsFresh);
-@@ -2832,9 +2849,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2863,9 +2880,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      previousShelfLayoutKeyRef.current = shelfLayoutKey;
      listMotionRef.current?.update(listMotionPass.animate && shelvesUnchanged);
    }, [listMotionPass, shelfLayoutKey]);
@@ -962,7 +1053,7 @@ index 2b92a93097cf339e3f75f9651b033bdc30d853b6..650aed4ca072a492da5d58c693f302c5
        : null;
      const targetSection = target?.section ?? null;
      const targetGroup = target?.group ?? null;
-@@ -2864,14 +2885,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2895,14 +2916,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      workingShelfEnabled,
      inboxReturnAt,
      draggableThreadKeys,
@@ -979,7 +1070,7 @@ index 2b92a93097cf339e3f75f9651b033bdc30d853b6..650aed4ca072a492da5d58c693f302c5
      if (target === null) return null;
      const outline = groupOutlines.get(activeKey);
      if (outline) {
-@@ -2911,6 +2932,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2942,6 +2963,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      if (thread === undefined || listed === undefined) return null;
      // An unpinned member of a pinned group lists under Pinned. A drop there pins it.
      const source = listed === "pinned" && thread.pinnedAt == null ? "active" : listed;
@@ -987,7 +1078,7 @@ index 2b92a93097cf339e3f75f9651b033bdc30d853b6..650aed4ca072a492da5d58c693f302c5
      const plan = planSidebarThreadDrop({
        activeKey,
        activeSection: source,
-@@ -2966,7 +2988,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -2997,7 +3019,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
            activationY: dragActivationY ?? null,
          });
    const handleThreadDragEnd = (event: DragEndEvent) => {
@@ -995,7 +1086,7 @@ index 2b92a93097cf339e3f75f9651b033bdc30d853b6..650aed4ca072a492da5d58c693f302c5
      // dnd-kit publishes `over` in an effect, one commit behind the measured collisions.
      const overId = event.collisions?.[0]?.id ?? event.over?.id;
      const planned = overId === undefined ? null : planDrop(String(event.active.id), String(overId));
-@@ -2984,12 +3005,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3015,12 +3036,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
          : plan.kind === "reorder-pinned" || plan.kind === "move-active"
            ? plan.assignments
            : [];
@@ -1011,7 +1102,7 @@ index 2b92a93097cf339e3f75f9651b033bdc30d853b6..650aed4ca072a492da5d58c693f302c5
          undefined,
          messages,
        )
-@@ -3087,20 +3107,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3118,20 +3138,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
          case "none":
            break;
        }
@@ -1037,7 +1128,7 @@ index 2b92a93097cf339e3f75f9651b033bdc30d853b6..650aed4ca072a492da5d58c693f302c5
              plan.kind === "move-active"
                ? gt`Failed to reorder active threads`
                : gt`Failed to reorder pinned threads`,
-@@ -4494,7 +4508,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -4442,7 +4456,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                        );
                      };
                      const from =
@@ -1049,10 +1140,10 @@ index 2b92a93097cf339e3f75f9651b033bdc30d853b6..650aed4ca072a492da5d58c693f302c5
                        <SidebarDraftBlock
                          key="draft-sessions"
 diff --git a/apps/web/src/components/sidebar/SidebarThreadRow.tsx b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
-index c9a7f15ec4c1d27a7567058a47fe3f3c6bdc9439..ad0f59df295f993c90c4e34970d0b91db8315d6d 100644
+index 229627fb2934b2a84d87eca454276429c8fcede2..adbdc74c1d2f4b0484af4be99c09f6bef5197402 100644
 --- a/apps/web/src/components/sidebar/SidebarThreadRow.tsx
 +++ b/apps/web/src/components/sidebar/SidebarThreadRow.tsx
-@@ -525,6 +525,7 @@ function SnoozeMenuButton(props: {
+@@ -522,6 +522,7 @@ function SnoozeMenuButton(props: {
                  type="button"
                  aria-label={onDismissWoke ? gt`Woke from snooze` : gt`Snooze thread`}
                  onClick={(event) => event.stopPropagation()}
@@ -1060,7 +1151,7 @@ index c9a7f15ec4c1d27a7567058a47fe3f3c6bdc9439..ad0f59df295f993c90c4e34970d0b91d
                  onDoubleClick={(event) => event.stopPropagation()}
                  className={cn(
                    "inline-flex h-full cursor-pointer items-center gap-0.5 rounded-md bg-transparent px-1.5 text-xs",
-@@ -2353,6 +2354,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
+@@ -2368,6 +2369,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                              type="button"
                              aria-label={gt`Discard draft`}
                              onClick={handleDiscardDraftClick}
@@ -1069,15 +1160,15 @@ index c9a7f15ec4c1d27a7567058a47fe3f3c6bdc9439..ad0f59df295f993c90c4e34970d0b91d
                            />
                          }
 diff --git a/docs/user/thread-sidebar.md b/docs/user/thread-sidebar.md
-index 57874ad4902d5cfb88b851bfc3f94e82b861d7d6..30fe2fa1a8a2103bde559ae58de409d64fa0581b 100644
+index fe9777ff0860661e4b3e3194b2e8fc0f3a52ce66..1e14d1529fb18f340c00ccf270116b7a6edfc689 100644
 --- a/docs/user/thread-sidebar.md
 +++ b/docs/user/thread-sidebar.md
 @@ -90,7 +90,7 @@ On web and desktop, a machine row and a project row below Search filter the side
  
  ### Group threads by project (beta)
  
--Enable **Settings → Labs → Boring sidebar (group by project)** on web, desktop, or mobile (per device) to group active threads into collapsible project folders. On web and desktop, folders follow the project icon order, so pinned projects come first and **Settings → Labs → Project icon order** applies to both; threads in a folder use the same cards as the ungrouped list; `Option`-click (`Alt`-click) a folder, or press `Alt+Enter` on a focused folder, closes every folder when it is open or opens every folder when it is closed; and a closed folder shows the same badge as its project icon for the threads it hides. Pinned threads stay above; Snoozed and Settled stay below. In this mode, the Working section and active thread reordering are disabled (dragging a thread onto the composer on web/desktop still works).
-+Enable **Settings → Labs → Boring sidebar (group by project)** on web, desktop, or mobile (per device) to group active threads into collapsible project folders. On web and desktop, folders follow the project icon order, so pinned projects come first and **Settings → Labs → Project icon order** applies to both; threads in a folder use the same cards as the ungrouped list; `Option`-click (`Alt`-click) a folder, or press `Alt+Enter` on a focused folder, closes every folder when it is open or opens every folder when it is closed; and a closed folder shows the same badge as its project icon for the threads it hides. Pinned threads stay above; Snoozed and Settled stay below. In this mode the Working section is off. On web and desktop, threads in a folder keep your saved active order, so thread activity does not move them; drag a thread within its folder to change that order, saved like a reorder in the ungrouped list. Pinned threads can be dragged to reorder among themselves, but not into a folder, and a thread cannot be dragged into another folder or section (dragging a thread onto the composer still works).
+-Enable **Settings → Labs → Boring sidebar (group by project)** on web, desktop, or mobile (per device) to group active threads into collapsible project folders. On web and desktop, folders follow the project icon order, so pinned projects come first and **Settings → Labs → Project icon order** applies to both; threads in a folder use the same cards as the ungrouped list; `Option`-click (`Alt`-click) a folder, or press `Alt+Enter` on a focused folder, closes every folder when it is open or opens every folder when it is closed; and a closed folder shows the same badge as its project icon for the threads it hides. Pinned threads stay above; Snoozed and Settled stay below. In this mode, the Working section and active thread reordering are disabled (dragging a thread onto the composer on web/desktop still works). On web and desktop, drop a thread on another project's folder to open **Move to project…** with that project first.
++Enable **Settings → Labs → Boring sidebar (group by project)** on web, desktop, or mobile (per device) to group active threads into collapsible project folders. On web and desktop, folders follow the project icon order, so pinned projects come first and **Settings → Labs → Project icon order** applies to both; threads in a folder use the same cards as the ungrouped list; `Option`-click (`Alt`-click) a folder, or press `Alt+Enter` on a focused folder, closes every folder when it is open or opens every folder when it is closed; and a closed folder shows the same badge as its project icon for the threads it hides. Pinned threads stay above; Snoozed and Settled stay below. In this mode the Working section is off. On web and desktop, threads in a folder keep your saved active order, so thread activity does not move them; drag a thread within its folder to change that order, saved like a reorder in the ungrouped list. Pinned threads can be dragged to reorder among themselves, but not into a folder, and a thread cannot be dragged into another section (dragging a thread onto the composer still works). On web and desktop, drop a thread on another project's folder to open **Move to project…** with that project first.
  
  ## Settle, snooze, and archive
  

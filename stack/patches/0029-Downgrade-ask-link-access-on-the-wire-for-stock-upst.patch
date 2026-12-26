@@ -37,11 +37,13 @@ Port to 6018ab00d9: GuestShareService.ts: upstream 56b981c884 (#55675) reports g
 Port to cbbafdc59cb: Keep upstream historyGap fields and query opt-ins alongside askLinkAccess.
 
 Port to 3419a689e7: upstream split the WS handlers into per-area RPC layers, so layerOrchestrationReadWsRpc takes the connection's settings client and downgrades getThreadFamily, getThreadProjection, subscribeShell and subscribeThread there; the remaining handlers (turn items, search, archived and older settled shells, launch, peer links) keep their downgrades inside layerWsRpc. Upstream's link creation returns PeerLink, so downgradePeerLinkCreateResult becomes downgradePeerLink. mcpOAuthHttp.ts filters oneClickAccess inside upstream's layerWithLinkState. GuestShareService.ts downgrades the opening snapshot where it is built, so the guest stream's delta seeding sees the same item, and the history page before upstream's compactItemBodies encoding. linkThreadHttp.ts keeps upstream's ifSnapshotMatches beside askLinkAccess; the snapshot hash compares the downgraded item. Upstream deleted resolver.test.ts; compatibility.test.ts asserts the advertised capability. ws.test.ts checks the capability negotiation through getThreadProjection on the read layer, since upstream removed the full WS harness the previous peer link listing case used; the wire transfer benchmark passes its connection's settings client to the read layer. Upstream #60000 digests the already downgraded per-client ServerConfig, so a reconnect skips only an identical snapshot.
+
+Port to bd4434deca: the downgrade wraps upstream's renamed guestTurnItem helpers.
 ---
  .../transferBudgetV2.integration.test.ts      |   3 +
  .../wireTransferBenchmark.integration.test.ts |   5 +-
- apps/server/src/askLinkAccessCompat.test.ts   | 263 +++++++++++
- apps/server/src/askLinkAccessCompat.ts        | 209 +++++++++
+ apps/server/src/askLinkAccessCompat.test.ts   | 264 +++++++++++
+ apps/server/src/askLinkAccessCompat.ts        | 208 +++++++++
  apps/server/src/auth/mcpOAuthHttp.ts          |  13 +-
  apps/server/src/guest/GuestShareService.ts    |  24 +-
  apps/server/src/orchestration-v2/http.test.ts |  78 ++++
@@ -49,7 +51,7 @@ Port to 3419a689e7: upstream split the WS handlers into per-area RPC layers, so 
  apps/server/src/peer/PeerThreadRelay.ts       |  12 +-
  apps/server/src/peer/linkThreadHttp.ts        |  22 +-
  apps/server/src/serverSettings.ts             |   5 +
- apps/server/src/ws.test.ts                    |  57 ++-
+ apps/server/src/ws.test.ts                    |  56 ++-
  apps/server/src/ws.ts                         | 415 +++++++++++-------
  .../components/auth/ConnectAgentSurface.tsx   |   8 +-
  .../src/connection/compatibility.test.ts      |   2 +-
@@ -60,15 +62,15 @@ Port to 3419a689e7: upstream split the WS handlers into per-area RPC layers, so 
  .../src/state/threadHistoryHttp.ts            |   1 +
  packages/contracts/src/environment.ts         |   1 +
  packages/contracts/src/environmentHttp.ts     |   9 +
- 22 files changed, 972 insertions(+), 193 deletions(-)
+ 22 files changed, 971 insertions(+), 193 deletions(-)
  create mode 100644 apps/server/src/askLinkAccessCompat.test.ts
  create mode 100644 apps/server/src/askLinkAccessCompat.ts
 
 diff --git a/apps/server/benchmarks/transferBudgetV2.integration.test.ts b/apps/server/benchmarks/transferBudgetV2.integration.test.ts
-index eca21f1043bf7820406f0a35bc60da3a5918c39b..58348e02a26abe5c7d0c57ee46fce0159e910da7 100644
+index 1621fcc488d6ed61dc58ffaed8136da6f487164a..6bdb0a82000b37ebe3402e1cbf63752af45c8feb 100644
 --- a/apps/server/benchmarks/transferBudgetV2.integration.test.ts
 +++ b/apps/server/benchmarks/transferBudgetV2.integration.test.ts
-@@ -115,6 +115,7 @@ const CLIENT_BOUNDED_OPT_INS = {
+@@ -121,6 +121,7 @@ const CLIENT_BOUNDED_OPT_INS = {
    deferWork: "1",
    deferTurns: "1",
    historyGap: "1",
@@ -76,7 +78,7 @@ index eca21f1043bf7820406f0a35bc60da3a5918c39b..58348e02a26abe5c7d0c57ee46fce015
  } satisfies Required<typeof EnvironmentOrchestrationThreadBoundedSnapshotQuery.Type>;
  const CLIENT_HISTORY_OPT_INS = {
    dedupeBodies: "1",
-@@ -122,6 +123,7 @@ const CLIENT_HISTORY_OPT_INS = {
+@@ -128,6 +129,7 @@ const CLIENT_HISTORY_OPT_INS = {
    compactItemBodies: "1",
    deferWork: "1",
    deferTurns: "1",
@@ -84,19 +86,19 @@ index eca21f1043bf7820406f0a35bc60da3a5918c39b..58348e02a26abe5c7d0c57ee46fce015
  } satisfies Required<
    Omit<
      typeof EnvironmentOrchestrationThreadHistoryQuery.Type,
-@@ -133,6 +135,7 @@ const CLIENT_SHELL_OPT_INS = {
+@@ -139,6 +141,7 @@ const CLIENT_SHELL_OPT_INS = {
    omitOlderSettled: "1",
    compactShell: "1",
    compactIds: "1",
 +  askLinkAccess: "1",
- } satisfies Required<Omit<typeof EnvironmentOrchestrationShellSnapshotQuery.Type, "resumeFrom">>;
- const CLIENT_THREAD_SUBSCRIPTION = {
-   requestCompletionMarker: true,
+ } satisfies Required<
+   Omit<typeof EnvironmentOrchestrationShellSnapshotQuery.Type, "resumeFrom" | "eventLogId">
+ >;
 diff --git a/apps/server/benchmarks/wireTransferBenchmark.integration.test.ts b/apps/server/benchmarks/wireTransferBenchmark.integration.test.ts
-index d9593678e43f3ce94edfb9c17222352e2ba08531..5762427893beb8ac12e64b0beaedabe3d8686fe4 100644
+index 8cdcc8e2be8e07bc6d4d9dd759fd09b77058a054..b82b166d49ccefb7dbe51c8a9534e4d8fd4de68c 100644
 --- a/apps/server/benchmarks/wireTransferBenchmark.integration.test.ts
 +++ b/apps/server/benchmarks/wireTransferBenchmark.integration.test.ts
-@@ -139,6 +139,7 @@ const CLIENT_BOUNDED_OPT_INS = {
+@@ -150,6 +150,7 @@ const CLIENT_BOUNDED_OPT_INS = {
    deferTurns: "1",
    pruneOffWindowMessages: "1",
    historyGap: "1",
@@ -104,7 +106,7 @@ index d9593678e43f3ce94edfb9c17222352e2ba08531..5762427893beb8ac12e64b0beaedabe3
  } satisfies Required<typeof EnvironmentOrchestrationThreadBoundedSnapshotQuery.Type>;
  const CLIENT_HISTORY_OPT_INS = {
    dedupeBodies: "1",
-@@ -146,6 +147,7 @@ const CLIENT_HISTORY_OPT_INS = {
+@@ -157,6 +158,7 @@ const CLIENT_HISTORY_OPT_INS = {
    compactItemBodies: "1",
    deferWork: "1",
    deferTurns: "1",
@@ -112,15 +114,15 @@ index d9593678e43f3ce94edfb9c17222352e2ba08531..5762427893beb8ac12e64b0beaedabe3
  } satisfies Required<
    Omit<
      typeof EnvironmentOrchestrationThreadHistoryQuery.Type,
-@@ -157,6 +159,7 @@ const CLIENT_SHELL_OPT_INS = {
+@@ -168,6 +170,7 @@ const CLIENT_SHELL_OPT_INS = {
    omitOlderSettled: "1",
    compactShell: "1",
    compactIds: "1",
 +  askLinkAccess: "1",
- } satisfies Required<Omit<typeof EnvironmentOrchestrationShellSnapshotQuery.Type, "resumeFrom">>;
- const CLIENT_THREAD_SUBSCRIPTION = {
-   requestCompletionMarker: true,
-@@ -998,7 +1001,7 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
+ } satisfies Required<
+   Omit<typeof EnvironmentOrchestrationShellSnapshotQuery.Type, "resumeFrom" | "eventLogId">
+ >;
+@@ -1013,7 +1016,7 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
                  directFileAttachments: connection.directFileAttachments,
                }),
                Ws.layerServerLifecycleAndTelemetryWsRpc(connection.session.sessionId),
@@ -131,28 +133,29 @@ index d9593678e43f3ce94edfb9c17222352e2ba08531..5762427893beb8ac12e64b0beaedabe3
                  clientAnalyticsProps: connection.clientAnalyticsProps,
 diff --git a/apps/server/src/askLinkAccessCompat.test.ts b/apps/server/src/askLinkAccessCompat.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..a91a2496567713c7d01df844b38414737101d180
+index 0000000000000000000000000000000000000000..ad5bf761b0c5af229898b97a03624cc34a9ef80f
 --- /dev/null
 +++ b/apps/server/src/askLinkAccessCompat.test.ts
-@@ -0,0 +1,263 @@
+@@ -0,0 +1,264 @@
 +import {
-+  DEFAULT_SERVER_SETTINGS,
 +  EnvironmentId,
 +  EventId,
 +  MessageId,
 +  ProjectId,
 +  ThreadId,
 +  TurnItemId,
-+  type OrchestrationV2AppThread,
-+  type OrchestrationV2ConversationMessage,
-+  type OrchestrationV2ShellSnapshot,
-+  type OrchestrationV2ThreadHistoryPage,
-+  type OrchestrationV2ThreadProjection,
-+  type OrchestrationV2ThreadShell,
-+  type OrchestrationV2TurnItem,
-+  type PeerLink,
-+  type PeerLinkSummary,
-+} from "@t3tools/contracts";
++} from "@t3tools/contracts/baseSchemas";
++import type {
++  OrchestrationV2AppThread,
++  OrchestrationV2ConversationMessage,
++  OrchestrationV2ShellSnapshot,
++  OrchestrationV2ThreadHistoryPage,
++  OrchestrationV2ThreadProjection,
++  OrchestrationV2ThreadShell,
++  OrchestrationV2TurnItem,
++} from "@t3tools/contracts/orchestrationV2";
++import type { PeerLink, PeerLinkSummary } from "@t3tools/contracts/peerLink";
++import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 +import * as DateTime from "effect/DateTime";
 +import { describe, expect, it } from "vite-plus/test";
 +
@@ -400,26 +403,25 @@ index 0000000000000000000000000000000000000000..a91a2496567713c7d01df844b3841473
 +});
 diff --git a/apps/server/src/askLinkAccessCompat.ts b/apps/server/src/askLinkAccessCompat.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..c3beac82c502d44efb63e97f33d39838cf011d42
+index 0000000000000000000000000000000000000000..2fb6ef40775150cd0f05de16e97b752ef4f2f416
 --- /dev/null
 +++ b/apps/server/src/askLinkAccessCompat.ts
-@@ -0,0 +1,209 @@
-+import {
-+  type AuthMcpClientAccess,
-+  type OrchestrationV2AppThread,
-+  type OrchestrationV2ConversationMessage,
-+  type OrchestrationV2DomainEvent,
-+  type OrchestrationV2LinkOrigin,
-+  type OrchestrationV2ShellSnapshot,
-+  type OrchestrationV2ShellStreamItem,
-+  type OrchestrationV2ThreadHistoryPage,
-+  type OrchestrationV2ThreadProjection,
-+  type OrchestrationV2ThreadShell,
-+  type OrchestrationV2ThreadStreamItem,
-+  type OrchestrationV2TurnItem,
-+  type PeerLink,
-+  type PeerLinkSummary,
-+} from "@t3tools/contracts";
+@@ -0,0 +1,208 @@
++import type { AuthMcpClientAccess } from "@t3tools/contracts/auth";
++import type {
++  OrchestrationV2AppThread,
++  OrchestrationV2ConversationMessage,
++  OrchestrationV2DomainEvent,
++  OrchestrationV2LinkOrigin,
++  OrchestrationV2ShellSnapshot,
++  OrchestrationV2ShellStreamItem,
++  OrchestrationV2ThreadHistoryPage,
++  OrchestrationV2ThreadProjection,
++  OrchestrationV2ThreadShell,
++  OrchestrationV2ThreadStreamItem,
++  OrchestrationV2TurnItem,
++} from "@t3tools/contracts/orchestrationV2";
++import type { PeerLink, PeerLinkSummary } from "@t3tools/contracts/peerLink";
 +
 +function mapIfChanged<T>(items: ReadonlyArray<T>, map: (item: T) => T): ReadonlyArray<T> {
 +  let next: Array<T> | null = null;
@@ -614,10 +616,10 @@ index 0000000000000000000000000000000000000000..c3beac82c502d44efb63e97f33d39838
 +  return access === result.access ? result : { ...result, access };
 +}
 diff --git a/apps/server/src/auth/mcpOAuthHttp.ts b/apps/server/src/auth/mcpOAuthHttp.ts
-index faf5d7c5766b8d41acfb37634c4e37dd396ba4a4..b71c63fae9e591ca04decc1e5b3412c434a36123 100644
+index fa24f2a88ea489bf9dc4438869e5434544f5b81c..61cad68bac29dfb3d87ef181661adbb916bd9576 100644
 --- a/apps/server/src/auth/mcpOAuthHttp.ts
 +++ b/apps/server/src/auth/mcpOAuthHttp.ts
-@@ -172,13 +172,17 @@ export const layerWithLinkState = <E = never>(
+@@ -175,13 +175,17 @@ export const layerWithLinkState = <E = never>(
                  });
            }),
          )
@@ -636,7 +638,7 @@ index faf5d7c5766b8d41acfb37634c4e37dd396ba4a4..b71c63fae9e591ca04decc1e5b3412c4
              return {
                clientName: resolved.client.name,
                redirectHost: new URL(resolved.redirectUri).host,
-@@ -186,11 +190,14 @@ export const layerWithLinkState = <E = never>(
+@@ -189,11 +193,14 @@ export const layerWithLinkState = <E = never>(
                ...(oauth.runtimeModeCeiling === undefined
                  ? {}
                  : { runtimeModeCeiling: oauth.runtimeModeCeiling }),
@@ -654,10 +656,10 @@ index faf5d7c5766b8d41acfb37634c4e37dd396ba4a4..b71c63fae9e591ca04decc1e5b3412c4
              };
            }),
 diff --git a/apps/server/src/guest/GuestShareService.ts b/apps/server/src/guest/GuestShareService.ts
-index abe98e30fac6e283a04c6e5dfc5e56000f882374..3aa719034e049e92a83313359478580149853c7c 100644
+index 65e95b090048de871e7eda13e46144f15a002c57..e7e8cd6169add5ce423859bb8d7f04b9625fb227 100644
 --- a/apps/server/src/guest/GuestShareService.ts
 +++ b/apps/server/src/guest/GuestShareService.ts
-@@ -36,6 +36,11 @@ import * as Schedule from "effect/Schedule";
+@@ -39,6 +39,11 @@ import * as Schedule from "effect/Schedule";
  import * as Schema from "effect/Schema";
  import * as Stream from "effect/Stream";
  
@@ -669,22 +671,22 @@ index abe98e30fac6e283a04c6e5dfc5e56000f882374..3aa719034e049e92a833133594785801
  import { base64UrlDecodeUtf8, base64UrlEncode, timingSafeEqualBase64Url } from "../auth/utils.ts";
  import * as HistoryReads from "../diagnostics/HistoryReads.ts";
  import * as PayloadSigner from "../auth/PayloadSigner.ts";
-@@ -640,9 +645,11 @@ const make = Effect.gen(function* () {
+@@ -647,9 +652,11 @@ const make = Effect.gen(function* () {
          Stream.map((item) => {
            if (endsShare(item.event)) return item;
            if (item.event.type === "turn-item.updated") rememberSent(share.id, [item.event.payload]);
 -          return item.event.type === "turn-item.updated"
--            ? { ...item, event: { ...item.event, payload: withoutFileText(item.event.payload) } }
+-            ? { ...item, event: { ...item.event, payload: guestTurnItem(item.event.payload) } }
 -            : item;
 +          return downgradeThreadStreamItem(
 +            item.event.type === "turn-item.updated"
-+              ? { ...item, event: { ...item.event, payload: withoutFileText(item.event.payload) } }
++              ? { ...item, event: { ...item.event, payload: guestTurnItem(item.event.payload) } }
 +              : item,
 +          );
          }),
          // A failed read closes the response without `ended`: the browser reconnects, and
          // `authorize` decides whether the link still works.
-@@ -660,7 +667,7 @@ const make = Effect.gen(function* () {
+@@ -667,7 +674,7 @@ const make = Effect.gen(function* () {
        }),
        pruneOffWindowMessages,
      });
@@ -693,7 +695,7 @@ index abe98e30fac6e283a04c6e5dfc5e56000f882374..3aa719034e049e92a833133594785801
        kind: "snapshot",
        snapshotSequence: snapshot.snapshotSequence,
        ...boundedSnapshotResponseFields({
-@@ -670,7 +677,7 @@ const make = Effect.gen(function* () {
+@@ -677,7 +684,7 @@ const make = Effect.gen(function* () {
          compactIds: options?.compactIds === true,
          compactItemBodies,
        }),
@@ -702,32 +704,32 @@ index abe98e30fac6e283a04c6e5dfc5e56000f882374..3aa719034e049e92a833133594785801
      const withWireEncoding = <E, R>(
        items: Stream.Stream<OrchestrationV2ThreadStreamItem, E, R>,
      ) => {
-@@ -786,7 +793,7 @@ const make = Effect.gen(function* () {
- 
+@@ -794,7 +801,7 @@ const make = Effect.gen(function* () {
    const item = Effect.fn("GuestShareService.item")(function* (session: string, itemId: string) {
      const { item } = yield* threadItem(session, itemId);
--    const detail = projectTurnItemForDetail(withoutFileText(item));
-+    const detail = downgradeTurnItem(projectTurnItemForDetail(withoutFileText(item)));
+     if (isToolOutputExpired(item)) return yield* unavailable;
+-    const detail = projectTurnItemForDetail(guestTurnItem(item));
++    const detail = downgradeTurnItem(projectTurnItemForDetail(guestTurnItem(item)));
      observe?.("guestDetail", [detail]);
      return { item: detail };
    });
-@@ -805,7 +812,10 @@ const make = Effect.gen(function* () {
+@@ -813,7 +820,10 @@ const make = Effect.gen(function* () {
        page.items.map((row) => row.item),
      );
      observe?.("guestHistory", page.items);
--    const stripped = { ...page, items: page.items.map(rowWithoutFileText) };
+-    const stripped = { ...page, items: page.items.map(guestTurnItemRow) };
 +    const stripped = downgradeThreadHistoryPage({
 +      ...page,
-+      items: page.items.map(rowWithoutFileText),
++      items: page.items.map(guestTurnItemRow),
 +    });
      return options?.compactItemBodies === true ? compactHistoryPageForWire(stripped) : stripped;
    });
  
 diff --git a/apps/server/src/orchestration-v2/http.test.ts b/apps/server/src/orchestration-v2/http.test.ts
-index 28a0a918009886b727a781c93b3803a89c7f89c1..927b36e81d5d2c9a335ab92e91df81fdf1d0f73e 100644
+index e1a31bc78faa67227ef9e1012cba0d8a6fd6bcac..7b33ceaf6f0ece6680cf24497b20db0018248527 100644
 --- a/apps/server/src/orchestration-v2/http.test.ts
 +++ b/apps/server/src/orchestration-v2/http.test.ts
-@@ -82,6 +82,9 @@ const decodeTranscript = Schema.decodeUnknownEffect(
+@@ -87,6 +87,9 @@ const decodeTranscript = Schema.decodeUnknownEffect(
  const decodeShellHttp = Schema.decodeUnknownEffect(
    Schema.toCodecJson(OrchestrationV2ShellHttpSnapshot),
  );
@@ -737,7 +739,7 @@ index 28a0a918009886b727a781c93b3803a89c7f89c1..927b36e81d5d2c9a335ab92e91df81fd
  
  const now = DateTime.makeUnsafe("2026-09-29T00:00:00.000Z");
  const environmentId = EnvironmentId.make("source-بيئة");
-@@ -1880,3 +1883,78 @@ it.effect(
+@@ -1885,3 +1888,78 @@ it.effect(
        expect(start.items[0]?.sourceItemId).toBe("item:compat:u");
      }),
  );
@@ -817,11 +819,11 @@ index 28a0a918009886b727a781c93b3803a89c7f89c1..927b36e81d5d2c9a335ab92e91df81fd
 +  }),
 +);
 diff --git a/apps/server/src/orchestration-v2/http.ts b/apps/server/src/orchestration-v2/http.ts
-index ed0f5101a0b1829ad3e8245da042c2b63efe1b7a..9eec847913e3edefe55727980b8ab373e0178669 100644
+index 876234efee88ae81a470d82f03cadd7344527218..3d281e86d7a7bf09dedf0bbd1be867f2fe88cfbe 100644
 --- a/apps/server/src/orchestration-v2/http.ts
 +++ b/apps/server/src/orchestration-v2/http.ts
-@@ -15,6 +15,11 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
- import { HttpApiSchemaError } from "effect/http-api/HttpApiError";
+@@ -13,6 +13,11 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
+ import * as HttpApiError from "effect/http-api/HttpApiError";
  import * as SqlClient from "effect/sql/SqlClient";
  
 +import {
@@ -832,7 +834,7 @@ index ed0f5101a0b1829ad3e8245da042c2b63efe1b7a..9eec847913e3edefe55727980b8ab373
  import {
    annotateEnvironmentRequest,
    failEnvironmentInternal,
-@@ -216,7 +221,11 @@ export const layer = HttpApiBuilder.group(
+@@ -218,7 +223,11 @@ export const layer = HttpApiBuilder.group(
          Effect.fn("environment.orchestration.shellSnapshot")(function* (args) {
            yield* annotateEnvironmentRequest(args.endpoint.identifier);
            yield* requireEnvironmentScope(AuthOrchestrationReadScope);
@@ -844,7 +846,7 @@ index ed0f5101a0b1829ad3e8245da042c2b63efe1b7a..9eec847913e3edefe55727980b8ab373
              traceLocalHandlerWork,
              Effect.catch((cause) =>
                failEnvironmentInternal("orchestration_snapshot_failed", cause),
-@@ -229,6 +238,7 @@ export const layer = HttpApiBuilder.group(
+@@ -231,6 +240,7 @@ export const layer = HttpApiBuilder.group(
          Effect.fn("environment.orchestration.threadSnapshot")(function* (args) {
            yield* annotateEnvironmentRequest(args.endpoint.identifier);
            yield* requireEnvironmentScope(AuthOrchestrationReadScope);
@@ -852,7 +854,7 @@ index ed0f5101a0b1829ad3e8245da042c2b63efe1b7a..9eec847913e3edefe55727980b8ab373
            const body = yield* loadThreadSnapshot(
              args.params.threadId,
              "orchestration_thread_snapshot_failed",
-@@ -236,7 +246,9 @@ export const layer = HttpApiBuilder.group(
+@@ -238,7 +248,9 @@ export const layer = HttpApiBuilder.group(
              Effect.flatMap((snapshot) =>
                encodeThreadSnapshotBody({
                  snapshotSequence: snapshot.snapshotSequence,
@@ -863,7 +865,7 @@ index ed0f5101a0b1829ad3e8245da042c2b63efe1b7a..9eec847913e3edefe55727980b8ab373
                }).pipe(
                  // The same defect, and the same empty 500, as a failed response encoding.
                  Effect.catch((cause) =>
-@@ -285,6 +297,7 @@ export const layer = HttpApiBuilder.group(
+@@ -287,6 +299,7 @@ export const layer = HttpApiBuilder.group(
            const compactIds = args.query.compactIds === "1";
            const compactItemBodies = args.query.compactItemBodies === "1";
            const pruneOffWindowMessages = args.query.pruneOffWindowMessages === "1";
@@ -871,7 +873,7 @@ index ed0f5101a0b1829ad3e8245da042c2b63efe1b7a..9eec847913e3edefe55727980b8ab373
            const snapshot = yield* loadThreadSnapshotWindow(
              args.params.threadId,
              undefined,
-@@ -294,7 +307,9 @@ export const layer = HttpApiBuilder.group(
+@@ -296,7 +309,9 @@ export const layer = HttpApiBuilder.group(
              args.query.historyGap === "1",
            ).pipe(traceLocalHandlerWork);
            const bounded = buildBoundedThreadProjection({
@@ -882,7 +884,7 @@ index ed0f5101a0b1829ad3e8245da042c2b63efe1b7a..9eec847913e3edefe55727980b8ab373
              snapshotSequence: snapshot.snapshotSequence,
              pruneOffWindowMessages,
              detachedPrompt: snapshot.detachedPrompt,
-@@ -338,6 +353,7 @@ export const layer = HttpApiBuilder.group(
+@@ -344,6 +359,7 @@ export const layer = HttpApiBuilder.group(
          Effect.fn("environment.orchestration.threadHistoryPage")(function* (args) {
            yield* annotateEnvironmentRequest(args.endpoint.identifier);
            yield* requireEnvironmentScope(AuthOrchestrationReadScope);
@@ -890,7 +892,7 @@ index ed0f5101a0b1829ad3e8245da042c2b63efe1b7a..9eec847913e3edefe55727980b8ab373
            const decoded = Result.try(() => decodeThreadHistoryCursor(args.query.cursor));
            if (Result.isFailure(decoded)) {
              const cause = decoded.failure;
-@@ -369,8 +385,11 @@ export const layer = HttpApiBuilder.group(
+@@ -375,8 +391,11 @@ export const layer = HttpApiBuilder.group(
              )
              .pipe(
                Effect.map((page) => {
@@ -904,10 +906,10 @@ index ed0f5101a0b1829ad3e8245da042c2b63efe1b7a..9eec847913e3edefe55727980b8ab373
                    args.query.dedupeBodies === "1" ? dedupeHistoryPageBodies(compacted) : compacted;
                  return args.query.compactIds === "1"
 diff --git a/apps/server/src/peer/PeerThreadRelay.ts b/apps/server/src/peer/PeerThreadRelay.ts
-index 25347999d6ab6245eea58e2775a5ae4cf5e462cf..f5882813fff71ea3b5ab988f254661362b1982cf 100644
+index cf017d8611779b4391b8015b5a19b98c481616c2..e6c74d4967faecc541a2c1f7509a05ac949e1da1 100644
 --- a/apps/server/src/peer/PeerThreadRelay.ts
 +++ b/apps/server/src/peer/PeerThreadRelay.ts
-@@ -250,6 +250,7 @@ const make = Effect.gen(function* () {
+@@ -252,6 +252,7 @@ const make = Effect.gen(function* () {
          ...(input.acceptTextDeltas === true ? { textDeltas: "1" } : {}),
          ...(input.acceptCompactItemBodies === true ? { compactItemBodies: "1" } : {}),
          compactIds: "1",
@@ -915,7 +917,7 @@ index 25347999d6ab6245eea58e2775a5ae4cf5e462cf..f5882813fff71ea3b5ab988f25466136
        }).pipe(
          Effect.map(({ label, response }) =>
            response.stream.pipe(
-@@ -290,12 +291,19 @@ const make = Effect.gen(function* () {
+@@ -292,12 +293,19 @@ const make = Effect.gen(function* () {
      subscribe,
      historyPage: Effect.fn("PeerThreadRelay.historyPage")((input) =>
        readJson(
@@ -938,12 +940,12 @@ index 25347999d6ab6245eea58e2775a5ae4cf5e462cf..f5882813fff71ea3b5ab988f25466136
    });
  });
 diff --git a/apps/server/src/peer/linkThreadHttp.ts b/apps/server/src/peer/linkThreadHttp.ts
-index 803e01939e329188e908630ada1fd0eea6e3f588..bd686fb8d383ba971d089fb663bac654f919dce3 100644
+index be14c699dfdcf9a9968aff8c9e4ac8a27c59737a..7b413e705b0d43a8a678ebfbc2499e90fcc8b62d 100644
 --- a/apps/server/src/peer/linkThreadHttp.ts
 +++ b/apps/server/src/peer/linkThreadHttp.ts
-@@ -17,6 +17,11 @@ import * as Schema from "effect/Schema";
- import * as Stream from "effect/Stream";
- import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+@@ -20,6 +20,11 @@ import * as HttpRouter from "effect/http/HttpRouter";
+ import * as HttpServerRequest from "effect/http/HttpServerRequest";
+ import * as HttpServerResponse from "effect/http/HttpServerResponse";
  
 +import {
 +  downgradeThreadHistoryPage,
@@ -953,7 +955,7 @@ index 803e01939e329188e908630ada1fd0eea6e3f588..bd686fb8d383ba971d089fb663bac654
  import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
  import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
  import { eventStreamResponse } from "../eventStreamResponse.ts";
-@@ -111,6 +116,7 @@ const streamRoute = HttpRouter.add(
+@@ -114,6 +119,7 @@ const streamRoute = HttpRouter.add(
      const admitted = yield* admitLink;
      if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
      const ifSnapshotMatches = admitted.params.get("ifSnapshotMatches");
@@ -961,7 +963,7 @@ index 803e01939e329188e908630ada1fd0eea6e3f588..bd686fb8d383ba971d089fb663bac654
      const items = yield* subscribeOrchestrationV2Thread({
        threadId: admitted.threadId,
        acceptBoundedSnapshot: true,
-@@ -126,6 +132,7 @@ const streamRoute = HttpRouter.add(
+@@ -129,6 +135,7 @@ const streamRoute = HttpRouter.add(
      return withLinkExpiry(
        eventStreamResponse(
          items.value.pipe(
@@ -969,7 +971,7 @@ index 803e01939e329188e908630ada1fd0eea6e3f588..bd686fb8d383ba971d089fb663bac654
            // A failed read closes the response; the linking environment reports it and reconnects.
            Stream.catchCause(() => Stream.empty),
            Stream.interruptWhen(admitted.revoked),
-@@ -154,10 +161,14 @@ const historyRoute = HttpRouter.add(
+@@ -157,10 +164,14 @@ const historyRoute = HttpRouter.add(
      if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
      const cursor = admitted.params.get("cursor");
      if (!cursor) return refusal(400, "invalid_request");
@@ -985,7 +987,7 @@ index 803e01939e329188e908630ada1fd0eea6e3f588..bd686fb8d383ba971d089fb663bac654
        Effect.flatMap(encodeHistoryPage),
        Effect.option,
      );
-@@ -177,10 +188,17 @@ const itemRoute = HttpRouter.add(
+@@ -180,10 +191,17 @@ const itemRoute = HttpRouter.add(
      if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
      const itemId = admitted.params.get("item");
      if (!itemId) return refusal(400, "invalid_request");
@@ -1005,15 +1007,15 @@ index 803e01939e329188e908630ada1fd0eea6e3f588..bd686fb8d383ba971d089fb663bac654
      return withLinkExpiry(
        HttpServerResponse.jsonUnsafe(body.value, { headers: NO_STORE }),
 diff --git a/apps/server/src/serverSettings.ts b/apps/server/src/serverSettings.ts
-index b406642ff5a7fab0138d5da8ac55ba893b92965d..1256ce323ae47a50c1ac4e86615a5261c8ab870d 100644
+index 04c76a90acbc31b9a84c703dca47177b35bdcc71..14bcbb4a5bbf16be0357f04ab1fc1a77faa20379 100644
 --- a/apps/server/src/serverSettings.ts
 +++ b/apps/server/src/serverSettings.ts
 @@ -1,3 +1,4 @@
 +import { downgradeAskAccess } from "./askLinkAccessCompat.ts";
- import {
-   AuthMcpClientAccess,
-   DEFAULT_SERVER_SETTINGS,
-@@ -180,6 +181,7 @@ const normalizeServerSettings = (
+ import type { McpServerName, McpServerProjectOverride } from "@t3tools/contracts/agentTools";
+ import { AuthMcpClientAccess, isMcpClientAccessAbove } from "@t3tools/contracts/auth";
+ import { ProjectId } from "@t3tools/contracts/baseSchemas";
+@@ -182,6 +183,7 @@ const normalizeServerSettings = (
  export interface SettingsClient {
    readonly secretReferences: boolean;
    readonly httpUsageLimitSources?: boolean;
@@ -1021,7 +1023,7 @@ index b406642ff5a7fab0138d5da8ac55ba893b92965d..1256ce323ae47a50c1ac4e86615a5261
  }
  
  export function redactServerSettingsForClient(
-@@ -200,6 +202,9 @@ export function redactServerSettingsForClient(
+@@ -202,6 +204,9 @@ export function redactServerSettingsForClient(
    return redactMcpServerSecrets({
      ...shaped,
      observability: mapObservabilityUrls(shaped.observability, redactConfiguredUrl),
@@ -1032,18 +1034,18 @@ index b406642ff5a7fab0138d5da8ac55ba893b92965d..1256ce323ae47a50c1ac4e86615a5261
      // Older clients decode only "cliproxy" sources and reject the whole settings payload otherwise.
      usageLimitSources: client.httpUsageLimitSources
 diff --git a/apps/server/src/ws.test.ts b/apps/server/src/ws.test.ts
-index ec4d097e3627dc946288d579a1b7fb3e9a1ba3fe..918111c33112ca0c91a53ab53b6fab4ddc016472 100644
+index 818d9899b40dfc195df6c4d7ab6fd34381ea83f9..6781b84585d238580a93c77e122d6bf8a504262b 100644
 --- a/apps/server/src/ws.test.ts
 +++ b/apps/server/src/ws.test.ts
-@@ -139,6 +139,7 @@ import * as ProjectService from "./project/ProjectService.ts";
- import { makeMcpTestBaseLayer } from "../testkit/McpToolkitSupport.ts";
+@@ -173,6 +173,7 @@ import {
+ } from "../testkit/PersistenceFixtures.ts";
  import {
    sameProvidersIgnoringCheckedAt,
 +  readSettingsClient,
    subscribeOrchestrationV2Shell,
    subscribeOrchestrationV2Thread,
    WS_RPC_SERVER_OPTIONS,
-@@ -412,6 +413,8 @@ const provideServiceOverride =
+@@ -417,6 +418,8 @@ const provideServiceOverride =
        Effect.provideService(effect, tag, tag.of({ ...base, ...overrides })),
      );
  
@@ -1052,7 +1054,7 @@ index ec4d097e3627dc946288d579a1b7fb3e9a1ba3fe..918111c33112ca0c91a53ab53b6fab4d
  const makeServerConfigRpcLayer = (id: string, scopes: ReadonlyArray<AuthEnvironmentScope> = []) =>
    Ws.layerServerConfigWsRpc({
      currentSession: {
-@@ -3955,7 +3958,7 @@ const makeOmittableShellWireCaller = Effect.fn("test.makeOmittableShellWireCalle
+@@ -3874,7 +3877,7 @@ const makeOmittableShellWireCaller = Effect.fn("test.makeOmittableShellWireCalle
    yield* RpcServer.make(Ws.OrchestrationReadWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
      Effect.provide(
        Layer.mergeAll(
@@ -1061,7 +1063,7 @@ index ec4d097e3627dc946288d579a1b7fb3e9a1ba3fe..918111c33112ca0c91a53ab53b6fab4d
          RpcAuthorization.layer(scopes),
          RpcInstrumentation.makeRpcInstrumentationLayer({
            userAgent: undefined,
-@@ -5157,7 +5160,7 @@ it.effect(
+@@ -4909,7 +4912,7 @@ it.effect(
        });
        const client = yield* RpcTest.makeClient(targetedProjectionRpcs).pipe(
          Effect.provide(
@@ -1070,7 +1072,7 @@ index ec4d097e3627dc946288d579a1b7fb3e9a1ba3fe..918111c33112ca0c91a53ab53b6fab4d
              Layer.provide(services),
              Layer.merge(RpcAuthorization.layer([AuthOrchestrationReadScope])),
            ),
-@@ -5285,3 +5288,53 @@ it.effect(
+@@ -5037,3 +5040,52 @@ it.effect(
        }
      }).pipe(Effect.provide(Layer.fresh(ReplayTestLayer)), Effect.scoped),
  );
@@ -1079,8 +1081,7 @@ index ec4d097e3627dc946288d579a1b7fb3e9a1ba3fe..918111c33112ca0c91a53ab53b6fab4d
 +  Effect.gen(function* () {
 +    const threadId = ThreadId.make("thread-ask-link-origin");
 +    const projection = makeEmptyThreadProjection(
-+      makeTestAppThread({
-+        id: threadId,
++      makeThread(threadId, TEST_DEFAULT_DATE, {
 +        linkOrigin: { sessionId: "session-macbook", label: "MacBook Pro", access: "ask" },
 +      }),
 +    );
@@ -1125,18 +1126,18 @@ index ec4d097e3627dc946288d579a1b7fb3e9a1ba3fe..918111c33112ca0c91a53ab53b6fab4d
 +  }).pipe(Effect.provide(Layer.fresh(ReplayTestLayer)), Effect.scoped),
 +);
 diff --git a/apps/server/src/ws.ts b/apps/server/src/ws.ts
-index 18dc757e25383eb3fd105967bbc4a359421582da..a64a92d29567c3d36bf0f37eac3ea3139edf9c26 100644
+index b00d8b3beea7101e0175aa5145a314e7f026a2d0..7f9a72fcdcbfbd7dc0e077d1322510a6c6381704 100644
 --- a/apps/server/src/ws.ts
 +++ b/apps/server/src/ws.ts
-@@ -85,6 +85,7 @@ import {
-   OrchestrationGetTurnDiffError,
-   ORCHESTRATION_V2_WS_METHODS,
+@@ -47,6 +47,7 @@ import type { EditorId, FileManagerRevealKind } from "@t3tools/contracts/editor"
+ import {
+   type ExecutionEnvironmentCapabilities,
    ORCHESTRATION_PROTOCOL_QUERY_PARAM,
 +  ASK_LINK_ACCESS_CAPABILITY,
    CLIENT_CAPABILITIES_QUERY_PARAM,
    HTTP_USAGE_LIMIT_SOURCES_CAPABILITY,
    SETTINGS_SECRET_REFERENCES_CAPABILITY,
-@@ -271,6 +272,16 @@ import {
+@@ -293,6 +294,16 @@ import {
    chatAttachmentStableKey,
    createDeterministicAttachmentId,
  } from "./attachmentStore.ts";
@@ -1153,7 +1154,7 @@ index 18dc757e25383eb3fd105967bbc4a359421582da..a64a92d29567c3d36bf0f37eac3ea313
  import { parseBase64DataUrl } from "./imageMime.ts";
  import { deletePendingAttachment, issueAttachmentUploadUrl } from "./assets/AttachmentUpload.ts";
  import * as PortScanner from "./preview/PortScanner.ts";
-@@ -1410,11 +1421,14 @@ function hasCompatibleOrchestrationProtocol(url: URL): boolean {
+@@ -1433,11 +1444,14 @@ function hasCompatibleOrchestrationProtocol(url: URL): boolean {
    );
  }
  
@@ -1169,7 +1170,7 @@ index 18dc757e25383eb3fd105967bbc4a359421582da..a64a92d29567c3d36bf0f37eac3ea313
    };
  }
  
-@@ -3052,171 +3066,187 @@ export const layerAuthAccessWsRpc = (currentSessionId: AuthSessionId) =>
+@@ -3059,171 +3073,187 @@ export const layerAuthAccessWsRpc = (currentSessionId: AuthSessionId) =>
      }),
    );
  
@@ -1514,7 +1515,7 @@ index 18dc757e25383eb3fd105967bbc4a359421582da..a64a92d29567c3d36bf0f37eac3ea313
  
  export const layerOrchestrationDispatchWsRpc = (options: {
    readonly currentSession: EnvironmentAuth.AuthenticatedSession;
-@@ -3413,7 +3443,7 @@ const layerWsRpc = (
+@@ -3422,7 +3452,7 @@ const layerWsRpc = (
      }),
      layerServerLifecycleAndTelemetryWsRpc(currentSession.sessionId),
      layerAuthAccessWsRpc(currentSession.sessionId),
@@ -1523,7 +1524,7 @@ index 18dc757e25383eb3fd105967bbc4a359421582da..a64a92d29567c3d36bf0f37eac3ea313
      layerOrchestrationDispatchWsRpc({
        currentSession,
        clientAnalyticsProps,
-@@ -3718,6 +3748,11 @@ const layerWsRpc = (
+@@ -3728,6 +3758,11 @@ const layerWsRpc = (
              nativeChildWork.getNativeChildWork(input),
            [ORCHESTRATION_V2_WS_METHODS.getTurnItem]: (input) =>
              threadManagement.getTurnItem(input).pipe(
@@ -1535,7 +1536,7 @@ index 18dc757e25383eb3fd105967bbc4a359421582da..a64a92d29567c3d36bf0f37eac3ea313
                Effect.mapError(
                  (cause) =>
                    new OrchestrationV2GetThreadProjectionError({
-@@ -3768,6 +3803,11 @@ const layerWsRpc = (
+@@ -3778,6 +3813,11 @@ const layerWsRpc = (
                  threadManagement.readShellSnapshot({ location: "active", threadIds }),
                latestSequence: applicationEvents.latestApplicationSequence,
              }).pipe(
@@ -1547,7 +1548,7 @@ index 18dc757e25383eb3fd105967bbc4a359421582da..a64a92d29567c3d36bf0f37eac3ea313
                Effect.mapError(
                  (cause) =>
                    new OrchestrationSearchThreadsError({
-@@ -3777,7 +3817,13 @@ const layerWsRpc = (
+@@ -3787,7 +3827,13 @@ const layerWsRpc = (
                ),
              ),
            [ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot]: (input) =>
@@ -1562,7 +1563,7 @@ index 18dc757e25383eb3fd105967bbc4a359421582da..a64a92d29567c3d36bf0f37eac3ea313
            [ORCHESTRATION_V2_WS_METHODS.getThreadLinkMetadata]: (input) =>
              threadManagement.getThreadLinkMetadata(input.threadIds).pipe(
                Effect.mapError(
-@@ -3807,7 +3853,9 @@ const layerWsRpc = (
+@@ -3817,7 +3863,9 @@ const layerWsRpc = (
                latestSequence: applicationEvents.latestApplicationSequence,
              }).pipe(
                Effect.map((page) => ({
@@ -1573,7 +1574,7 @@ index 18dc757e25383eb3fd105967bbc4a359421582da..a64a92d29567c3d36bf0f37eac3ea313
                  ...(input.compactShell === true ? { compactShell: true as const } : {}),
                  ...(input.compactIds === true ? { idTable: true as const } : {}),
                })),
-@@ -3906,10 +3954,15 @@ const layerWsRpc = (
+@@ -3916,10 +3964,15 @@ const layerWsRpc = (
                                Effect.ignore,
                              ),
                      ),
@@ -1593,7 +1594,7 @@ index 18dc757e25383eb3fd105967bbc4a359421582da..a64a92d29567c3d36bf0f37eac3ea313
                      Effect.catchTags({
                        AttachmentClaimError: (cause) =>
                          new OrchestrationV2ThreadLaunchError({
-@@ -4344,19 +4397,45 @@ const layerWsRpc = (
+@@ -4354,19 +4407,45 @@ const layerWsRpc = (
            [WS_METHODS.serverGetDatabaseStorage]: () => databaseStorage.status,
            [WS_METHODS.serverReclaimDatabaseSpace]: () => databaseStorage.requestReclaim,
            [WS_METHODS.peerLinksList]: (_input) =>
@@ -1643,10 +1644,10 @@ index 18dc757e25383eb3fd105967bbc4a359421582da..a64a92d29567c3d36bf0f37eac3ea313
            [WS_METHODS.peerLinksPairClient]: (input) =>
              peerClientPairing.request(input, currentSession),
 diff --git a/apps/web/src/components/auth/ConnectAgentSurface.tsx b/apps/web/src/components/auth/ConnectAgentSurface.tsx
-index b92d65cd6c3631c4f37795b14cf1aafe5d25eb97..ebb1e7d312f62df0d419fe1a312ac0859e637be2 100644
+index 9f4c3b5f42d5bbad02d9010af505a6db761a78e7..0d0abfb6eaf2aba380cc4dc0c35a5643fc820136 100644
 --- a/apps/web/src/components/auth/ConnectAgentSurface.tsx
 +++ b/apps/web/src/components/auth/ConnectAgentSurface.tsx
-@@ -118,7 +118,13 @@ async function runApproval<A>(
+@@ -127,7 +127,13 @@ async function runApproval<A>(
  /** This environment's own page, approving with a code or this browser's session. */
  const primaryTransport: McpApprovalTransport = {
    load: (authorization) =>
@@ -1662,7 +1663,7 @@ index b92d65cd6c3631c4f37795b14cf1aafe5d25eb97..ebb1e7d312f62df0d419fe1a312ac085
      runApproval((client) =>
        client.mcpOAuth.decision({ headers: {}, payload: { authorization, decision } }),
 diff --git a/packages/client-runtime/src/connection/compatibility.test.ts b/packages/client-runtime/src/connection/compatibility.test.ts
-index 43e6f1452fb0cf59560bea030097ca2bf2968140..aae2b09e79dbed93b64c7df37c7ca2e2ca9da95b 100644
+index 5e9b6f5881c66dfa409448e5ee333290b2481376..95026478c92c34b6d586bca6c207c87ae15fbb5a 100644
 --- a/packages/client-runtime/src/connection/compatibility.test.ts
 +++ b/packages/client-runtime/src/connection/compatibility.test.ts
 @@ -32,7 +32,7 @@ describe("orchestration protocol compatibility", () => {
@@ -1675,7 +1676,7 @@ index 43e6f1452fb0cf59560bea030097ca2bf2968140..aae2b09e79dbed93b64c7df37c7ca2e2
      expect(socketUrl.searchParams.get("wsTicket")).toBe("secret");
      expect(socketUrl.searchParams.get("connectionMethod")).toBe("relay");
 diff --git a/packages/client-runtime/src/connection/compatibility.ts b/packages/client-runtime/src/connection/compatibility.ts
-index 7db8089a2178398a6c40ed200b15c48d9910ef34..fa1ef8d9f67b6e020d18f34ef59a90033f0a8b04 100644
+index 3cebc7a947a42d6613dba3e09f66e8d0cba8f8a9..7c391063c43c95ee25038cf17d190e645c46c9a4 100644
 --- a/packages/client-runtime/src/connection/compatibility.ts
 +++ b/packages/client-runtime/src/connection/compatibility.ts
 @@ -1,6 +1,7 @@
@@ -1700,7 +1701,7 @@ index 7db8089a2178398a6c40ed200b15c48d9910ef34..fa1ef8d9f67b6e020d18f34ef59a9003
    return url.toString();
  }
 diff --git a/packages/client-runtime/src/state/boundedThreadSnapshotHttp.ts b/packages/client-runtime/src/state/boundedThreadSnapshotHttp.ts
-index 86af55cab67e33e524dab30e20ae9e2a86877baa..442215d227c40e08fc8c2b6623720a8cb258664b 100644
+index 9b90110e319e457616c5a863d382b29c97869fed..04101f4a9f34f082339b08dae83c8fd948516484 100644
 --- a/packages/client-runtime/src/state/boundedThreadSnapshotHttp.ts
 +++ b/packages/client-runtime/src/state/boundedThreadSnapshotHttp.ts
 @@ -41,6 +41,7 @@ export const fetchEnvironmentBoundedThreadSnapshot = Effect.fn(
@@ -1712,10 +1713,10 @@ index 86af55cab67e33e524dab30e20ae9e2a86877baa..442215d227c40e08fc8c2b6623720a8c
    };
    return yield* executeAuthenticatedEnvironmentHttpRequest({
 diff --git a/packages/client-runtime/src/state/connectMcpApproval.ts b/packages/client-runtime/src/state/connectMcpApproval.ts
-index 1535fa976629c2da9f34ecedf23fc4e8d35e5d08..26111eabd4d42eae2086156fefb01cc4722fafc5 100644
+index 5fd9c961b9acb03fd0b423207164d4297f34601d..a7b60dcdc29dbf55fe71786c0e8c0699fc28813f 100644
 --- a/packages/client-runtime/src/state/connectMcpApproval.ts
 +++ b/packages/client-runtime/src/state/connectMcpApproval.ts
-@@ -102,10 +102,10 @@ const callConnectMcpApproval = Effect.fn("clientRuntime.state.connectMcpApproval
+@@ -104,10 +104,10 @@ const callConnectMcpApproval = Effect.fn("clientRuntime.state.connectMcpApproval
        call.kind === "approval"
          ? yield* executeAuthenticatedEnvironmentHttpRequest({
              ...common,
@@ -1729,11 +1730,11 @@ index 1535fa976629c2da9f34ecedf23fc4e8d35e5d08..26111eabd4d42eae2086156fefb01cc4
              // The owner's session can always approve; no CSRF token means a stale credential.
              isUnauthorizedResponse: (answer) =>
 diff --git a/packages/client-runtime/src/state/shellSnapshotHttp.ts b/packages/client-runtime/src/state/shellSnapshotHttp.ts
-index bcb7864c154a9a511570e8fdcd992ded7a13983e..345cd0782eb222d367d222434564e9cdf017a65c 100644
+index a43a6ddca0cb95ef405aee38594d5365dfbd5fff..19ed86e6144c8a3ec094734e522ba00e0d756447 100644
 --- a/packages/client-runtime/src/state/shellSnapshotHttp.ts
 +++ b/packages/client-runtime/src/state/shellSnapshotHttp.ts
-@@ -60,6 +60,7 @@ export const fetchEnvironmentShellSnapshot = Effect.fn(
-       ...(input.resumeFrom === undefined ? {} : { resumeFrom: String(input.resumeFrom) }),
+@@ -66,6 +66,7 @@ export const fetchEnvironmentShellSnapshot = Effect.fn(
+       ...(input.eventLogId === undefined ? {} : { eventLogId: input.eventLogId }),
        ...(input.compactShell === false ? {} : { compactShell: "1" }),
        ...(input.compactIds === false ? {} : { compactIds: "1" }),
 +      askLinkAccess: "1",
@@ -1741,7 +1742,7 @@ index bcb7864c154a9a511570e8fdcd992ded7a13983e..345cd0782eb222d367d222434564e9cd
    };
    return yield* executeAuthenticatedEnvironmentHttpRequest({
 diff --git a/packages/client-runtime/src/state/threadHistoryHttp.ts b/packages/client-runtime/src/state/threadHistoryHttp.ts
-index 4aeb56ade59437a8f9cac896c956bddd1b4bd8cc..6d99c72a5dc372cff74ecb2abf275b9b30900ece 100644
+index 81cd9a47799aedb902716b810947bd20924450e6..c2d7c51a86e8315e5c59f11aa25e806b773fb198 100644
 --- a/packages/client-runtime/src/state/threadHistoryHttp.ts
 +++ b/packages/client-runtime/src/state/threadHistoryHttp.ts
 @@ -44,6 +44,7 @@ export const fetchEnvironmentThreadHistoryPage = Effect.fn(
@@ -1753,7 +1754,7 @@ index 4aeb56ade59437a8f9cac896c956bddd1b4bd8cc..6d99c72a5dc372cff74ecb2abf275b9b
    };
    return yield* executeAuthenticatedEnvironmentHttpRequest({
 diff --git a/packages/contracts/src/environment.ts b/packages/contracts/src/environment.ts
-index 1c9345f46e82343c600129e3c844e8bee508bf5b..98945bc5d4a354c8fa536c0a07a19296855a75f0 100644
+index c77a03e7a29d6aef26263961b8fc47d07cf32477..105499d574ed71df6a3c072af7dfcdfe0aaa04b8 100644
 --- a/packages/contracts/src/environment.ts
 +++ b/packages/contracts/src/environment.ts
 @@ -23,6 +23,7 @@ export const CLIENT_CAPABILITIES_QUERY_PARAM = "clientCapabilities";
@@ -1765,10 +1766,10 @@ index 1c9345f46e82343c600129e3c844e8bee508bf5b..98945bc5d4a354c8fa536c0a07a19296
  export const ExecutionEnvironmentPlatformOs = Schema.Literals([
    "darwin",
 diff --git a/packages/contracts/src/environmentHttp.ts b/packages/contracts/src/environmentHttp.ts
-index 457fde1adf8b5f06d3d3008899a00faaaf3a83ec..23f5de002c25b6567d5a1ac8d7783eab5f6969ab 100644
+index a8677ce035639ebc4b5c96009e2e04377ed506b4..b295c81d7d444f6998013c0e729a1cc3eb234941 100644
 --- a/packages/contracts/src/environmentHttp.ts
 +++ b/packages/contracts/src/environmentHttp.ts
-@@ -740,6 +740,7 @@ class EnvironmentMcpOAuthHttpApi extends HttpApiGroup.make("mcpOAuth")
+@@ -659,6 +659,7 @@ class EnvironmentMcpOAuthHttpApi extends HttpApiGroup.make("mcpOAuth")
      HttpApiEndpoint.post("approval", "/oauth/mcp/approval", {
        // The hosted app sends the owner's T3 Connect credential; the environment's own page uses its cookie.
        headers: OptionalBearerHeaders,
@@ -1776,8 +1777,8 @@ index 457fde1adf8b5f06d3d3008899a00faaaf3a83ec..23f5de002c25b6567d5a1ac8d7783eab
        payload: AuthMcpAuthorizationRequest,
        success: [AuthMcpApprovalDetails, AuthMcpApprovalRedirect],
        error: AuthMcpApprovalError,
-@@ -782,6 +783,11 @@ export const EnvironmentOrchestrationShellSnapshotQuery = Schema.Struct({
-   resumeFrom: Schema.optionalKey(Schema.String),
+@@ -703,6 +704,11 @@ export const EnvironmentOrchestrationShellSnapshotQuery = Schema.Struct({
+   eventLogId: Schema.optionalKey(Schema.String),
    compactShell: Schema.optionalKey(Schema.String),
    compactIds: Schema.optionalKey(Schema.String),
 +  askLinkAccess: Schema.optionalKey(Schema.String),
@@ -1788,7 +1789,7 @@ index 457fde1adf8b5f06d3d3008899a00faaaf3a83ec..23f5de002c25b6567d5a1ac8d7783eab
  });
  
  export const EnvironmentOrchestrationThreadBoundedSnapshotQuery = Schema.Struct({
-@@ -797,6 +803,7 @@ export const EnvironmentOrchestrationThreadBoundedSnapshotQuery = Schema.Struct(
+@@ -718,6 +724,7 @@ export const EnvironmentOrchestrationThreadBoundedSnapshotQuery = Schema.Struct(
    pruneOffWindowMessages: Schema.optionalKey(Schema.String),
    /** "1" when the client draws history gaps; see `historyGapCursor`. */
    historyGap: Schema.optionalKey(Schema.String),
@@ -1796,7 +1797,7 @@ index 457fde1adf8b5f06d3d3008899a00faaaf3a83ec..23f5de002c25b6567d5a1ac8d7783eab
  });
  
  export const EnvironmentOrchestrationThreadHistoryQuery = Schema.Struct({
-@@ -817,6 +824,7 @@ export const EnvironmentOrchestrationThreadHistoryQuery = Schema.Struct({
+@@ -738,6 +745,7 @@ export const EnvironmentOrchestrationThreadHistoryQuery = Schema.Struct({
    dedupeBodies: Schema.optionalKey(Schema.String),
    compactIds: Schema.optionalKey(Schema.String),
    compactItemBodies: Schema.optionalKey(Schema.String),
@@ -1804,7 +1805,7 @@ index 457fde1adf8b5f06d3d3008899a00faaaf3a83ec..23f5de002c25b6567d5a1ac8d7783eab
  });
  
  const EnvironmentOrchestrationThreadHistoryErrors = [
-@@ -839,6 +847,7 @@ class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestration")
+@@ -760,6 +768,7 @@ class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestration")
      HttpApiEndpoint.get("threadSnapshot", "/api/orchestration/threads/:threadId", {
        headers: OrchestrationProtocolHeaders,
        params: EnvironmentOrchestrationThreadSnapshotParams,

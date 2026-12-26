@@ -132,18 +132,20 @@ Port to e8a36e838a: useHandleNewThread.ts and its test conflicted with upstream'
 Port to 3419a689e7: the single-project start is upstream's again. With the project row in Show only on exactly one pickable project, no machine filter and not the folder sidebar, the sidebar's New thread, chat.new and the header tooltip go through upstream's resolveScopedNewThreadProjectRef (the viewed thread's member first, then the project's primary member). newThreadScopedProjectGroups derives that scope from the same filter input the targeting reads, so a Hide list kept by Show only never triggers it. Alt-click and Alt with chat.new skip it and open the full list. Machine filters, Hide mode, several shown projects and an unreachable filter keep startNewThreadInSidebarFilter. The header keeps upstream's newThreadDisabled and showNewThreadInProjectHint props and its single-project label with this commit's Alt hint; shouldCreateNewThreadInCurrentProject takes upstream's two group counts. Upstream 3c47d2ef4e (#58562) makes Escape step back in palette submenus; a restricted New thread in picker is exempt, so Escape still cancels it. Upstream removed the shared message resolver m, so newThreadTarget.ts defaults to gt-react's mSource. CommandPalette.browser.test.tsx mocks upstream's usePaletteThreadShells and readVisibleThreadShells beside this commit's spy mocks, and upstream's delegated-task case relies on thread.delegatedFrom instead of a useDelegatedUnderParent mock. chatRouteCommands.test.ts keeps upstream's "starts in the project the sidebar is filtered to" case unchanged and adds an Alt case that opens the full list; newThreadTarget.test.ts covers which filters leave upstream's single-project start in charge. docs/user/thread-sidebar.md says a one-project filter starts there directly.
 
 Port to 19fcd0ed0b: CommandPalette.browser.test.tsx: upstream's pull request panel preload mock and its linked-items preload cases move onto this commit's mocks object, and upstream's one-machine useServerConfigs stub becomes a vi.mocked return value in setup, cast to the hook's return type. The web catalogs under src/i18n/translations are regenerated with gt generate for this commit's strings; new keys carry their English text in every locale.
+
+Port to bd4434deca: the picker builds on upstream's buildNewThreadInProjectItems and its split command palette host. An unfiltered start in the current project keeps upstream's redirect to a machine with a usable provider (#62732); a filtered start stays on the chosen machine.
 ---
  apps/web/src/commandPaletteBus.ts             |   7 +-
- .../CommandPalette.browser.test.tsx           | 515 ++++++++++++++++-
+ .../CommandPalette.browser.test.tsx           | 441 ++++++++++++++-
  ...ommandPalette.composition.browser.test.tsx |   1 +
  .../src/components/CommandPalette.logic.ts    |  17 +-
- apps/web/src/components/CommandPalette.tsx    | 175 ++++--
- .../components/CommandPaletteProjectItems.tsx |  14 +-
+ apps/web/src/components/CommandPalette.tsx    | 180 ++++--
+ .../components/CommandPaletteProjectItems.tsx |  19 +-
  .../src/components/Sidebar.browser.test.tsx   |   8 +-
  apps/web/src/components/Sidebar.tsx           |  34 +-
- .../SidebarThreadHeader.browser.test.tsx      |  89 +++
+ .../SidebarThreadHeader.browser.test.tsx      |  91 +++
  .../sidebar/SidebarThreadHeader.tsx           |  45 +-
- apps/web/src/hooks/useHandleNewThread.test.ts | 330 ++++++++++-
+ apps/web/src/hooks/useHandleNewThread.test.ts | 332 ++++++++++-
  apps/web/src/hooks/useHandleNewThread.ts      |  35 +-
  apps/web/src/i18n/translations/de.json        |  15 +
  apps/web/src/i18n/translations/en.json        |  15 +
@@ -158,14 +160,14 @@ Port to 19fcd0ed0b: CommandPalette.browser.test.tsx: upstream's pull request pan
  apps/web/src/i18n/translations/zh.json        |  15 +
  apps/web/src/keybindings.test.ts              | 133 ++++-
  apps/web/src/keybindings.ts                   |  27 +-
- apps/web/src/newThreadActions.ts              |  78 +++
- apps/web/src/newThreadTarget.test.ts          | 527 ++++++++++++++++++
+ apps/web/src/newThreadActions.ts              |  83 +++
+ apps/web/src/newThreadTarget.test.ts          | 528 ++++++++++++++++++
  apps/web/src/newThreadTarget.ts               | 294 ++++++++++
  apps/web/src/newThreadTargetState.ts          | 107 ++++
  .../src/shortcuts/chatRouteCommands.test.ts   |  17 +-
  apps/web/src/shortcuts/chatRouteCommands.ts   |  71 +--
  docs/user/thread-sidebar.md                   |   8 +-
- 32 files changed, 2542 insertions(+), 155 deletions(-)
+ 32 files changed, 2485 insertions(+), 158 deletions(-)
  create mode 100644 apps/web/src/components/sidebar/SidebarThreadHeader.browser.test.tsx
  create mode 100644 apps/web/src/newThreadActions.ts
  create mode 100644 apps/web/src/newThreadTarget.test.ts
@@ -173,18 +175,18 @@ Port to 19fcd0ed0b: CommandPalette.browser.test.tsx: upstream's pull request pan
  create mode 100644 apps/web/src/newThreadTargetState.ts
 
 diff --git a/apps/web/src/commandPaletteBus.ts b/apps/web/src/commandPaletteBus.ts
-index 7032c1a7ad644403f7d3a8ef8373f40cfe1d7196..1d1590a5982c705bfd22e2a553abf8a9fc0ddc7a 100644
+index 9c776dbf8e44490e9b88a17ef615ac174deb526c..4e56e0469f4b25a3bcb87ae475e998aa4c37b28b 100644
 --- a/apps/web/src/commandPaletteBus.ts
 +++ b/apps/web/src/commandPaletteBus.ts
-@@ -6,6 +6,7 @@ import {
-   isCommandPaletteMounted,
+@@ -8,6 +8,7 @@ import {
    isCommandPalettePopupMounted,
+   useCommandPaletteStore,
  } from "./commandPaletteStore";
 +import type { NewThreadTarget } from "./newThreadTarget";
  
  export interface CommandPaletteLinkedThreads {
    readonly environmentId: EnvironmentId;
-@@ -18,6 +19,7 @@ export interface CommandPaletteOpenDetail {
+@@ -20,6 +21,7 @@ export interface CommandPaletteOpenDetail {
    readonly draftId?: DraftId | null;
    readonly query?: string;
    readonly linkedThreads?: CommandPaletteLinkedThreads;
@@ -192,7 +194,7 @@ index 7032c1a7ad644403f7d3a8ef8373f40cfe1d7196..1d1590a5982c705bfd22e2a553abf8a9
  }
  
  export function openCommandPalette(detail: CommandPaletteOpenDetail = {}): void {
-@@ -25,7 +27,10 @@ export function openCommandPalette(detail: CommandPaletteOpenDetail = {}): void
+@@ -27,7 +29,10 @@ export function openCommandPalette(detail: CommandPaletteOpenDetail = {}): void
    // store, it would pop a stale palette once the app shell mounts.
    if (!isCommandPaletteMounted()) return;
    if (detail.open === "new-thread-in") {
@@ -205,10 +207,10 @@ index 7032c1a7ad644403f7d3a8ef8373f40cfe1d7196..1d1590a5982c705bfd22e2a553abf8a9
      dispatchCommandPalette({
        _tag: "OpenAddProject",
 diff --git a/apps/web/src/components/CommandPalette.browser.test.tsx b/apps/web/src/components/CommandPalette.browser.test.tsx
-index 4c7cc5fcfde996b8188d35bb9a13304ef6cb8170..c10f050810de5a531d19036477a330f2145fb542 100644
+index 3aa13c47618c262c39db7e8bfb8710893f3a51e8..ebc5a4b1e985f8293d7a428f539726d4a432a53a 100644
 --- a/apps/web/src/components/CommandPalette.browser.test.tsx
 +++ b/apps/web/src/components/CommandPalette.browser.test.tsx
-@@ -2,25 +2,35 @@ import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+@@ -2,19 +2,29 @@ import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchem
  import { describe, expect, it, vi } from "vite-plus/test";
  import { page, userEvent } from "vite-plus/test/browser";
  
@@ -217,12 +219,12 @@ index 4c7cc5fcfde996b8188d35bb9a13304ef6cb8170..c10f050810de5a531d19036477a330f2
 +import type { Project, Thread } from "../types";
 +import { act, render } from "../../test/render";
  import { openCommandPalette } from "../commandPaletteBus";
--import { useCommandPaletteStore } from "../commandPaletteStore";
-+import { dispatchCommandPalette, useCommandPaletteStore } from "../commandPaletteStore";
+ import { useCommandPaletteStore } from "../commandPaletteStore";
  import { LAST_USED_PROJECT_STORAGE_KEY } from "../hooks/useHandleNewThread";
  import { removeLocalStorageItem } from "../hooks/useLocalStorage";
 -import { makeThreadFixture } from "../test-fixtures";
 -import type { Project, Thread } from "../types";
+-import { CommandPalette } from "./CommandPaletteHost";
 +import { useUiStateStore } from "../uiStateStore";
 +import type { NewThreadTarget } from "../newThreadTarget";
 +import { buildSidebarProjectSnapshots } from "../sidebarProjectGrouping";
@@ -235,7 +237,8 @@ index 4c7cc5fcfde996b8188d35bb9a13304ef6cb8170..c10f050810de5a531d19036477a330f2
 +import { useNewThreadTargetInput } from "../newThreadTargetState";
 +import { useScratchProject } from "../hooks/useScratchProject";
 +import { useSortedProjectGroups } from "./CommandPaletteLookups";
- import { CommandPalette } from "./CommandPalette";
+ import { filterCommandPaletteGroups } from "./CommandPalette.logic";
++import { CommandPalette } from "./CommandPaletteHost";
  
 -const entities = vi.hoisted(() => ({
 -  projects: [] as ReadonlyArray<Project>,
@@ -244,7 +247,8 @@ index 4c7cc5fcfde996b8188d35bb9a13304ef6cb8170..c10f050810de5a531d19036477a330f2
    activeThread: undefined as Thread | undefined,
    handleNewThread: vi.fn(async () => undefined),
    preloadThreadPullRequestsPanel: vi.fn(),
- }));
+@@ -22,7 +32,7 @@ const entities = vi.hoisted(() => ({
+ vi.mock("./CommandPalette.logic", { spy: true });
  vi.mock("./chat/rightPanelSurfacePreload", async (original) => ({
    ...(await original<typeof import("./chat/rightPanelSurfacePreload")>()),
 -  preloadThreadPullRequestsPanel: entities.preloadThreadPullRequestsPanel,
@@ -252,7 +256,7 @@ index 4c7cc5fcfde996b8188d35bb9a13304ef6cb8170..c10f050810de5a531d19036477a330f2
  }));
  vi.mock("../state/server", async (original) => {
    const actual = await original<typeof import("../state/server")>();
-@@ -42,30 +52,60 @@ vi.mock("../hooks/useHandleNewThread", async (original) => {
+@@ -44,30 +54,60 @@ vi.mock("../hooks/useHandleNewThread", async (original) => {
      ...actual,
      useHandleNewThread: () => ({
        ...actual.useHandleNewThread(),
@@ -329,8 +333,8 @@ index 4c7cc5fcfde996b8188d35bb9a13304ef6cb8170..c10f050810de5a531d19036477a330f2
  }
  
  function setupThreadWithLinkedPullRequest() {
-@@ -101,7 +141,256 @@ function makeProject(title: string): Project {
-   };
+@@ -115,7 +155,256 @@ function makeSearchableThreads(count: number) {
+   );
  }
  
 +function restrictedTarget(): Extract<NewThreadTarget, { kind: "restricted" }> {
@@ -586,7 +590,7 @@ index 4c7cc5fcfde996b8188d35bb9a13304ef6cb8170..c10f050810de5a531d19036477a330f2
    it("opens a searched project's latest listed thread, not a newer subagent, delegated task, or parked thread", async () => {
      const environmentId = EnvironmentId.make("local");
      const projectId = ProjectId.make("acme");
-@@ -174,6 +463,45 @@ describe("CommandPalette open intents", () => {
+@@ -188,6 +477,45 @@ describe("CommandPalette open intents", () => {
      await vi.waitFor(() => expect(screen.router?.state.location.pathname).toBe("/local/parent"));
    });
  
@@ -632,7 +636,7 @@ index 4c7cc5fcfde996b8188d35bb9a13304ef6cb8170..c10f050810de5a531d19036477a330f2
    it("numbers filtered New thread in... rows from 1 and jumps to them", async () => {
      using _platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
      setup({ projects: [makeProject("server"), makeProject("lima")] });
-@@ -186,7 +514,7 @@ describe("CommandPalette open intents", () => {
+@@ -200,7 +528,7 @@ describe("CommandPalette open intents", () => {
      await userEvent.keyboard("{Control>}1{/Control}");
  
      await vi.waitFor(() =>
@@ -641,7 +645,7 @@ index 4c7cc5fcfde996b8188d35bb9a13304ef6cb8170..c10f050810de5a531d19036477a330f2
          environmentId: EnvironmentId.make("local"),
          projectId: ProjectId.make("lima"),
        }),
-@@ -245,7 +573,7 @@ describe("CommandPalette open intents", () => {
+@@ -259,7 +587,7 @@ describe("CommandPalette open intents", () => {
      await option.hover();
  
      await expect.element(option).toHaveAttribute("data-highlighted");
@@ -649,89 +653,19 @@ index 4c7cc5fcfde996b8188d35bb9a13304ef6cb8170..c10f050810de5a531d19036477a330f2
 +    expect(mocks.preloadThreadPullRequestsPanel).toHaveBeenCalled();
    });
  
-   it("preloads the linked items panel when ArrowDown after typing highlights its row", async () => {
-@@ -259,6 +587,139 @@ describe("CommandPalette open intents", () => {
+   it("highlights the first row after typing, and one ArrowDown reaches and preloads the second", async () => {
+@@ -271,12 +599,69 @@ describe("CommandPalette open intents", () => {
+     const rows = page.getByRole("option");
+     await expect.element(rows.nth(1)).toMatchTextContent("Show linked items");
+     await expect.element(rows.first()).toHaveAttribute("data-active");
+-    expect(entities.preloadThreadPullRequestsPanel).not.toHaveBeenCalled();
++    expect(mocks.preloadThreadPullRequestsPanel).not.toHaveBeenCalled();
      await userEvent.keyboard("{ArrowDown}");
  
-     await expect.element(option).toHaveAttribute("data-highlighted");
+     await expect.element(rows.nth(1)).toHaveAttribute("data-active");
+     await expect.element(rows.first()).not.toHaveAttribute("data-active");
 -    expect(entities.preloadThreadPullRequestsPanel).toHaveBeenCalled();
 +    expect(mocks.preloadThreadPullRequestsPanel).toHaveBeenCalled();
-+  });
-+
-+  it("leaves a submenu only on a fresh, unmodified Backspace", async () => {
-+    setup({ projects: [makeProject("Acme"), makeProject("Beta")] });
-+    await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
-+
-+    openCommandPalette({});
-+    const rootInput = page.getByPlaceholder("Search commands, projects, and threads...");
-+    await expect.element(rootInput).toHaveFocus();
-+    await userEvent.keyboard("{ArrowDown}");
-+    await expect
-+      .element(page.getByRole("option", { name: /^New thread in\.\.\./ }))
-+      .toHaveAttribute("data-highlighted");
-+    await userEvent.keyboard("{Enter}");
-+
-+    const submenuInput = page.getByPlaceholder("Search...");
-+    await expect.element(submenuInput).toHaveFocus();
-+
-+    for (const init of [
-+      { repeat: true },
-+      { ctrlKey: true },
-+      { isComposing: true },
-+    ] satisfies ReadonlyArray<KeyboardEventInit>) {
-+      const event = new KeyboardEvent("keydown", {
-+        key: "Backspace",
-+        bubbles: true,
-+        cancelable: true,
-+        ...init,
-+      });
-+      await act(() => submenuInput.element().dispatchEvent(event));
-+      expect(event.defaultPrevented).toBe(false);
-+      await expect.element(submenuInput).toBeVisible();
-+    }
-+
-+    await userEvent.keyboard("{Backspace}");
-+    await expect.element(rootInput).toHaveFocus();
-+  });
-+
-+  it("ignores repeated Escape keydowns after stepping back from file search", async () => {
-+    setup();
-+    await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
-+
-+    openCommandPalette({});
-+    const palette = page.getByTestId("command-palette");
-+    await expect.element(palette).toHaveAttribute("data-palette-mode", "command");
-+
-+    await act(() => {
-+      dispatchCommandPalette({
-+        _tag: "OpenChildSearch",
-+        mode: "files",
-+        context: { query: "", linkedThreadSearch: null },
-+      });
-+    });
-+    await expect.element(palette).toHaveAttribute("data-palette-mode", "files");
-+
-+    await userEvent.keyboard("{Escape}");
-+    await expect.element(palette).toHaveAttribute("data-palette-mode", "command");
-+    await expect
-+      .element(page.getByPlaceholder("Search commands, projects, and threads..."))
-+      .toHaveFocus();
-+
-+    await act(() => {
-+      document.activeElement?.dispatchEvent(
-+        new KeyboardEvent("keydown", {
-+          key: "Escape",
-+          repeat: true,
-+          bubbles: true,
-+          cancelable: true,
-+        }),
-+      );
-+    });
-+    expect(useCommandPaletteStore.getState().open).toBe(true);
-+    await expect.element(palette).toHaveAttribute("data-palette-mode", "command");
-+
-+    await userEvent.keyboard("{Escape}");
-+    await expect.element(palette).not.toBeInTheDocument();
 +  });
 +
 +  it.each(["Backspace", "All projects…"])(
@@ -790,12 +724,13 @@ index 4c7cc5fcfde996b8188d35bb9a13304ef6cb8170..c10f050810de5a531d19036477a330f2
 +      .element(page.getByText("No project in the current filter is reachable"))
 +      .toBeVisible();
    });
- });
+ 
+   it("moves the highlight without filtering again, and Enter opens the row it reached", async () => {
 diff --git a/apps/web/src/components/CommandPalette.composition.browser.test.tsx b/apps/web/src/components/CommandPalette.composition.browser.test.tsx
-index d45c297815243095e11a8994a4f36582ef58c2f9..eb0ae8f7f3c674bc511e221e0d7a6f50d265b746 100644
+index a28e39c41f39a9eef77c6cdb979fa68fdda70fad..3958f4c6455c881766822038ecd25264a0f90bee 100644
 --- a/apps/web/src/components/CommandPalette.composition.browser.test.tsx
 +++ b/apps/web/src/components/CommandPalette.composition.browser.test.tsx
-@@ -86,6 +86,7 @@ vi.mock("../hooks/useSettings", async (original) => ({
+@@ -82,6 +82,7 @@ vi.mock("../hooks/useSettings", async (original) => ({
    useUpdateEnvironmentSettings: () => () => undefined,
  }));
  vi.mock("../hooks/useScratchProject", () => ({
@@ -804,10 +739,10 @@ index d45c297815243095e11a8994a4f36582ef58c2f9..eb0ae8f7f3c674bc511e221e0d7a6f50
      scratchEnvironmentId: () => null,
      scratchWorkspaceRootFor: () => null,
 diff --git a/apps/web/src/components/CommandPalette.logic.ts b/apps/web/src/components/CommandPalette.logic.ts
-index 37a68247f7c42c5e73dcd4a5c6a78b78b7fdbd1a..e950aa2f89e5e26253ff20068b4bbbed83c394ab 100644
+index f9132e4cb8b7c262a08ac047e1f035bf45ab2858..bb5b8b9f0cd4e606caded962877a84552d41fcf2 100644
 --- a/apps/web/src/components/CommandPalette.logic.ts
 +++ b/apps/web/src/components/CommandPalette.logic.ts
-@@ -21,6 +21,7 @@ import {
+@@ -22,6 +22,7 @@ import {
  import type { CommandPaletteLinkedThreads } from "../commandPaletteBus";
  import type { DraftId } from "../composerDraftStore";
  import type { ShortcutMatchContext } from "../keybindings";
@@ -815,7 +750,7 @@ index 37a68247f7c42c5e73dcd4a5c6a78b78b7fdbd1a..e950aa2f89e5e26253ff20068b4bbbed
  import {
    addProjectRemoteSourceLabel,
    addProjectRemoteSourcePathHint,
-@@ -92,13 +93,17 @@ export interface WorkspaceFolderPickerTarget {
+@@ -93,13 +94,17 @@ export interface WorkspaceFolderPickerTarget {
  }
  
  export type CommandPaletteOpenIntent =
@@ -834,7 +769,7 @@ index 37a68247f7c42c5e73dcd4a5c6a78b78b7fdbd1a..e950aa2f89e5e26253ff20068b4bbbed
    | {
        readonly kind: "search";
        readonly query: string;
-@@ -125,7 +130,10 @@ export type CommandPaletteUiAction =
+@@ -126,7 +131,10 @@ export type CommandPaletteUiAction =
        readonly linkedThreads?: CommandPaletteLinkedThreads;
      }
    | { readonly _tag: "OpenAddProject"; readonly draftId?: DraftId }
@@ -846,7 +781,7 @@ index 37a68247f7c42c5e73dcd4a5c6a78b78b7fdbd1a..e950aa2f89e5e26253ff20068b4bbbed
    | { readonly _tag: "OpenWorkspaceFolder"; readonly target: WorkspaceFolderPickerTarget }
    | { readonly _tag: "OpenChangeTheme" }
    | {
-@@ -192,7 +200,10 @@ export function reduceCommandPaletteUiState(
+@@ -193,7 +201,10 @@ export function reduceCommandPaletteUiState(
      case "OpenWorkspaceFolder":
        return openWithIntent({ kind: "change-workspace-folder", target: action.target });
      case "OpenNewThreadIn":
@@ -859,10 +794,10 @@ index 37a68247f7c42c5e73dcd4a5c6a78b78b7fdbd1a..e950aa2f89e5e26253ff20068b4bbbed
        return openWithIntent({ kind: "change-theme" });
    }
 diff --git a/apps/web/src/components/CommandPalette.tsx b/apps/web/src/components/CommandPalette.tsx
-index 9506f288f29db6f6ec7d4137926cb864d8aca33f..dddc59695efa87f94e43cab1dddb052a69f735e4 100644
+index a8c5765e34c647fe5d35b2fbf4da96d6884488d2..72856063df78cf81b22b1614853410ebf30ffaa8 100644
 --- a/apps/web/src/components/CommandPalette.tsx
 +++ b/apps/web/src/components/CommandPalette.tsx
-@@ -111,6 +111,9 @@ import { useAtomValue } from "@effect/atom-react";
+@@ -110,6 +110,9 @@ import { useStore } from "zustand";
  import { type DraftId, useComposerDraftStore } from "../composerDraftStore";
  import { isDesktopLocalConnectionTarget } from "../connection/desktopLocal";
  import { useDesktopLocalBootstraps } from "../connection/useDesktopLocalBootstraps";
@@ -872,7 +807,7 @@ index 9506f288f29db6f6ec7d4137926cb864d8aca33f..dddc59695efa87f94e43cab1dddb052a
  import { useHandleNewThread } from "../hooks/useHandleNewThread";
  import { useActiveCopyReferenceTarget } from "../hooks/useActiveCopyReferenceTarget";
  import { configuredHostedAppUrl } from "../hostedPairing";
-@@ -520,6 +523,11 @@ function OpenCommandPaletteDialog(props: {
+@@ -461,6 +464,11 @@ function OpenCommandPaletteDialog(props: {
    const linkedEnvironmentId = linkedThreadSearch?.linkedThreads?.environmentId ?? null;
    const hidingAnywhere = useAnyEnvironmentHiding();
    const linkedThreadRefs = useEnvironmentThreadRefs(linkedEnvironmentId);
@@ -884,7 +819,7 @@ index 9506f288f29db6f6ec7d4137926cb864d8aca33f..dddc59695efa87f94e43cab1dddb052a
    const [searchState, dispatchSearch] = useReducer(reduceCommandPaletteSearchState, null, () => {
      const view = props.initialContext ? null : openIntentView(props.openIntent, messages);
      return view
-@@ -665,6 +673,8 @@ function OpenCommandPaletteDialog(props: {
+@@ -605,6 +613,8 @@ function OpenCommandPaletteDialog(props: {
      query: deferredQuery,
    });
    const currentView = viewStack.at(-1)?.view ?? null;
@@ -893,7 +828,7 @@ index 9506f288f29db6f6ec7d4137926cb864d8aca33f..dddc59695efa87f94e43cab1dddb052a
    const threadSearchQuery = currentView === null && !isActionsOnly ? deferredQuery : "";
    const [previousThreadSearchQuery, setPreviousThreadSearchQuery] = useState(threadSearchQuery);
    if (previousThreadSearchQuery !== threadSearchQuery) {
-@@ -806,11 +816,12 @@ function OpenCommandPaletteDialog(props: {
+@@ -751,11 +761,12 @@ function OpenCommandPaletteDialog(props: {
      ...targetProject,
      displayName: group.displayName,
    }));
@@ -911,7 +846,7 @@ index 9506f288f29db6f6ec7d4137926cb864d8aca33f..dddc59695efa87f94e43cab1dddb052a
    );
    const { canPinProjectGroup, toggleProjectGroupPin } = useProjectPin();
    // A row's target record can change when another machine's copy loads, so the kept
-@@ -938,7 +949,10 @@ function OpenCommandPaletteDialog(props: {
+@@ -883,7 +894,10 @@ function OpenCommandPaletteDialog(props: {
          )
        : "";
    const canBrowsePaths =
@@ -923,14 +858,20 @@ index 9506f288f29db6f6ec7d4137926cb864d8aca33f..dddc59695efa87f94e43cab1dddb052a
    const browsePath = getFilesystemBrowsePath(query, browseEnvironmentPlatform, canBrowsePaths);
    const isBrowsing = browsePath.isBrowsing;
    const browseDirectoryPath = browsePath.directoryPath;
-@@ -1126,6 +1140,22 @@ function OpenCommandPaletteDialog(props: {
-     true,
-   );
+@@ -1073,6 +1087,28 @@ function OpenCommandPaletteDialog(props: {
  
+   const currentProjectEntry =
+     currentProjectId === null ? undefined : projectPickerEntries.find((entry) => entry.isPreferred);
 +  const makeNewThreadItems = (members: readonly NewThreadTargetMember[]) =>
 +    enumerateCommandPaletteItems(
 +      buildNewThreadInProjectItems({
-+        projects: members,
++        entries: members.map((member) => ({
++          group: { displayName: member.displayName, pinned: false },
++          targetProject: member,
++          isPreferred: false,
++        })),
++        isScratch: () => false,
++        noProject: null,
 +        currentProjectKey: null,
 +        projectGroupByTargetKey,
 +        locationByEnvironmentId: projectEnvironmentLocationById,
@@ -944,17 +885,9 @@ index 9506f288f29db6f6ec7d4137926cb864d8aca33f..dddc59695efa87f94e43cab1dddb052a
 +      }),
 +    );
    const openingOrderThreadItems = useOrderWhileOpen(
-     (() => {
-       const isScratch = (project: CommandPaletteProject) =>
-@@ -1147,7 +1177,6 @@ function OpenCommandPaletteDialog(props: {
-         },
-       });
-       if (scratchTargetEnvironmentId === null) return projectItems;
--
-       const noProjectIndex = newThreadNoProjectIndex(
-         projectPickerEntries.map(({ group, targetProject, isPreferred }) => ({
-           isScratch: isScratchProject(
-@@ -1176,14 +1205,63 @@ function OpenCommandPaletteDialog(props: {
+     buildNewThreadInProjectItems({
+       entries: projectPickerEntries,
+@@ -1100,14 +1136,63 @@ function OpenCommandPaletteDialog(props: {
      true,
    );
    // Root search suggestions copy these numbers; the picker renumbers its shown rows below.
@@ -1024,7 +957,7 @@ index 9506f288f29db6f6ec7d4137926cb864d8aca33f..dddc59695efa87f94e43cab1dddb052a
  
    const {
      threadItems: allThreadItems,
-@@ -1221,6 +1299,10 @@ function OpenCommandPaletteDialog(props: {
+@@ -1146,6 +1231,10 @@ function OpenCommandPaletteDialog(props: {
    });
  
    const popView = useStableCallback((): void => {
@@ -1035,7 +968,7 @@ index 9506f288f29db6f6ec7d4137926cb864d8aca33f..dddc59695efa87f94e43cab1dddb052a
      viewGeneration.current += 1;
      browseNavigation.invalidate();
      setPendingBrowseItemValue(null);
-@@ -1646,7 +1728,7 @@ function OpenCommandPaletteDialog(props: {
+@@ -1571,7 +1660,7 @@ function OpenCommandPaletteDialog(props: {
        title: gt`New thread in...`,
        icon: <SquarePenIcon className={ITEM_ICON_CLASS} />,
        addonIcon: <SquarePenIcon className={ADDON_ICON_CLASS} />,
@@ -1044,7 +977,7 @@ index 9506f288f29db6f6ec7d4137926cb864d8aca33f..dddc59695efa87f94e43cab1dddb052a
      });
    }
  
-@@ -2235,21 +2317,23 @@ function OpenCommandPaletteDialog(props: {
+@@ -2169,21 +2258,23 @@ function OpenCommandPaletteDialog(props: {
          : currentView?.groups[0]?.value === "environments"
            ? addProjectEnvironmentGroups
            : currentView?.groups[0]?.value === NEW_THREAD_IN_GROUP
@@ -1083,7 +1016,7 @@ index 9506f288f29db6f6ec7d4137926cb864d8aca33f..dddc59695efa87f94e43cab1dddb052a
  
    const isLinkedThreadSearch =
      linkedThreadSearch?.linkedThreads !== undefined && deferredQuery === linkedThreadSearch.query;
-@@ -2258,7 +2342,7 @@ function OpenCommandPaletteDialog(props: {
+@@ -2192,7 +2283,7 @@ function OpenCommandPaletteDialog(props: {
        activeGroups,
        query: deferredQuery,
        isInSubmenu: currentView !== null,
@@ -1092,7 +1025,7 @@ index 9506f288f29db6f6ec7d4137926cb864d8aca33f..dddc59695efa87f94e43cab1dddb052a
          ? {
              allOptions: {
                rootGroups,
-@@ -2299,7 +2383,11 @@ function OpenCommandPaletteDialog(props: {
+@@ -2234,7 +2325,11 @@ function OpenCommandPaletteDialog(props: {
    );
    // Jump shortcuts number the project rows as shown, so a pin cannot move a number to another row.
    const filteredGroups = searchedGroups.map((group) => {
@@ -1105,7 +1038,7 @@ index 9506f288f29db6f6ec7d4137926cb864d8aca33f..dddc59695efa87f94e43cab1dddb052a
      const jumpItems = new Map(
        enumerateCommandPaletteItems(
          group.items.filter(
-@@ -3084,7 +3172,26 @@ function OpenCommandPaletteDialog(props: {
+@@ -3023,7 +3118,26 @@ function OpenCommandPaletteDialog(props: {
            },
          ];
  
@@ -1133,7 +1066,7 @@ index 9506f288f29db6f6ec7d4137926cb864d8aca33f..dddc59695efa87f94e43cab1dddb052a
    if (newProjectFlow !== null) {
      displayedGroups = [
        ...(newProjectMachineGroup ? [newProjectMachineGroup] : []),
-@@ -3111,7 +3218,7 @@ function OpenCommandPaletteDialog(props: {
+@@ -3050,7 +3164,7 @@ function OpenCommandPaletteDialog(props: {
            getCommandPaletteInputPlaceholder(paletteMode, messages));
    const isSubmenu = paletteMode === "submenu" || paletteMode === "submenu-browse";
    const handleSubmenuEscape = useStableCallback((): boolean => {
@@ -1142,7 +1075,7 @@ index 9506f288f29db6f6ec7d4137926cb864d8aca33f..dddc59695efa87f94e43cab1dddb052a
      popView();
      return true;
    });
-@@ -3747,7 +3854,7 @@ function OpenCommandPaletteDialog(props: {
+@@ -3674,7 +3788,7 @@ function OpenCommandPaletteDialog(props: {
        }}
        onValueChange={(nextQuery, { event }) => handleQueryChange(nextQuery, event.target)}
        pendingSelectionRef={remountSelectionRef}
@@ -1152,22 +1085,34 @@ index 9506f288f29db6f6ec7d4137926cb864d8aca33f..dddc59695efa87f94e43cab1dddb052a
        value={query}
      >
 diff --git a/apps/web/src/components/CommandPaletteProjectItems.tsx b/apps/web/src/components/CommandPaletteProjectItems.tsx
-index a5f446cfec5ee30d8cff6c032db300557c0f8e90..2fdc0436820e04eed7d026a68c7b67c96a11df54 100644
+index 5978c6a785c770eadeba90b95c333e8ffa7a6ccf..47b18f35620d37f8fa2966c65932492c04c08bd4 100644
 --- a/apps/web/src/components/CommandPaletteProjectItems.tsx
 +++ b/apps/web/src/components/CommandPaletteProjectItems.tsx
-@@ -100,7 +100,10 @@ export function buildProjectSearchItems(
- 
- /** Projects as targets of the "New thread in..." submenu. */
- export function buildNewThreadInProjectItems(
--  input: ProjectItemsInput & { readonly currentProjectKey: string | null },
-+  input: ProjectItemsInput & {
-+    readonly currentProjectKey: string | null;
+@@ -114,6 +114,7 @@ export function buildNewThreadInProjectItems(
+     }>;
+     readonly isScratch: (project: Project) => boolean;
+     readonly currentProjectKey: string | null;
 +    readonly isOnline?: (project: CommandPaletteProject) => boolean;
-+  },
- ) {
-   return buildProjectActionItems({
-     projects: input.projects,
-@@ -121,18 +124,23 @@ export function buildNewThreadInProjectItems(
+     readonly noProject: Pick<CommandPaletteActionItem, "title" | "shortcutCommand" | "run"> | null;
+   },
+ ): CommandPaletteActionItem[] {
+@@ -122,10 +123,11 @@ export function buildNewThreadInProjectItems(
+     isScratch: input.isScratch(entry.targetProject),
+     pinned: entry.group.pinned,
+   }));
+-  const items = buildProjectActionItems({
+-    projects: entries
+-      .filter((entry) => !entry.isScratch)
+-      .map(({ group, targetProject }) => ({ ...targetProject, displayName: group.displayName })),
++  const projects = entries
++    .filter((entry) => !entry.isScratch)
++    .map(({ group, targetProject }) => ({ ...targetProject, displayName: group.displayName }));
++  const items: CommandPaletteActionItem[] = buildProjectActionItems({
++    projects,
+     valuePrefix: "new-thread-in",
+     searchTerms: (project) => {
+       const group = input.projectGroupByTargetKey.get(`${project.environmentId}:${project.id}`);
+@@ -143,12 +145,16 @@ export function buildNewThreadInProjectItems(
          location={input.locationByEnvironmentId.get(project.environmentId)}
          workspaceRoot={project.workspaceRoot}
          current={input.currentProjectKey === `${project.environmentId}:${project.id}`}
@@ -1180,11 +1125,12 @@ index a5f446cfec5ee30d8cff6c032db300557c0f8e90..2fdc0436820e04eed7d026a68c7b67c9
 -  });
 +  }).map((item, index) => ({
 +    ...item,
-+    disabled: input.isOnline?.(input.projects[index]!) === false,
++    disabled: input.isOnline?.(projects[index]!) === false,
 +  }));
- }
- 
- function ProjectLocationDescription(props: {
+   if (input.noProject === null) return items;
+   return items.toSpliced(newThreadNoProjectIndex(entries), 0, {
+     kind: "action",
+@@ -163,6 +169,7 @@ function ProjectLocationDescription(props: {
    readonly location: CommandPaletteProjectLocation | undefined;
    readonly workspaceRoot: string;
    readonly current?: boolean;
@@ -1192,7 +1138,7 @@ index a5f446cfec5ee30d8cff6c032db300557c0f8e90..2fdc0436820e04eed7d026a68c7b67c9
  }) {
    const gt = useGT();
    const location: CommandPaletteProjectLocation = props.location ?? {
-@@ -159,7 +167,7 @@ function ProjectLocationDescription(props: {
+@@ -189,7 +196,7 @@ function ProjectLocationDescription(props: {
            />
          ) : null}
          <span className="truncate" dir={textDirection(location.label)}>
@@ -1202,10 +1148,10 @@ index a5f446cfec5ee30d8cff6c032db300557c0f8e90..2fdc0436820e04eed7d026a68c7b67c9
        </span>
        <CommandPaletteMetaDot />
 diff --git a/apps/web/src/components/Sidebar.browser.test.tsx b/apps/web/src/components/Sidebar.browser.test.tsx
-index a281a4872006407c238b64c8c651fac48610b53f..ebf2e4dedc9356039881a61c1ed8aeb8196df60f 100644
+index e2075347338f31e32b1c54b0b3ade435bd89534a..2c7eafea20cb6dd97f4311c5cd58b1a6efe2aee4 100644
 --- a/apps/web/src/components/Sidebar.browser.test.tsx
 +++ b/apps/web/src/components/Sidebar.browser.test.tsx
-@@ -49,6 +49,7 @@ import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
+@@ -44,6 +44,7 @@ import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
  import { I18nProvider } from "../i18n/I18nProvider";
  import {
    readEnvironmentServerConfigLoaded,
@@ -1213,7 +1159,7 @@ index a281a4872006407c238b64c8c651fac48610b53f..ebf2e4dedc9356039881a61c1ed8aeb8
    readThreadShell,
    useProjects,
    useQuietThreadShells,
-@@ -127,6 +128,7 @@ describe("sidebar header new thread", () => {
+@@ -122,6 +123,7 @@ describe("sidebar header new thread", () => {
      { mode: "boring", count: 1, shift: false, picker: false },
    ] as const)("$mode sidebar, $count projects, shift=$shift: picker=$picker", async (scenario) => {
      using stack = new DisposableStack();
@@ -1221,7 +1167,7 @@ index a281a4872006407c238b64c8c651fac48610b53f..ebf2e4dedc9356039881a61c1ed8aeb8
      const previousSettings = getClientSettings();
      stack.defer(() => __setClientSettingsForTests(previousSettings));
      __setClientSettingsForTests({
-@@ -140,6 +142,7 @@ describe("sidebar header new thread", () => {
+@@ -135,6 +137,7 @@ describe("sidebar header new thread", () => {
      };
      const startThread = vi.fn().mockResolvedValue(null);
      vi.mocked(useProjects).mockReturnValue(projects);
@@ -1229,7 +1175,7 @@ index a281a4872006407c238b64c8c651fac48610b53f..ebf2e4dedc9356039881a61c1ed8aeb8
      vi.mocked(useHandleNewThread).mockReturnValue({
        activeDraftThread: null,
        activeThread: null,
-@@ -161,7 +164,10 @@ describe("sidebar header new thread", () => {
+@@ -156,7 +159,10 @@ describe("sidebar header new thread", () => {
      });
  
      if (scenario.picker) {
@@ -1242,10 +1188,10 @@ index a281a4872006407c238b64c8c651fac48610b53f..ebf2e4dedc9356039881a61c1ed8aeb8
      } else {
        expect(openCommandPalette).not.toHaveBeenCalled();
 diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
-index f4bc2b78aeb2c6fdd53c3e99d9df62c6ca59b2a8..de24cc7f02a27cbb39961505bf8f8bcb768b5d99 100644
+index c4d779a5f905e46384341af104790f7b05baedf7..86e5a0066967d3dea498df14b33178a1f670a5dd 100644
 --- a/apps/web/src/components/Sidebar.tsx
 +++ b/apps/web/src/components/Sidebar.tsx
-@@ -146,6 +146,9 @@ import {
+@@ -147,6 +147,9 @@ import {
  } from "../sidebarProjectRow";
  import { ConnectedSidebarProjectRow } from "./sidebar/SidebarProjectRow";
  import { useSearchableSetting } from "./settings/settingsSearch";
@@ -1255,7 +1201,7 @@ index f4bc2b78aeb2c6fdd53c3e99d9df62c6ca59b2a8..de24cc7f02a27cbb39961505bf8f8bcb
  import { resolveProjectExpanded, useUiStateStore } from "../uiStateStore";
  import {
    getThreadKeysToDeselectAfterDelete,
-@@ -229,6 +232,8 @@ import {
+@@ -231,6 +234,8 @@ import {
    isInSidebarScope,
    isSidebarNestedLinkClick,
    isTrailingDoubleClick,
@@ -1263,8 +1209,8 @@ index f4bc2b78aeb2c6fdd53c3e99d9df62c6ca59b2a8..de24cc7f02a27cbb39961505bf8f8bcb
 +  resolveScopedNewThreadProjectRef,
    orderItemsByPreferredIds,
    planSidebarGroupMove,
-   threadGroupDestinations,
-@@ -238,8 +243,6 @@ import {
+   planSidebarThreadDrop,
+@@ -239,8 +244,6 @@ import {
    resolveSidebarDropTarget,
    resolveSidebarDropVerb,
    resolveSidebarReorderableThreadKeys,
@@ -1273,7 +1219,7 @@ index f4bc2b78aeb2c6fdd53c3e99d9df62c6ca59b2a8..de24cc7f02a27cbb39961505bf8f8bcb
    shouldNavigateAfterThreadPark,
    sidebarListItemId,
    sidebarThreadKeyAtY,
-@@ -3937,18 +3940,22 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3968,18 +3971,22 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
      projectGroups.length,
    );
    const handleNewThreadClick = (event?: ReactMouseEvent) => {
@@ -1303,7 +1249,7 @@ index f4bc2b78aeb2c6fdd53c3e99d9df62c6ca59b2a8..de24cc7f02a27cbb39961505bf8f8bcb
        if (isMobile) setOpenMobile(false);
        // With no current or open project, such as when every project is archived, pick one.
        void startNewThreadFromContext({
-@@ -3962,7 +3969,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+@@ -3993,7 +4000,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
        return;
      }
      if (isMobile) setOpenMobile(false);
@@ -1321,11 +1267,11 @@ index f4bc2b78aeb2c6fdd53c3e99d9df62c6ca59b2a8..de24cc7f02a27cbb39961505bf8f8bcb
    const newThreadShortcutLabel =
 diff --git a/apps/web/src/components/sidebar/SidebarThreadHeader.browser.test.tsx b/apps/web/src/components/sidebar/SidebarThreadHeader.browser.test.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..f6d55452ddda2dc781bfb4923e32bf8f8a904e56
+index 0000000000000000000000000000000000000000..48b8f76ba617e430c6e6c7eaca587c09b19a49a5
 --- /dev/null
 +++ b/apps/web/src/components/sidebar/SidebarThreadHeader.browser.test.tsx
-@@ -0,0 +1,89 @@
-+import { useRef } from "react";
+@@ -0,0 +1,91 @@
++import { useRef, useState } from "react";
 +import { expect, it } from "vite-plus/test";
 +import { page, userEvent } from "vite-plus/test/browser";
 +
@@ -1333,8 +1279,9 @@ index 0000000000000000000000000000000000000000..f6d55452ddda2dc781bfb4923e32bf8f
 +import { openCommandPalette } from "../../commandPaletteBus";
 +import { useCommandPaletteStore } from "../../commandPaletteStore";
 +import { useUiStateStore } from "../../uiStateStore";
-+import { CommandPalette } from "../CommandPalette";
++import { CommandPalette } from "../CommandPaletteHost";
 +import { SidebarProvider } from "../ui/sidebar";
++import { createSearchHighlight } from "./SidebarSearchResults";
 +import { SidebarThreadHeader } from "./SidebarThreadHeader";
 +
 +function Header({
@@ -1345,6 +1292,7 @@ index 0000000000000000000000000000000000000000..f6d55452ddda2dc781bfb4923e32bf8f
 +  newThreadInCurrentProject?: boolean;
 +}) {
 +  const inputRef = useRef<HTMLInputElement>(null);
++  const [searchHighlight] = useState(createSearchHighlight);
 +  return (
 +    <SidebarProvider>
 +      <SidebarThreadHeader
@@ -1361,8 +1309,8 @@ index 0000000000000000000000000000000000000000..f6d55452ddda2dc781bfb4923e32bf8f
 +        onSearchFocus={() => undefined}
 +        onSearchKeyDown={() => undefined}
 +        isSearching={false}
-+        searchResultCount={0}
-+        activeSearchResultIndex={0}
++        searchResultKeys={[]}
++        searchHighlight={searchHighlight}
 +        onClearSearch={() => undefined}
 +      />
 +      <button type="button">After header</button>
@@ -1415,7 +1363,7 @@ index 0000000000000000000000000000000000000000..f6d55452ddda2dc781bfb4923e32bf8f
 +  },
 +);
 diff --git a/apps/web/src/components/sidebar/SidebarThreadHeader.tsx b/apps/web/src/components/sidebar/SidebarThreadHeader.tsx
-index c12671a0b99fdce3ebe4213f9f8cb9cacf064aa8..880ae6b11f062b225ee2c9ae525759f000a7412a 100644
+index bdabc7891b4c4f12c8369d915b517c489138e02a..68e17090d544c947df03dc2f6a9094c043feed3c 100644
 --- a/apps/web/src/components/sidebar/SidebarThreadHeader.tsx
 +++ b/apps/web/src/components/sidebar/SidebarThreadHeader.tsx
 @@ -1,4 +1,4 @@
@@ -1424,9 +1372,9 @@ index c12671a0b99fdce3ebe4213f9f8cb9cacf064aa8..880ae6b11f062b225ee2c9ae525759f0
  import { FolderPlusIcon, SearchIcon, SquarePenIcon, XIcon } from "lucide-react";
  import {
    type ComponentProps,
-@@ -8,6 +8,13 @@ import {
-   type RefObject,
+@@ -9,6 +9,13 @@ import {
  } from "react";
+ import { useStore } from "zustand";
  
 +import {
 +  newThreadScopedProjectGroups,
@@ -1438,10 +1386,10 @@ index c12671a0b99fdce3ebe4213f9f8cb9cacf064aa8..880ae6b11f062b225ee2c9ae525759f0
  import { cn } from "~/lib/utils";
  import { Button } from "../ui/button";
  import { SidebarInput, SidebarMenuButton } from "../ui/sidebar";
-@@ -60,9 +67,27 @@ export function SidebarThreadHeader({
-   // Shrinking results can remove the active option; never leave aria-activedescendant pointing at it.
-   const activeResultExists =
-     activeSearchResultIndex >= 0 && activeSearchResultIndex < searchResultCount;
+@@ -62,9 +69,27 @@ export function SidebarThreadHeader({
+   onClearSearch,
+ }: SidebarThreadHeaderProps) {
+   const gt = useGT();
 -  const newThreadLabel = newThreadShortcutLabel
 -    ? gt`New thread (${{ shortcut: newThreadShortcutLabel }})`
 -    : gt`New thread`;
@@ -1469,7 +1417,7 @@ index c12671a0b99fdce3ebe4213f9f8cb9cacf064aa8..880ae6b11f062b225ee2c9ae525759f0
  
    return (
      <>
-@@ -116,18 +141,16 @@ export function SidebarThreadHeader({
+@@ -106,18 +131,16 @@ export function SidebarThreadHeader({
            <SidebarHeaderIconButton
              label={gt`New thread`}
              tooltip={
@@ -1494,10 +1442,10 @@ index c12671a0b99fdce3ebe4213f9f8cb9cacf064aa8..880ae6b11f062b225ee2c9ae525759f0
              disabled={newThreadDisabled}
              onClick={onNewThread}
 diff --git a/apps/web/src/hooks/useHandleNewThread.test.ts b/apps/web/src/hooks/useHandleNewThread.test.ts
-index a3e01dacdb9600a1825c3a42d93217569b1d0601..f0e3bd3e16253237c4bfbcdf994a967cb2041edb 100644
+index cb7ea1c04d6b0632f88b0aa9b6b05de7bce8598e..3f1c4cfe7c56e99b0b5b035f3a5cdb22290128e4 100644
 --- a/apps/web/src/hooks/useHandleNewThread.test.ts
 +++ b/apps/web/src/hooks/useHandleNewThread.test.ts
-@@ -13,6 +13,9 @@ const testState = vi.hoisted(() => {
+@@ -14,6 +14,9 @@ const testState = vi.hoisted(() => {
      branch: null as string | null,
      environmentSelection: undefined as "manual" | undefined,
    };
@@ -1507,7 +1455,7 @@ index a3e01dacdb9600a1825c3a42d93217569b1d0601..f0e3bd3e16253237c4bfbcdf994a967c
    let connectedEnvironmentIds = ["environment-primary", "environment-ssh"];
    let targetSettings = {
      defaultThreadEnvMode: "local" as "local" | "worktree" | null,
-@@ -20,15 +23,19 @@ const testState = vi.hoisted(() => {
+@@ -21,15 +24,19 @@ const testState = vi.hoisted(() => {
      defaultModelSelection: null,
      defaultRuntimeMode: "full-access" as RuntimeMode,
    };
@@ -1529,7 +1477,7 @@ index a3e01dacdb9600a1825c3a42d93217569b1d0601..f0e3bd3e16253237c4bfbcdf994a967c
    const router = {
      state: {
        location: { href: "/" },
-@@ -42,6 +49,12 @@ const testState = vi.hoisted(() => {
+@@ -43,6 +50,12 @@ const testState = vi.hoisted(() => {
      }),
    };
    const draftStore = {
@@ -1542,7 +1490,7 @@ index a3e01dacdb9600a1825c3a42d93217569b1d0601..f0e3bd3e16253237c4bfbcdf994a967c
      getComposerDraft: vi.fn((draftId: string) => ({ draftId })),
      getDraftSessionByLogicalProjectKey: vi.fn(() => storedDraft),
      getDraftSession: vi.fn(() =>
-@@ -79,6 +92,24 @@ const testState = vi.hoisted(() => {
+@@ -80,6 +93,24 @@ const testState = vi.hoisted(() => {
      switchMachine() {
        draftSession = { ...draftSession, environmentId: "environment-primary" };
      },
@@ -1567,7 +1515,7 @@ index a3e01dacdb9600a1825c3a42d93217569b1d0601..f0e3bd3e16253237c4bfbcdf994a967c
      draftStore,
      get projectFileRead() {
        return projectFileRead;
-@@ -95,9 +126,17 @@ const testState = vi.hoisted(() => {
+@@ -96,9 +127,17 @@ const testState = vi.hoisted(() => {
      pickModelInDraft() {
        draftHasExplicitModelPick = true;
      },
@@ -1585,7 +1533,7 @@ index a3e01dacdb9600a1825c3a42d93217569b1d0601..f0e3bd3e16253237c4bfbcdf994a967c
      openEmptyDraft(draftId: string, group?: typeof openDraftGroup) {
        openDraftRoute = { kind: "draft", draftId };
        openDraftGroup = group;
-@@ -113,9 +152,11 @@ const testState = vi.hoisted(() => {
+@@ -114,9 +153,11 @@ const testState = vi.hoisted(() => {
        },
      ) {
        storedDraft = nextStoredDraft;
@@ -1597,7 +1545,7 @@ index a3e01dacdb9600a1825c3a42d93217569b1d0601..f0e3bd3e16253237c4bfbcdf994a967c
        draftSession = {
          environmentId: "environment-ssh",
          projectId: "project-remote",
-@@ -124,6 +165,9 @@ const testState = vi.hoisted(() => {
+@@ -125,6 +166,9 @@ const testState = vi.hoisted(() => {
          branch: null,
          environmentSelection: undefined,
        };
@@ -1607,7 +1555,7 @@ index a3e01dacdb9600a1825c3a42d93217569b1d0601..f0e3bd3e16253237c4bfbcdf994a967c
        connectedEnvironmentIds = ["environment-primary", "environment-ssh"];
        targetSettings = {
          defaultThreadEnvMode: workspaceDefaults.envMode,
-@@ -165,7 +209,19 @@ vi.mock("../rpc/atomRegistry", () => ({
+@@ -166,7 +210,19 @@ vi.mock("../rpc/atomRegistry", () => ({
      get: (atom: unknown) =>
        atom === "connected-environment-ids"
          ? testState.connectedEnvironmentIds
@@ -1628,7 +1576,7 @@ index a3e01dacdb9600a1825c3a42d93217569b1d0601..f0e3bd3e16253237c4bfbcdf994a967c
    },
  }));
  
-@@ -214,13 +270,16 @@ vi.mock("react", () => ({
+@@ -215,13 +271,16 @@ vi.mock("react", () => ({
  }));
  vi.mock("../components/Sidebar.logic", () => ({
    orderItemsByPreferredIds: ({ items }: { items: unknown[] }) => items,
@@ -1646,7 +1594,12 @@ index a3e01dacdb9600a1825c3a42d93217569b1d0601..f0e3bd3e16253237c4bfbcdf994a967c
      markPromotedDraftThreadByRef: vi.fn(),
      useComposerDraftStore,
    };
-@@ -239,7 +298,12 @@ vi.mock("../lib/utils", () => ({
+@@ -236,11 +295,17 @@ vi.mock("../lib/t3ProjectFileDefaults", () => ({
+   readT3ProjectFile: () => testState.projectFileRead,
+   peekT3ProjectFile: () => undefined,
+ }));
++vi.mock("../lib/newThreadProject", () => ({ readNewThreadProjectRef: (ref: unknown) => ref }));
+ vi.mock("../lib/utils", () => ({
    newDraftId: () => "draft-delayed",
    newThreadId: () => "thread-delayed",
  }));
@@ -1659,7 +1612,7 @@ index a3e01dacdb9600a1825c3a42d93217569b1d0601..f0e3bd3e16253237c4bfbcdf994a967c
    deriveLogicalProjectKeyFromSettings: () => "remote-project",
    getProjectOrderKey: () => "remote-project",
    selectProjectGroupingSettings: () => ({}),
-@@ -248,11 +312,14 @@ vi.mock("../state/entities", () => {
+@@ -249,11 +314,14 @@ vi.mock("../state/entities", () => {
    const project = {
      id: "project-remote",
      environmentId: "environment-ssh",
@@ -1675,7 +1628,7 @@ index a3e01dacdb9600a1825c3a42d93217569b1d0601..f0e3bd3e16253237c4bfbcdf994a967c
      readProjects: () => [project],
      readThreadShell: () => null,
      readThreadShells: () => [],
-@@ -264,6 +331,7 @@ vi.mock("../state/projects", () => ({ defaultProjectFallbackReadyAtom: () => tru
+@@ -265,6 +333,7 @@ vi.mock("../state/projects", () => ({ defaultProjectFallbackReadyAtom: () => tru
  vi.mock("../state/olderSettledShelf", () => ({ readUnloadedThreadCount: () => 0 }));
  vi.mock("../state/presentation", () => ({
    environmentSummaries: { connectedEnvironmentIdsAtom: "connected-environment-ids" },
@@ -1683,7 +1636,7 @@ index a3e01dacdb9600a1825c3a42d93217569b1d0601..f0e3bd3e16253237c4bfbcdf994a967c
  }));
  vi.mock("../state/server", () => ({
    environmentServerConfigsAtom: {},
-@@ -276,10 +344,32 @@ vi.mock("../uiStateStore", () => ({
+@@ -277,7 +346,28 @@ vi.mock("../uiStateStore", () => ({
    legacyProjectCwdPreferenceKey: () => "remote-project",
    useUiStateStore: () => [],
  }));
@@ -1711,13 +1664,17 @@ index a3e01dacdb9600a1825c3a42d93217569b1d0601..f0e3bd3e16253237c4bfbcdf994a967c
 +  }),
 +}));
  
+ import {
+   addPreparingComposerImages,
+@@ -285,6 +375,7 @@ import {
+ } from "../components/chat/preparingComposerImages";
  import { readPendingWorkspaceDefault } from "../lib/draftWorkspaceDefaults";
  import { resolveDefaultProjectRef, useNewThreadHandler } from "./useHandleNewThread";
 +import { startNewThreadInMember, startNewThreadInSidebarFilter } from "../newThreadActions";
  
  describe.each([
    ["new", null],
-@@ -288,6 +378,7 @@ describe.each([
+@@ -293,6 +384,7 @@ describe.each([
      {
        draftId: "draft-existing",
        environmentId: "environment-ssh",
@@ -1725,7 +1682,7 @@ index a3e01dacdb9600a1825c3a42d93217569b1d0601..f0e3bd3e16253237c4bfbcdf994a967c
        promotedTo: null,
        threadId: "thread-existing",
      },
-@@ -322,9 +413,188 @@ describe.each([
+@@ -327,6 +419,76 @@ describe.each([
        startFromOrigin: false,
      });
    });
@@ -1802,6 +1759,18 @@ index a3e01dacdb9600a1825c3a42d93217569b1d0601..f0e3bd3e16253237c4bfbcdf994a967c
  });
  
  describe("useNewThreadHandler", () => {
+@@ -335,6 +497,7 @@ describe("useNewThreadHandler", () => {
+     testState.reset({
+       draftId,
+       environmentId: "environment-primary",
++      projectId: "project-remote",
+       promotedTo: null,
+       threadId: "thread-image",
+     });
+@@ -355,6 +518,115 @@ describe("useNewThreadHandler", () => {
+     }
+   });
+ 
 +  it.each([
 +    [{ groupCount: 1 }, false, "/draft/draft-delayed"],
 +    [{ groupCount: 0 }, false, "/draft/draft-delayed"],
@@ -1914,7 +1883,7 @@ index a3e01dacdb9600a1825c3a42d93217569b1d0601..f0e3bd3e16253237c4bfbcdf994a967c
    it("seeds the prompt into the empty draft that is already open", async () => {
      testState.reset(null);
      testState.openEmptyDraft("draft-open");
-@@ -340,6 +610,54 @@ describe("useNewThreadHandler", () => {
+@@ -370,6 +642,54 @@ describe("useNewThreadHandler", () => {
        "Read the playbook. ",
      );
    });
@@ -1970,10 +1939,10 @@ index a3e01dacdb9600a1825c3a42d93217569b1d0601..f0e3bd3e16253237c4bfbcdf994a967c
  
  describe("useNewThreadHandler with a thread group", () => {
 diff --git a/apps/web/src/hooks/useHandleNewThread.ts b/apps/web/src/hooks/useHandleNewThread.ts
-index 7ed8f469607773a6ab5a45b3566d0cc6538d7319..eb17bc645a3c39e86bdbb487124f68dbcc0f77f7 100644
+index 47717dff7eb9a89547e74b11ded01ca36481f3a0..f80aa156ea93d7c62a9048ef6e6172919c3cab96 100644
 --- a/apps/web/src/hooks/useHandleNewThread.ts
 +++ b/apps/web/src/hooks/useHandleNewThread.ts
-@@ -14,7 +14,7 @@ import { type AnyRouter, useRouter } from "@tanstack/react-router";
+@@ -12,7 +12,7 @@ import { type AnyRouter, useRouter } from "@tanstack/react-router";
  import {
    composerDraftHasUserContent,
    markPromotedDraftThreadByRef,
@@ -1982,7 +1951,7 @@ index 7ed8f469607773a6ab5a45b3566d0cc6538d7319..eb17bc645a3c39e86bdbb487124f68db
    type DraftThreadEnvMode,
    type DraftThreadState,
    useComposerDraftStore,
-@@ -113,6 +113,7 @@ export function createNewThreadHandler(router: AnyRouter) {
+@@ -112,6 +112,7 @@ export function createNewThreadHandler(router: AnyRouter) {
        envMode?: DraftThreadEnvMode;
        startFromOrigin?: boolean;
        replace?: boolean;
@@ -1990,7 +1959,7 @@ index 7ed8f469607773a6ab5a45b3566d0cc6538d7319..eb17bc645a3c39e86bdbb487124f68db
        /** Composer text for the draft, set before it shows. A draft with user text keeps it. */
        prompt?: string;
        /**
-@@ -272,12 +273,36 @@ export function createNewThreadHandler(router: AnyRouter) {
+@@ -273,12 +274,36 @@ export function createNewThreadHandler(router: AnyRouter) {
      const logicalProjectKey = project
        ? deriveLogicalProjectKeyFromSettings(project, projectGroupingSettings)
        : scopedProjectKey(projectRef);
@@ -2028,7 +1997,7 @@ index 7ed8f469607773a6ab5a45b3566d0cc6538d7319..eb17bc645a3c39e86bdbb487124f68db
      const storedDraftThreadRef = storedDraftThread
        ? scopeThreadRef(storedDraftThread.environmentId, storedDraftThread.threadId)
        : null;
-@@ -349,6 +374,7 @@ export function createNewThreadHandler(router: AnyRouter) {
+@@ -350,6 +375,7 @@ export function createNewThreadHandler(router: AnyRouter) {
            projectRef,
            emptyStoredDraftThread.draftId,
            {
@@ -2036,7 +2005,7 @@ index 7ed8f469607773a6ab5a45b3566d0cc6538d7319..eb17bc645a3c39e86bdbb487124f68db
              threadId: emptyStoredDraftThread.threadId,
              ...workspaceContext,
              ...(!isDraftAlreadyOpen ? { runtimeMode: defaultRuntimeMode } : {}),
-@@ -385,6 +411,9 @@ export function createNewThreadHandler(router: AnyRouter) {
+@@ -386,6 +412,9 @@ export function createNewThreadHandler(router: AnyRouter) {
        latestActiveDraftThread.logicalProjectKey === logicalProjectKey &&
        // An open group draft stays that group's draft; an ordinary draft does not become one.
        latestActiveDraftThread.group?.id === group?.id &&
@@ -2046,7 +2015,7 @@ index 7ed8f469607773a6ab5a45b3566d0cc6538d7319..eb17bc645a3c39e86bdbb487124f68db
        latestActiveDraftThread.promotedTo == null &&
        !hasContent(currentRouteTarget.draftId)
      ) {
-@@ -397,6 +426,7 @@ export function createNewThreadHandler(router: AnyRouter) {
+@@ -398,6 +427,7 @@ export function createNewThreadHandler(router: AnyRouter) {
          setDraftThreadContext(currentRouteTarget.draftId, pickExplicitWorkspaceOptions(options));
        }
        setLogicalProjectDraftThreadId(logicalProjectKey, projectRef, currentRouteTarget.draftId, {
@@ -2054,7 +2023,7 @@ index 7ed8f469607773a6ab5a45b3566d0cc6538d7319..eb17bc645a3c39e86bdbb487124f68db
          threadId: latestActiveDraftThread.threadId,
          createdAt: latestActiveDraftThread.createdAt,
          runtimeMode: latestActiveDraftThread.runtimeMode,
-@@ -417,6 +447,7 @@ export function createNewThreadHandler(router: AnyRouter) {
+@@ -418,6 +448,7 @@ export function createNewThreadHandler(router: AnyRouter) {
        const defaultEnvMode = options?.envMode === undefined ? resolveDefaultEnvMode() : null;
        const initialEnvMode = options?.envMode ?? defaultEnvMode?.envMode ?? "local";
        setLogicalProjectDraftThreadId(logicalProjectKey, projectRef, draftId, {
@@ -2063,11 +2032,11 @@ index 7ed8f469607773a6ab5a45b3566d0cc6538d7319..eb17bc645a3c39e86bdbb487124f68db
          createdAt,
          branch: options?.branch ?? null,
 diff --git a/apps/web/src/i18n/translations/de.json b/apps/web/src/i18n/translations/de.json
-index 8ef010464076213d41ad2e024eea3966f66e5a85..4e53a50c12482e0bf0b4979da5e641099081b1cb 100644
+index 74e0e2ad56ac73c56e7c953e6c8541c86ef5423d..9ad0124472146edc1fdd60515ec9c0bd38c995d9 100644
 --- a/apps/web/src/i18n/translations/de.json
 +++ b/apps/web/src/i18n/translations/de.json
-@@ -6132,6 +6132,8 @@
-   "b493dfbf4be54572": "Datei kann nicht angezeigt werden",
+@@ -2666,6 +2666,8 @@
+   "b703a07bf0c84227": "Datei kopieren",
    "1526b2291263031f": "Link kann nicht geöffnet werden.",
    "0e9bcadb0926d4dd": "Systemeinstellungen können nicht geöffnet werden.",
 +  "868ae64de04a02d0": "Unknown machine",
@@ -2075,7 +2044,7 @@ index 8ef010464076213d41ad2e024eea3966f66e5a85..4e53a50c12482e0bf0b4979da5e64109
    "1fa5fc7da32a345d": "Open VSX hat fehlerhafte Design-Details zurückgegeben.",
    "c2e3c3c3b63ea680": "Open VSX hat zu lange für eine Antwort gebraucht.",
    "027f403ccd41459f": "Die Open-VSX-Suche ist gerade nicht verfügbar.",
-@@ -6817,6 +6819,15 @@
+@@ -3168,6 +3170,15 @@
    "a20baba0c6f9c47f": "Umgebung verbinden",
    "5480cdeb9795f7a1": "Keine verbundene Umgebung kann ein Projekt hinzufügen",
    "abd95723403df0ca": ["Neuer Thread in ", ["project"]],
@@ -2091,7 +2060,7 @@ index 8ef010464076213d41ad2e024eea3966f66e5a85..4e53a50c12482e0bf0b4979da5e64109
    "7ad1ff3a368cfe88": "Neuer Thread in...",
    "571ffaa4bc0b1432": "Neuer Thread ohne Projekt",
    "9a9813c9ac981d18": "Ein Issue einordnen",
-@@ -6869,6 +6880,7 @@
+@@ -3221,6 +3232,7 @@
    "ad9786acbc987855": "Privates Repository erstellen",
    "6e384a750c45e36f": ["Privates Repository auf ", ["host"], " erstellen"],
    "8fba2e6a4e322633": ["Dein ", ["host"], "-Konto"],
@@ -2099,7 +2068,7 @@ index 8ef010464076213d41ad2e024eea3966f66e5a85..4e53a50c12482e0bf0b4979da5e64109
    "e7bd97e7e42f893c": "Arbeitsordner auswählen",
    "39db243430e8a76e": "Ordner verwenden",
    "afeb64b247fd2852": "Erstellen & klonen",
-@@ -6939,6 +6951,7 @@
+@@ -3280,6 +3292,7 @@
    "e092f36585c645c5": "Gib eine Portnummer ein, um sie weiterzuleiten",
    "68759d0de0b46dcf": "Port weiterleiten",
    "8fc2e7e1744aa5e2": "Weitergeleitete Ports",
@@ -2107,7 +2076,7 @@ index 8ef010464076213d41ad2e024eea3966f66e5a85..4e53a50c12482e0bf0b4979da5e64109
    "f844c41fac2d339c": "Aktuell",
    "69154433587763c0": "Keine passenden Aktionen.",
    "90c3a382ecefa0ce": "Keine passenden Befehle, Projekte oder Threads.",
-@@ -21819,6 +21832,8 @@
+@@ -12180,6 +12193,8 @@
    "fff4e0dabbb7668d": "Neuer Thread in Gruppe",
    "3054a3b9fe618eeb": ["In Gruppe ", ["name"]],
    "689aaab6a2ebc383": ["Neuer Thread (", ["shortcut"], ")"],
@@ -2117,11 +2086,11 @@ index 8ef010464076213d41ad2e024eea3966f66e5a85..4e53a50c12482e0bf0b4979da5e64109
    "864ca44018ff0359": "Suchverlauf löschen",
    "fb3e47fd490abb12": "Thread-Suche leeren",
 diff --git a/apps/web/src/i18n/translations/en.json b/apps/web/src/i18n/translations/en.json
-index ca6a97984e560612d8fda058ecb28e572173d8ad..5e280917e4174051839e2e43a37e4fe11c8a8a29 100644
+index 66fa5b8f479bbea4e47c06f827cfa684a82e2c47..e9799b7713441b5447c7a5863c4ac5df8785c799 100644
 --- a/apps/web/src/i18n/translations/en.json
 +++ b/apps/web/src/i18n/translations/en.json
-@@ -5961,6 +5961,8 @@
-   "b493dfbf4be54572": "Unable to reveal file",
+@@ -2070,6 +2070,8 @@
+   "b703a07bf0c84227": "Copy file",
    "1526b2291263031f": "Unable to open link.",
    "0e9bcadb0926d4dd": "Unable to open System Settings.",
 +  "868ae64de04a02d0": "Unknown machine",
@@ -2129,7 +2098,7 @@ index ca6a97984e560612d8fda058ecb28e572173d8ad..5e280917e4174051839e2e43a37e4fe1
    "1fa5fc7da32a345d": "Open VSX returned malformed theme details.",
    "c2e3c3c3b63ea680": "Open VSX took too long to respond.",
    "027f403ccd41459f": "Open VSX search is unavailable right now.",
-@@ -6614,6 +6616,15 @@
+@@ -2572,6 +2574,15 @@
    "a20baba0c6f9c47f": "Connect an environment",
    "5480cdeb9795f7a1": "No connected environment can add a project",
    "abd95723403df0ca": ["New thread in ", ["project"]],
@@ -2145,7 +2114,7 @@ index ca6a97984e560612d8fda058ecb28e572173d8ad..5e280917e4174051839e2e43a37e4fe1
    "7ad1ff3a368cfe88": "New thread in...",
    "571ffaa4bc0b1432": "New thread without a project",
    "9a9813c9ac981d18": "Triage an issue",
-@@ -6666,6 +6677,7 @@
+@@ -2625,6 +2636,7 @@
    "ad9786acbc987855": "Create private repository",
    "6e384a750c45e36f": ["Create private repository on ", ["host"]],
    "8fba2e6a4e322633": ["Your ", ["host"], " account"],
@@ -2153,7 +2122,7 @@ index ca6a97984e560612d8fda058ecb28e572173d8ad..5e280917e4174051839e2e43a37e4fe1
    "e7bd97e7e42f893c": "Choose a workspace folder",
    "39db243430e8a76e": "Use folder",
    "afeb64b247fd2852": "Create & Clone",
-@@ -6736,6 +6748,7 @@
+@@ -2684,6 +2696,7 @@
    "e092f36585c645c5": "Type a port number to forward it",
    "68759d0de0b46dcf": "Forward a port",
    "8fc2e7e1744aa5e2": "Forwarded ports",
@@ -2161,7 +2130,7 @@ index ca6a97984e560612d8fda058ecb28e572173d8ad..5e280917e4174051839e2e43a37e4fe1
    "f844c41fac2d339c": "Current",
    "69154433587763c0": "No matching actions.",
    "90c3a382ecefa0ce": "No matching commands, projects, or threads.",
-@@ -21473,6 +21486,8 @@
+@@ -11396,6 +11409,8 @@
    "fff4e0dabbb7668d": "New thread in group",
    "3054a3b9fe618eeb": ["In group ", ["name"]],
    "689aaab6a2ebc383": ["New thread (", ["shortcut"], ")"],
@@ -2171,11 +2140,11 @@ index ca6a97984e560612d8fda058ecb28e572173d8ad..5e280917e4174051839e2e43a37e4fe1
    "864ca44018ff0359": "Clear search history",
    "fb3e47fd490abb12": "Clear thread search",
 diff --git a/apps/web/src/i18n/translations/es.json b/apps/web/src/i18n/translations/es.json
-index ca583968c06147cbf38ffcfc678be7bd165f9e36..1a91da268c38e7d812b2d77592c102ee535ff18c 100644
+index 7b88005e16ce98c5a3ed8d79cf760e4033ac0228..d60b69677d6cf0e202b417ca843ebb2e2049cb2f 100644
 --- a/apps/web/src/i18n/translations/es.json
 +++ b/apps/web/src/i18n/translations/es.json
-@@ -6077,6 +6077,8 @@
-   "b493dfbf4be54572": "No se puede mostrar el archivo",
+@@ -2552,6 +2552,8 @@
+   "b703a07bf0c84227": "Copiar archivo",
    "1526b2291263031f": "No se puede abrir el enlace.",
    "0e9bcadb0926d4dd": "No se puede abrir Ajustes del Sistema.",
 +  "868ae64de04a02d0": "Unknown machine",
@@ -2183,7 +2152,7 @@ index ca583968c06147cbf38ffcfc678be7bd165f9e36..1a91da268c38e7d812b2d77592c102ee
    "1fa5fc7da32a345d": "Open VSX devolvió detalles del tema con formato incorrecto.",
    "c2e3c3c3b63ea680": "Open VSX tardó demasiado en responder.",
    "027f403ccd41459f": "La búsqueda de Open VSX no está disponible ahora mismo.",
-@@ -6743,6 +6745,15 @@
+@@ -3054,6 +3056,15 @@
    "a20baba0c6f9c47f": "Conectar un entorno",
    "5480cdeb9795f7a1": "Ningún entorno conectado puede añadir un proyecto",
    "abd95723403df0ca": ["Nuevo hilo en ", ["project"]],
@@ -2199,7 +2168,7 @@ index ca583968c06147cbf38ffcfc678be7bd165f9e36..1a91da268c38e7d812b2d77592c102ee
    "7ad1ff3a368cfe88": "Nuevo hilo en...",
    "571ffaa4bc0b1432": "Nuevo hilo sin proyecto",
    "9a9813c9ac981d18": "Analizar un problema",
-@@ -6795,6 +6806,7 @@
+@@ -3107,6 +3118,7 @@
    "ad9786acbc987855": "Crear repositorio privado",
    "6e384a750c45e36f": ["Crear repositorio privado en ", ["host"]],
    "8fba2e6a4e322633": ["Tu cuenta de ", ["host"]],
@@ -2207,7 +2176,7 @@ index ca583968c06147cbf38ffcfc678be7bd165f9e36..1a91da268c38e7d812b2d77592c102ee
    "e7bd97e7e42f893c": "Elegir una carpeta de trabajo",
    "39db243430e8a76e": "Usar esta carpeta",
    "afeb64b247fd2852": "Crear y clonar",
-@@ -6865,6 +6877,7 @@
+@@ -3166,6 +3178,7 @@
    "e092f36585c645c5": "Escribe un número de puerto para reenviarlo",
    "68759d0de0b46dcf": "Reenviar un puerto",
    "8fc2e7e1744aa5e2": "Puertos reenviados",
@@ -2215,7 +2184,7 @@ index ca583968c06147cbf38ffcfc678be7bd165f9e36..1a91da268c38e7d812b2d77592c102ee
    "f844c41fac2d339c": "Actual",
    "69154433587763c0": "No hay acciones que coincidan.",
    "90c3a382ecefa0ce": "No hay comandos, proyectos ni hilos que coincidan.",
-@@ -21737,6 +21750,8 @@
+@@ -11926,6 +11939,8 @@
    "fff4e0dabbb7668d": "Nuevo hilo en el grupo",
    "3054a3b9fe618eeb": ["En el grupo ", ["name"]],
    "689aaab6a2ebc383": ["Nuevo hilo (", ["shortcut"], ")"],
@@ -2225,11 +2194,11 @@ index ca583968c06147cbf38ffcfc678be7bd165f9e36..1a91da268c38e7d812b2d77592c102ee
    "864ca44018ff0359": "Borrar historial de búsqueda",
    "fb3e47fd490abb12": "Borrar búsqueda de hilos",
 diff --git a/apps/web/src/i18n/translations/fr.json b/apps/web/src/i18n/translations/fr.json
-index 0bd34222f79e9463d06eda49ad93511684526fd3..e51a04c81da8be7324846cb2c00671ea75b283ea 100644
+index 2e07508c53f05ddd398a625b57c4a65347923b65..af7a0172103a1601dae1d92ccae26de3895d2d6f 100644
 --- a/apps/web/src/i18n/translations/fr.json
 +++ b/apps/web/src/i18n/translations/fr.json
-@@ -6104,6 +6104,8 @@
-   "b493dfbf4be54572": "Impossible d’afficher le fichier",
+@@ -2578,6 +2578,8 @@
+   "b703a07bf0c84227": "Copier le fichier",
    "1526b2291263031f": "Impossible d’ouvrir le lien.",
    "0e9bcadb0926d4dd": "Impossible d’ouvrir les Réglages Système.",
 +  "868ae64de04a02d0": "Unknown machine",
@@ -2237,7 +2206,7 @@ index 0bd34222f79e9463d06eda49ad93511684526fd3..e51a04c81da8be7324846cb2c00671ea
    "1fa5fc7da32a345d": "Open VSX a renvoyé des détails de thème mal formés.",
    "c2e3c3c3b63ea680": "Open VSX a mis trop de temps à répondre.",
    "027f403ccd41459f": "La recherche Open VSX est indisponible pour le moment.",
-@@ -6791,6 +6793,15 @@
+@@ -3080,6 +3082,15 @@
    "a20baba0c6f9c47f": "Connecter un environnement",
    "5480cdeb9795f7a1": "Aucun environnement connecté ne peut ajouter de projet",
    "abd95723403df0ca": ["Nouveau fil dans ", ["project"]],
@@ -2253,7 +2222,7 @@ index 0bd34222f79e9463d06eda49ad93511684526fd3..e51a04c81da8be7324846cb2c00671ea
    "7ad1ff3a368cfe88": "Nouveau fil dans...",
    "571ffaa4bc0b1432": "Nouveau fil sans projet",
    "9a9813c9ac981d18": "Trier un ticket",
-@@ -6843,6 +6854,7 @@
+@@ -3133,6 +3144,7 @@
    "ad9786acbc987855": "Créer un dépôt privé",
    "6e384a750c45e36f": ["Créer un dépôt privé sur ", ["host"]],
    "8fba2e6a4e322633": ["Votre compte ", ["host"]],
@@ -2261,7 +2230,7 @@ index 0bd34222f79e9463d06eda49ad93511684526fd3..e51a04c81da8be7324846cb2c00671ea
    "e7bd97e7e42f893c": "Choisir un dossier de travail",
    "39db243430e8a76e": "Utiliser ce dossier",
    "afeb64b247fd2852": "Créer et cloner",
-@@ -6913,6 +6925,7 @@
+@@ -3192,6 +3204,7 @@
    "e092f36585c645c5": "Saisis un numéro de port pour le rediriger",
    "68759d0de0b46dcf": "Rediriger un port",
    "8fc2e7e1744aa5e2": "Ports redirigés",
@@ -2269,7 +2238,7 @@ index 0bd34222f79e9463d06eda49ad93511684526fd3..e51a04c81da8be7324846cb2c00671ea
    "f844c41fac2d339c": "Actuel",
    "69154433587763c0": "Aucune action correspondante.",
    "90c3a382ecefa0ce": "Aucune commande, aucun projet ni aucun fil correspondant.",
-@@ -21854,6 +21867,8 @@
+@@ -11989,6 +12002,8 @@
    "fff4e0dabbb7668d": "Nouveau fil dans le groupe",
    "3054a3b9fe618eeb": ["Dans le groupe ", ["name"]],
    "689aaab6a2ebc383": ["Nouveau fil (", ["shortcut"], ")"],
@@ -2279,11 +2248,11 @@ index 0bd34222f79e9463d06eda49ad93511684526fd3..e51a04c81da8be7324846cb2c00671ea
    "864ca44018ff0359": "Effacer l'historique de recherche",
    "fb3e47fd490abb12": "Effacer la recherche de fils",
 diff --git a/apps/web/src/i18n/translations/ja.json b/apps/web/src/i18n/translations/ja.json
-index 6dc0ee9c5ba577df170556a85df003874e7cdde3..91f380be3fba06f3a0a4ce2927f689e84b3e6059 100644
+index 9be8ff397c4ce4e7a113dbeb23d9e307f5e12819..6ae399e6b636a9c84b47576052bbc81c1e0d65aa 100644
 --- a/apps/web/src/i18n/translations/ja.json
 +++ b/apps/web/src/i18n/translations/ja.json
-@@ -5744,6 +5744,8 @@
-   "b493dfbf4be54572": "ファイルを表示できません",
+@@ -2592,6 +2592,8 @@
+   "b703a07bf0c84227": "ファイルをコピー",
    "1526b2291263031f": "リンクを開けません。",
    "0e9bcadb0926d4dd": "システム設定を開けません。",
 +  "868ae64de04a02d0": "Unknown machine",
@@ -2291,7 +2260,7 @@ index 6dc0ee9c5ba577df170556a85df003874e7cdde3..91f380be3fba06f3a0a4ce2927f689e8
    "1fa5fc7da32a345d": "Open VSX から不正な形式のテーマ詳細が返されました。",
    "c2e3c3c3b63ea680": "Open VSX の応答に時間がかかりすぎました。",
    "027f403ccd41459f": "現在 Open VSX の検索は利用できません。",
-@@ -6394,6 +6396,15 @@
+@@ -3094,6 +3096,15 @@
    "a20baba0c6f9c47f": "環境を接続",
    "5480cdeb9795f7a1": "プロジェクトを追加できる接続済みの環境がありません",
    "abd95723403df0ca": [["project"], " で新しいスレッド"],
@@ -2307,7 +2276,7 @@ index 6dc0ee9c5ba577df170556a85df003874e7cdde3..91f380be3fba06f3a0a4ce2927f689e8
    "7ad1ff3a368cfe88": "新しいスレッドの作成先...",
    "571ffaa4bc0b1432": "プロジェクトなしで新しいスレッド",
    "9a9813c9ac981d18": "問題をトリアージ",
-@@ -6446,6 +6457,7 @@
+@@ -3147,6 +3158,7 @@
    "ad9786acbc987855": "プライベートリポジトリを作成",
    "6e384a750c45e36f": [["host"], " にプライベートリポジトリを作成"],
    "8fba2e6a4e322633": ["あなたの ", ["host"], " アカウント"],
@@ -2315,7 +2284,7 @@ index 6dc0ee9c5ba577df170556a85df003874e7cdde3..91f380be3fba06f3a0a4ce2927f689e8
    "e7bd97e7e42f893c": "作業フォルダーを選択",
    "39db243430e8a76e": "このフォルダーを使用",
    "afeb64b247fd2852": "作成してクローン",
-@@ -6515,6 +6527,7 @@
+@@ -3206,6 +3218,7 @@
    "e092f36585c645c5": "転送するポート番号を入力",
    "68759d0de0b46dcf": "ポートを転送",
    "8fc2e7e1744aa5e2": "転送中のポート",
@@ -2323,7 +2292,7 @@ index 6dc0ee9c5ba577df170556a85df003874e7cdde3..91f380be3fba06f3a0a4ce2927f689e8
    "f844c41fac2d339c": "現在",
    "69154433587763c0": "一致するアクションはありません。",
    "90c3a382ecefa0ce": "一致するコマンド、プロジェクト、スレッドはありません。",
-@@ -20820,6 +20833,8 @@
+@@ -12006,6 +12019,8 @@
    "fff4e0dabbb7668d": "グループに新しいスレッド",
    "3054a3b9fe618eeb": ["グループ「", ["name"], "」内"],
    "689aaab6a2ebc383": ["新しいスレッド (", ["shortcut"], ")"],
@@ -2333,11 +2302,11 @@ index 6dc0ee9c5ba577df170556a85df003874e7cdde3..91f380be3fba06f3a0a4ce2927f689e8
    "864ca44018ff0359": "検索履歴を消去",
    "fb3e47fd490abb12": "スレッドの検索をクリア",
 diff --git a/apps/web/src/i18n/translations/ko.json b/apps/web/src/i18n/translations/ko.json
-index 0b4b9425a4d25bae956222c788604ddbbf2e3049..1e83fa9d538ebf9d6546d22af93e6fa0c8b823d2 100644
+index e4c12e63db61c415fe2ae8cc237a908c1f5410a0..a200bc2c38e6b3062b0ac6592083f9ead1ea62f3 100644
 --- a/apps/web/src/i18n/translations/ko.json
 +++ b/apps/web/src/i18n/translations/ko.json
-@@ -5637,6 +5637,8 @@
-   "b493dfbf4be54572": "파일 위치를 표시할 수 없습니다",
+@@ -1900,6 +1900,8 @@
+   "b703a07bf0c84227": "파일 복사",
    "1526b2291263031f": "링크를 열 수 없습니다.",
    "0e9bcadb0926d4dd": "시스템 설정을 열 수 없습니다.",
 +  "868ae64de04a02d0": "Unknown machine",
@@ -2345,7 +2314,7 @@ index 0b4b9425a4d25bae956222c788604ddbbf2e3049..1e83fa9d538ebf9d6546d22af93e6fa0
    "1fa5fc7da32a345d": "Open VSX에서 잘못된 형식의 테마 정보를 반환했습니다.",
    "c2e3c3c3b63ea680": "Open VSX의 응답이 너무 오래 걸렸습니다.",
    "027f403ccd41459f": "지금은 Open VSX 검색을 사용할 수 없습니다.",
-@@ -6284,6 +6286,15 @@
+@@ -2402,6 +2404,15 @@
    "a20baba0c6f9c47f": "환경 연결",
    "5480cdeb9795f7a1": "프로젝트를 추가할 수 있는 연결된 환경이 없습니다",
    "abd95723403df0ca": [["project"], "에서 새 스레드"],
@@ -2361,7 +2330,7 @@ index 0b4b9425a4d25bae956222c788604ddbbf2e3049..1e83fa9d538ebf9d6546d22af93e6fa0
    "7ad1ff3a368cfe88": "다음에서 새 스레드...",
    "571ffaa4bc0b1432": "프로젝트 없이 새 스레드",
    "9a9813c9ac981d18": "이슈 분류",
-@@ -6336,6 +6347,7 @@
+@@ -2455,6 +2466,7 @@
    "ad9786acbc987855": "비공개 저장소 만들기",
    "6e384a750c45e36f": [["host"], "에 비공개 저장소 만들기"],
    "8fba2e6a4e322633": ["내 ", ["host"], " 계정"],
@@ -2369,7 +2338,7 @@ index 0b4b9425a4d25bae956222c788604ddbbf2e3049..1e83fa9d538ebf9d6546d22af93e6fa0
    "e7bd97e7e42f893c": "작업 폴더 선택",
    "39db243430e8a76e": "폴더 사용",
    "afeb64b247fd2852": "만들고 복제",
-@@ -6407,6 +6419,7 @@
+@@ -2514,6 +2526,7 @@
    "e092f36585c645c5": "포워딩할 포트 번호를 입력하세요",
    "68759d0de0b46dcf": "포트 포워딩",
    "8fc2e7e1744aa5e2": "포워딩된 포트",
@@ -2377,7 +2346,7 @@ index 0b4b9425a4d25bae956222c788604ddbbf2e3049..1e83fa9d538ebf9d6546d22af93e6fa0
    "f844c41fac2d339c": "현재",
    "69154433587763c0": "일치하는 작업이 없습니다.",
    "90c3a382ecefa0ce": "일치하는 명령, 프로젝트, 스레드가 없습니다.",
-@@ -20668,6 +20681,8 @@
+@@ -11170,6 +11183,8 @@
    "fff4e0dabbb7668d": "그룹에 새 스레드",
    "3054a3b9fe618eeb": ["그룹 ", ["name"]],
    "689aaab6a2ebc383": ["새 스레드(", ["shortcut"], ")"],
@@ -2387,11 +2356,11 @@ index 0b4b9425a4d25bae956222c788604ddbbf2e3049..1e83fa9d538ebf9d6546d22af93e6fa0
    "864ca44018ff0359": "검색 기록 지우기",
    "fb3e47fd490abb12": "스레드 검색어 지우기",
 diff --git a/apps/web/src/i18n/translations/pl.json b/apps/web/src/i18n/translations/pl.json
-index 2597d4049913246d4fc0cb8383992246adfeb3e3..2d4d0e89abfc125ae5cdfc769774e7ac34c909c5 100644
+index 08c07ddd0cca1caa59e5cc96757cfb6fdfe2f807..7a2fc982922f204cd4ed45426f1d865d6cf0bfc6 100644
 --- a/apps/web/src/i18n/translations/pl.json
 +++ b/apps/web/src/i18n/translations/pl.json
-@@ -6793,6 +6793,8 @@
-   "b493dfbf4be54572": "Nie można pokazać pliku",
+@@ -2982,6 +2982,8 @@
+   "b703a07bf0c84227": "Skopiuj plik",
    "1526b2291263031f": "Nie można otworzyć linku.",
    "0e9bcadb0926d4dd": "Nie można otworzyć ustawień systemowych.",
 +  "868ae64de04a02d0": "Unknown machine",
@@ -2399,7 +2368,7 @@ index 2597d4049913246d4fc0cb8383992246adfeb3e3..2d4d0e89abfc125ae5cdfc769774e7ac
    "1fa5fc7da32a345d": "Open VSX zwróciło nieprawidłowe szczegóły motywu.",
    "c2e3c3c3b63ea680": "Open VSX zbyt długo nie odpowiadało.",
    "027f403ccd41459f": "Wyszukiwanie Open VSX jest teraz niedostępne.",
-@@ -7480,6 +7482,15 @@
+@@ -3509,6 +3511,15 @@
    "a20baba0c6f9c47f": "Połącz środowisko",
    "5480cdeb9795f7a1": "Żadne połączone środowisko nie może dodać projektu",
    "abd95723403df0ca": ["Nowy wątek w ", ["project"]],
@@ -2415,7 +2384,7 @@ index 2597d4049913246d4fc0cb8383992246adfeb3e3..2d4d0e89abfc125ae5cdfc769774e7ac
    "7ad1ff3a368cfe88": "Nowy wątek w...",
    "571ffaa4bc0b1432": "Nowy wątek bez projektu",
    "9a9813c9ac981d18": "Klasyfikuj zgłoszenie",
-@@ -7532,6 +7543,7 @@
+@@ -3562,6 +3573,7 @@
    "ad9786acbc987855": "Utwórz prywatne repozytorium",
    "6e384a750c45e36f": ["Utwórz prywatne repozytorium na ", ["host"]],
    "8fba2e6a4e322633": ["Twoje konto ", ["host"]],
@@ -2423,7 +2392,7 @@ index 2597d4049913246d4fc0cb8383992246adfeb3e3..2d4d0e89abfc125ae5cdfc769774e7ac
    "e7bd97e7e42f893c": "Wybierz folder roboczy",
    "39db243430e8a76e": "Użyj folderu",
    "afeb64b247fd2852": "Utwórz i sklonuj",
-@@ -7606,6 +7618,7 @@
+@@ -3621,6 +3633,7 @@
    "e092f36585c645c5": "Wpisz numer portu, aby go przekierować",
    "68759d0de0b46dcf": "Przekieruj port",
    "8fc2e7e1744aa5e2": "Przekierowane porty",
@@ -2431,7 +2400,7 @@ index 2597d4049913246d4fc0cb8383992246adfeb3e3..2d4d0e89abfc125ae5cdfc769774e7ac
    "f844c41fac2d339c": "Bieżący",
    "69154433587763c0": "Brak pasujących akcji.",
    "90c3a382ecefa0ce": "Brak pasujących poleceń, projektów ani wątków.",
-@@ -23352,6 +23365,8 @@
+@@ -12620,6 +12633,8 @@
    "fff4e0dabbb7668d": "Nowy wątek w grupie",
    "3054a3b9fe618eeb": ["W grupie ", ["name"]],
    "689aaab6a2ebc383": ["Nowy wątek (", ["shortcut"], ")"],
@@ -2441,11 +2410,11 @@ index 2597d4049913246d4fc0cb8383992246adfeb3e3..2d4d0e89abfc125ae5cdfc769774e7ac
    "864ca44018ff0359": "Wyczyść historię wyszukiwania",
    "fb3e47fd490abb12": "Wyczyść wyszukiwanie wątków",
 diff --git a/apps/web/src/i18n/translations/pt-BR.json b/apps/web/src/i18n/translations/pt-BR.json
-index a2c87bbbd17007b7067add85261f43c8360071cc..d20ae316cb8e19cbf5b388f6d0e19ecfbb0129c5 100644
+index 1a350b537e80b195514e5db95a6cb238d60ad0a6..64753c95b0b7ed7f50cbdbef697c75a2b0581b8c 100644
 --- a/apps/web/src/i18n/translations/pt-BR.json
 +++ b/apps/web/src/i18n/translations/pt-BR.json
-@@ -6077,6 +6077,8 @@
-   "b493dfbf4be54572": "Não foi possível mostrar o arquivo",
+@@ -2516,6 +2516,8 @@
+   "b703a07bf0c84227": "Copiar arquivo",
    "1526b2291263031f": "Não foi possível abrir o link.",
    "0e9bcadb0926d4dd": "Não foi possível abrir as Configurações do Sistema.",
 +  "868ae64de04a02d0": "Unknown machine",
@@ -2453,7 +2422,7 @@ index a2c87bbbd17007b7067add85261f43c8360071cc..d20ae316cb8e19cbf5b388f6d0e19ecf
    "1fa5fc7da32a345d": "O Open VSX retornou detalhes de tema malformados.",
    "c2e3c3c3b63ea680": "O Open VSX demorou demais para responder.",
    "027f403ccd41459f": "A pesquisa do Open VSX não está disponível no momento.",
-@@ -6750,6 +6752,15 @@
+@@ -3018,6 +3020,15 @@
    "a20baba0c6f9c47f": "Conectar um ambiente",
    "5480cdeb9795f7a1": "Nenhum ambiente conectado pode adicionar um projeto",
    "abd95723403df0ca": ["Nova thread em ", ["project"]],
@@ -2469,7 +2438,7 @@ index a2c87bbbd17007b7067add85261f43c8360071cc..d20ae316cb8e19cbf5b388f6d0e19ecf
    "7ad1ff3a368cfe88": "Nova thread em...",
    "571ffaa4bc0b1432": "Nova thread sem projeto",
    "9a9813c9ac981d18": "Fazer a triagem de um problema",
-@@ -6802,6 +6813,7 @@
+@@ -3071,6 +3082,7 @@
    "ad9786acbc987855": "Criar repositório privado",
    "6e384a750c45e36f": ["Criar repositório privado no ", ["host"]],
    "8fba2e6a4e322633": ["Sua conta do ", ["host"]],
@@ -2477,7 +2446,7 @@ index a2c87bbbd17007b7067add85261f43c8360071cc..d20ae316cb8e19cbf5b388f6d0e19ecf
    "e7bd97e7e42f893c": "Escolher uma pasta de trabalho",
    "39db243430e8a76e": "Usar pasta",
    "afeb64b247fd2852": "Criar e clonar",
-@@ -6872,6 +6884,7 @@
+@@ -3130,6 +3142,7 @@
    "e092f36585c645c5": "Digite um número de porta para encaminhá-la",
    "68759d0de0b46dcf": "Encaminhar uma porta",
    "8fc2e7e1744aa5e2": "Portas encaminhadas",
@@ -2485,7 +2454,7 @@ index a2c87bbbd17007b7067add85261f43c8360071cc..d20ae316cb8e19cbf5b388f6d0e19ecf
    "f844c41fac2d339c": "Atual",
    "69154433587763c0": "Nenhuma ação correspondente.",
    "90c3a382ecefa0ce": "Nenhum comando, projeto ou thread correspondente.",
-@@ -21762,6 +21775,8 @@
+@@ -11888,6 +11901,8 @@
    "fff4e0dabbb7668d": "Nova thread no grupo",
    "3054a3b9fe618eeb": ["No grupo ", ["name"]],
    "689aaab6a2ebc383": ["Nova thread (", ["shortcut"], ")"],
@@ -2495,11 +2464,11 @@ index a2c87bbbd17007b7067add85261f43c8360071cc..d20ae316cb8e19cbf5b388f6d0e19ecf
    "864ca44018ff0359": "Limpar histórico de pesquisa",
    "fb3e47fd490abb12": "Limpar pesquisa de threads",
 diff --git a/apps/web/src/i18n/translations/ru.json b/apps/web/src/i18n/translations/ru.json
-index 28c19da68ba471819b5a31b267fe8a8072b7e9f6..1018a1ffbaf5b23b9636f17c2b5b9c76b936db87 100644
+index eda72689489cf836e501a43b18a0a9b3d5a46766..77687e88352d980d22f7c52711c794beae1275bf 100644
 --- a/apps/web/src/i18n/translations/ru.json
 +++ b/apps/web/src/i18n/translations/ru.json
-@@ -6732,6 +6732,8 @@
-   "b493dfbf4be54572": "Не удалось показать файл",
+@@ -2772,6 +2772,8 @@
+   "b703a07bf0c84227": "Копировать файл",
    "1526b2291263031f": "Не удалось открыть ссылку.",
    "0e9bcadb0926d4dd": "Не удалось открыть системные настройки.",
 +  "868ae64de04a02d0": "Unknown machine",
@@ -2507,7 +2476,7 @@ index 28c19da68ba471819b5a31b267fe8a8072b7e9f6..1018a1ffbaf5b23b9636f17c2b5b9c76
    "1fa5fc7da32a345d": "Open VSX вернул некорректные данные темы.",
    "c2e3c3c3b63ea680": "Open VSX слишком долго не отвечал.",
    "027f403ccd41459f": "Поиск Open VSX сейчас недоступен.",
-@@ -7414,6 +7416,15 @@
+@@ -3295,6 +3297,15 @@
    "a20baba0c6f9c47f": "Подключить окружение",
    "5480cdeb9795f7a1": "Нет подключённого окружения, в которое можно добавить проект",
    "abd95723403df0ca": ["Новый тред в ", ["project"]],
@@ -2523,7 +2492,7 @@ index 28c19da68ba471819b5a31b267fe8a8072b7e9f6..1018a1ffbaf5b23b9636f17c2b5b9c76
    "7ad1ff3a368cfe88": "Новый тред в...",
    "571ffaa4bc0b1432": "Новый тред без проекта",
    "9a9813c9ac981d18": "Разобрать проблему",
-@@ -7466,6 +7477,7 @@
+@@ -3348,6 +3359,7 @@
    "ad9786acbc987855": "Создать приватный репозиторий",
    "6e384a750c45e36f": ["Создать приватный репозиторий на ", ["host"]],
    "8fba2e6a4e322633": ["Ваш аккаунт ", ["host"]],
@@ -2531,7 +2500,7 @@ index 28c19da68ba471819b5a31b267fe8a8072b7e9f6..1018a1ffbaf5b23b9636f17c2b5b9c76
    "e7bd97e7e42f893c": "Выбрать рабочую папку",
    "39db243430e8a76e": "Использовать папку",
    "afeb64b247fd2852": "Создать и клонировать",
-@@ -7540,6 +7552,7 @@
+@@ -3407,6 +3419,7 @@
    "e092f36585c645c5": "Введите номер порта, чтобы перенаправить его",
    "68759d0de0b46dcf": "Перенаправить порт",
    "8fc2e7e1744aa5e2": "Перенаправленные порты",
@@ -2539,7 +2508,7 @@ index 28c19da68ba471819b5a31b267fe8a8072b7e9f6..1018a1ffbaf5b23b9636f17c2b5b9c76
    "f844c41fac2d339c": "Текущий",
    "69154433587763c0": "Нет подходящих действий.",
    "90c3a382ecefa0ce": "Нет подходящих команд, проектов или тредов.",
-@@ -23163,6 +23176,8 @@
+@@ -12578,6 +12591,8 @@
    "fff4e0dabbb7668d": "Новый тред в группе",
    "3054a3b9fe618eeb": ["В группе ", ["name"]],
    "689aaab6a2ebc383": ["Новый тред (", ["shortcut"], ")"],
@@ -2549,11 +2518,11 @@ index 28c19da68ba471819b5a31b267fe8a8072b7e9f6..1018a1ffbaf5b23b9636f17c2b5b9c76
    "864ca44018ff0359": "Очистить историю поиска",
    "fb3e47fd490abb12": "Очистить поиск тредов",
 diff --git a/apps/web/src/i18n/translations/sv.json b/apps/web/src/i18n/translations/sv.json
-index 0eb5ef2374511b6fdda15b0b33af6d7f8e1053cf..24794b49911ecb85ec1a9a5ec7d1f7fdcacbaeeb 100644
+index 73d030b6022eec4c6f325d4f6f0bf1bce860acd6..73d450dba4c82eadf98eca68633fb620e4e406f6 100644
 --- a/apps/web/src/i18n/translations/sv.json
 +++ b/apps/web/src/i18n/translations/sv.json
-@@ -6034,6 +6034,8 @@
-   "b493dfbf4be54572": "Det gick inte att visa filen",
+@@ -2322,6 +2322,8 @@
+   "b703a07bf0c84227": "Kopiera fil",
    "1526b2291263031f": "Det gick inte att öppna länken.",
    "0e9bcadb0926d4dd": "Det gick inte att öppna Systeminställningar.",
 +  "868ae64de04a02d0": "Unknown machine",
@@ -2561,7 +2530,7 @@ index 0eb5ef2374511b6fdda15b0b33af6d7f8e1053cf..24794b49911ecb85ec1a9a5ec7d1f7fd
    "1fa5fc7da32a345d": "Open VSX returnerade felformaterad temainformation.",
    "c2e3c3c3b63ea680": "Open VSX tog för lång tid att svara.",
    "027f403ccd41459f": "Sökning i Open VSX är inte tillgänglig just nu.",
-@@ -6687,6 +6689,15 @@
+@@ -2824,6 +2826,15 @@
    "a20baba0c6f9c47f": "Anslut en miljö",
    "5480cdeb9795f7a1": "Ingen ansluten miljö kan lägga till ett projekt",
    "abd95723403df0ca": ["Ny tråd i ", ["project"]],
@@ -2577,7 +2546,7 @@ index 0eb5ef2374511b6fdda15b0b33af6d7f8e1053cf..24794b49911ecb85ec1a9a5ec7d1f7fd
    "7ad1ff3a368cfe88": "Ny tråd i...",
    "571ffaa4bc0b1432": "Ny tråd utan projekt",
    "9a9813c9ac981d18": "Triagera ett ärende",
-@@ -6739,6 +6750,7 @@
+@@ -2877,6 +2888,7 @@
    "ad9786acbc987855": "Skapa privat repo",
    "6e384a750c45e36f": ["Skapa privat repo på ", ["host"]],
    "8fba2e6a4e322633": ["Ditt ", ["host"], "-konto"],
@@ -2585,7 +2554,7 @@ index 0eb5ef2374511b6fdda15b0b33af6d7f8e1053cf..24794b49911ecb85ec1a9a5ec7d1f7fd
    "e7bd97e7e42f893c": "Välj en arbetsmapp",
    "39db243430e8a76e": "Använd mapp",
    "afeb64b247fd2852": "Skapa och klona",
-@@ -6809,6 +6821,7 @@
+@@ -2936,6 +2948,7 @@
    "e092f36585c645c5": "Skriv ett portnummer för att vidarebefordra det",
    "68759d0de0b46dcf": "Vidarebefordra en port",
    "8fc2e7e1744aa5e2": "Vidarebefordrade portar",
@@ -2593,7 +2562,7 @@ index 0eb5ef2374511b6fdda15b0b33af6d7f8e1053cf..24794b49911ecb85ec1a9a5ec7d1f7fd
    "f844c41fac2d339c": "Aktuellt",
    "69154433587763c0": "Inga matchande åtgärder.",
    "90c3a382ecefa0ce": "Inga matchande kommandon, projekt eller trådar.",
-@@ -21625,6 +21638,8 @@
+@@ -11670,6 +11683,8 @@
    "fff4e0dabbb7668d": "Ny tråd i gruppen",
    "3054a3b9fe618eeb": ["I gruppen ", ["name"]],
    "689aaab6a2ebc383": ["Ny tråd (", ["shortcut"], ")"],
@@ -2603,11 +2572,11 @@ index 0eb5ef2374511b6fdda15b0b33af6d7f8e1053cf..24794b49911ecb85ec1a9a5ec7d1f7fd
    "864ca44018ff0359": "Rensa sökhistorik",
    "fb3e47fd490abb12": "Rensa trådsökningen",
 diff --git a/apps/web/src/i18n/translations/zh.json b/apps/web/src/i18n/translations/zh.json
-index 6756cfc57bdfd74e377e6fb2d3cde309ddac4441..2e643b2d8c51cd3de64da9b2019d7b7d0941da45 100644
+index 5d55a5e26531dc86bb88a893f6f6530a564ec659..8bf3dc42c25e748950887c9358d4b695d63fb284 100644
 --- a/apps/web/src/i18n/translations/zh.json
 +++ b/apps/web/src/i18n/translations/zh.json
-@@ -5494,6 +5494,8 @@
-   "b493dfbf4be54572": "无法在文件管理器中显示文件",
+@@ -1697,6 +1697,8 @@
+   "b703a07bf0c84227": "复制文件",
    "1526b2291263031f": "无法打开链接。",
    "0e9bcadb0926d4dd": "无法打开系统设置。",
 +  "868ae64de04a02d0": "Unknown machine",
@@ -2615,7 +2584,7 @@ index 6756cfc57bdfd74e377e6fb2d3cde309ddac4441..2e643b2d8c51cd3de64da9b2019d7b7d
    "1fa5fc7da32a345d": "Open VSX 返回了格式错误的主题详情。",
    "c2e3c3c3b63ea680": "Open VSX 响应超时。",
    "027f403ccd41459f": "Open VSX 搜索当前不可用。",
-@@ -6120,6 +6122,15 @@
+@@ -2199,6 +2201,15 @@
    "a20baba0c6f9c47f": "连接环境",
    "5480cdeb9795f7a1": "没有可添加项目的已连接环境",
    "abd95723403df0ca": ["在 ", ["project"], " 中新建会话"],
@@ -2631,7 +2600,7 @@ index 6756cfc57bdfd74e377e6fb2d3cde309ddac4441..2e643b2d8c51cd3de64da9b2019d7b7d
    "7ad1ff3a368cfe88": "在以下位置新建会话…",
    "571ffaa4bc0b1432": "不关联项目新建会话",
    "9a9813c9ac981d18": "排查 issue",
-@@ -6172,6 +6183,7 @@
+@@ -2252,6 +2263,7 @@
    "ad9786acbc987855": "创建私有仓库",
    "6e384a750c45e36f": ["在 ", ["host"], " 上创建私有仓库"],
    "8fba2e6a4e322633": ["你的 ", ["host"], " 账户"],
@@ -2639,7 +2608,7 @@ index 6756cfc57bdfd74e377e6fb2d3cde309ddac4441..2e643b2d8c51cd3de64da9b2019d7b7d
    "e7bd97e7e42f893c": "选择工作区文件夹",
    "39db243430e8a76e": "使用此文件夹",
    "afeb64b247fd2852": "创建并克隆",
-@@ -6243,6 +6255,7 @@
+@@ -2311,6 +2323,7 @@
    "e092f36585c645c5": "输入端口号以转发",
    "68759d0de0b46dcf": "转发端口",
    "8fc2e7e1744aa5e2": "已转发的端口",
@@ -2647,7 +2616,7 @@ index 6756cfc57bdfd74e377e6fb2d3cde309ddac4441..2e643b2d8c51cd3de64da9b2019d7b7d
    "f844c41fac2d339c": "当前",
    "69154433587763c0": "没有匹配的操作。",
    "90c3a382ecefa0ce": "没有匹配的命令、项目或会话。",
-@@ -20312,6 +20325,8 @@
+@@ -10954,6 +10967,8 @@
    "fff4e0dabbb7668d": "在分组中新建会话",
    "3054a3b9fe618eeb": ["分组：", ["name"]],
    "689aaab6a2ebc383": ["新建会话（", ["shortcut"], "）"],
@@ -2657,7 +2626,7 @@ index 6756cfc57bdfd74e377e6fb2d3cde309ddac4441..2e643b2d8c51cd3de64da9b2019d7b7d
    "864ca44018ff0359": "清除搜索记录",
    "fb3e47fd490abb12": "清除会话搜索",
 diff --git a/apps/web/src/keybindings.test.ts b/apps/web/src/keybindings.test.ts
-index fb2759f7d9cbd58cef85b72fc442e28dfea937c8..069c187e84a7de510288ab65cab2ffbc9476a958 100644
+index d7662a5758edbe37d8ef2cb572461cb9e0970119..80ff85c5cf020e736b9844c718da4de75e40cc10 100644
 --- a/apps/web/src/keybindings.test.ts
 +++ b/apps/web/src/keybindings.test.ts
 @@ -1,4 +1,4 @@
@@ -2805,7 +2774,7 @@ index fb2759f7d9cbd58cef85b72fc442e28dfea937c8..069c187e84a7de510288ab65cab2ffbc
    it("runs the active environment's script shortcut instead of the primary environment's", () => {
      const primary = compile([{ shortcut: modShortcut("r"), command: "script.setup.run" }]);
 diff --git a/apps/web/src/keybindings.ts b/apps/web/src/keybindings.ts
-index 869c08e87fa9db4381e6fca43a7f925e77afbe32..bf2b876e7916d6461e2a46ceca6b7dfd7458bb39 100644
+index 29198668900904134e4acfe8144b297235aa5b74..c71422707a871edc3b81cb159d109e45ee7fe014 100644
 --- a/apps/web/src/keybindings.ts
 +++ b/apps/web/src/keybindings.ts
 @@ -217,7 +217,7 @@ function matchesCommandShortcut(
@@ -2851,10 +2820,10 @@ index 869c08e87fa9db4381e6fca43a7f925e77afbe32..bf2b876e7916d6461e2a46ceca6b7dfd
    primaryKeybindings: ResolvedKeybindingsConfig,
 diff --git a/apps/web/src/newThreadActions.ts b/apps/web/src/newThreadActions.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..9c1bfd14a93ceba93f24813dd7eb59d21ab52f94
+index 0000000000000000000000000000000000000000..2d07f7436fc118223769569eb855316fe82f5181
 --- /dev/null
 +++ b/apps/web/src/newThreadActions.ts
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,83 @@
 +import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 +import { isScratchProject } from "@t3tools/client-runtime/state/projects";
 +
@@ -2864,6 +2833,7 @@ index 0000000000000000000000000000000000000000..9c1bfd14a93ceba93f24813dd7eb59d2
 +import type { NewThreadHandler } from "./hooks/useHandleNewThread";
 +import { createScratchProjectActions } from "./hooks/useScratchProject";
 +import { startNewThreadFromContext, type ChatThreadActionContext } from "./lib/chatThreadActions";
++import { readNewThreadProjectRef } from "./lib/newThreadProject";
 +import { resolveNewThreadTarget, type NewThreadTargetMember } from "./newThreadTarget";
 +import { readNewThreadTargetInput } from "./newThreadTargetState";
 +import { appAtomRegistry } from "./rpc/atomRegistry";
@@ -2929,17 +2899,22 @@ index 0000000000000000000000000000000000000000..9c1bfd14a93ceba93f24813dd7eb59d2
 +      input.groups.length,
 +    )
 +  ) {
-+    if (await startNewThreadFromContext({ ...options.currentProject, handleNewThread })) return;
++    const started = await startNewThreadFromContext({
++      ...options.currentProject,
++      handleNewThread: (projectRef) => handleNewThread(readNewThreadProjectRef(projectRef)),
++    });
++    if (started) return;
 +  }
 +  openCommandPalette({ open: "new-thread-in", newThreadTarget: target });
 +}
 diff --git a/apps/web/src/newThreadTarget.test.ts b/apps/web/src/newThreadTarget.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..bca27db6130670f5cdab899fa287d0d555f629e0
+index 0000000000000000000000000000000000000000..1c0c5bc957b31706b72629d171f015705fc8fa4c
 --- /dev/null
 +++ b/apps/web/src/newThreadTarget.test.ts
-@@ -0,0 +1,527 @@
-+import { EnvironmentId, ProjectId, ProviderInstanceId } from "@t3tools/contracts";
+@@ -0,0 +1,528 @@
++import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
++import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 +import { describe, expect, it } from "vite-plus/test";
 +
 +import {
@@ -3468,11 +3443,11 @@ index 0000000000000000000000000000000000000000..bca27db6130670f5cdab899fa287d0d5
 +});
 diff --git a/apps/web/src/newThreadTarget.ts b/apps/web/src/newThreadTarget.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..d0643d2c43d18298715737b59456f8a99f999acf
+index 0000000000000000000000000000000000000000..b0b5d7ad812e7cf7dbf0dc520bc2d758d7574b01
 --- /dev/null
 +++ b/apps/web/src/newThreadTarget.ts
 @@ -0,0 +1,294 @@
-+import type { EnvironmentId } from "@t3tools/contracts";
++import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 +import { pickableProjectGroups } from "@t3tools/client-runtime/state/project-grouping";
 +import { msg, mSource } from "gt-react";
 +
@@ -3768,12 +3743,12 @@ index 0000000000000000000000000000000000000000..d0643d2c43d18298715737b59456f8a9
 +}
 diff --git a/apps/web/src/newThreadTargetState.ts b/apps/web/src/newThreadTargetState.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..d12d0604de0343f304d71d15cef6986ec57b9162
+index 0000000000000000000000000000000000000000..9ec769360e9baa1841a9badf7ffd421c318b3e7f
 --- /dev/null
 +++ b/apps/web/src/newThreadTargetState.ts
 @@ -0,0 +1,107 @@
 +import { useAtomValue } from "@effect/atom-react";
-+import { Atom } from "effect/reactivity";
++import * as Atom from "effect/reactivity/Atom";
 +import { selectProjectGroupingSettings } from "@t3tools/client-runtime/state/project-grouping";
 +import { useShallow } from "zustand/react/shallow";
 +
@@ -3880,10 +3855,10 @@ index 0000000000000000000000000000000000000000..d12d0604de0343f304d71d15cef6986e
 +  return buildInput(projects, settings, identities, connected, primary, filter, projectActivity);
 +}
 diff --git a/apps/web/src/shortcuts/chatRouteCommands.test.ts b/apps/web/src/shortcuts/chatRouteCommands.test.ts
-index f07028a785b8f572aaee4231ac0aedd6e468ea23..5a6a84f7abac9c6d9240e74a67efea77b4711b9d 100644
+index f8d60893b675746539b90f4bddaabe1c508c86ea..1e9a088198348fd03c4faa052a2c570e66e11b12 100644
 --- a/apps/web/src/shortcuts/chatRouteCommands.test.ts
 +++ b/apps/web/src/shortcuts/chatRouteCommands.test.ts
-@@ -64,7 +64,10 @@ describe("new thread commands", () => {
+@@ -65,7 +65,10 @@ describe("new thread commands", () => {
      commands[scenario.command]!(event);
  
      if (scenario.picker) {
@@ -3895,7 +3870,7 @@ index f07028a785b8f572aaee4231ac0aedd6e468ea23..5a6a84f7abac9c6d9240e74a67efea77
        expect(startLocal).not.toHaveBeenCalled();
      } else {
        expect(openPicker).not.toHaveBeenCalled();
-@@ -109,5 +112,17 @@ describe("new thread commands", () => {
+@@ -110,5 +113,17 @@ describe("new thread commands", () => {
  
      expect(openPicker).not.toHaveBeenCalled();
      expect(handleNewThread).toHaveBeenCalledWith({ environmentId: "local", projectId: "idle" });
@@ -3914,10 +3889,10 @@ index f07028a785b8f572aaee4231ac0aedd6e468ea23..5a6a84f7abac9c6d9240e74a67efea77
    });
  });
 diff --git a/apps/web/src/shortcuts/chatRouteCommands.ts b/apps/web/src/shortcuts/chatRouteCommands.ts
-index 4eddf31d992899b73393af71dd4c0e692289d366..e1dadcb93ebff89fdd2be260f05060e367e2f4f0 100644
+index f42fef5339a47477e47bdd9a0bc523e8b606d3f0..6ae0a09a78def1e3a5338eba6ba4241a385f6f66 100644
 --- a/apps/web/src/shortcuts/chatRouteCommands.ts
 +++ b/apps/web/src/shortcuts/chatRouteCommands.ts
-@@ -13,10 +13,7 @@ import { useComposerDraftStore } from "../composerDraftStore";
+@@ -11,10 +11,7 @@ import { useComposerDraftStore } from "../composerDraftStore";
  import { dispatchPreviewAction, type PreviewAction } from "../components/preview/previewActionBus";
  import { isAppModalPage } from "../components/sidebar/mainAppLocation";
  import { isBrowserSurfaceFocused, isPanelFindAvailable } from "../lib/previewFocus";
@@ -3929,7 +3904,7 @@ index 4eddf31d992899b73393af71dd4c0e692289d366..e1dadcb93ebff89fdd2be260f05060e3
  import {
    createNewThreadHandler,
    readLastUsedProjectKey,
-@@ -26,16 +23,12 @@ import { createScratchProjectActions } from "../hooks/useScratchProject";
+@@ -24,16 +21,12 @@ import { createScratchProjectActions } from "../hooks/useScratchProject";
  import { getClientSettings } from "../hooks/useSettings";
  import { startNewThreadFromContext } from "../lib/chatThreadActions";
  import { readNewThreadProjectRef } from "../lib/newThreadProject";
@@ -3949,8 +3924,8 @@ index 4eddf31d992899b73393af71dd4c0e692289d366..e1dadcb93ebff89fdd2be260f05060e3
 -} from "../sidebarProjectGrouping";
  import { readProjects, readThreadShell } from "../state/entities";
  import { defaultProjectFallbackReadyAtom } from "../state/projects";
- import { environmentPresentations } from "../state/presentation";
-@@ -109,18 +102,6 @@ export function installChatRouteCommands(router: AnyRouter, m: M = mSource): ()
+ import { readPagePanelRef } from "../state/pagePanel";
+@@ -108,18 +101,6 @@ export function installChatRouteCommands(router: AnyRouter, m: M = mSource): ()
        handleNewThread: (ref: ScopedProjectRef) => handleNewThread(readNewThreadProjectRef(ref)),
      };
    };
@@ -3969,7 +3944,7 @@ index 4eddf31d992899b73393af71dd4c0e692289d366..e1dadcb93ebff89fdd2be260f05060e3
    const canOperatePreview = (environmentId: EnvironmentId) =>
      readEnvironmentScope(environmentId, AuthPreviewOperateScope);
  
-@@ -159,38 +140,26 @@ export function installChatRouteCommands(router: AnyRouter, m: M = mSource): ()
+@@ -158,38 +139,26 @@ export function installChatRouteCommands(router: AnyRouter, m: M = mSource): ()
          void scratch.startScratchThread(environmentId);
        },
        "chat.new": (event) => {
@@ -4024,7 +3999,7 @@ index 4eddf31d992899b73393af71dd4c0e692289d366..e1dadcb93ebff89fdd2be260f05060e3
        "preview.toggle": (event) => {
          claim(event);
 diff --git a/docs/user/thread-sidebar.md b/docs/user/thread-sidebar.md
-index 17cf1c8e23991037562ebb8b340b4c4351650d19..673801dbd21f465cac4762aa5924220a382c9617 100644
+index aae4c15363ff279236df3cdab93b12443e70c5e1..8ec35b56abd8223183c5596c77df03777590bb11 100644
 --- a/docs/user/thread-sidebar.md
 +++ b/docs/user/thread-sidebar.md
 @@ -8,13 +8,15 @@ On web and desktop, a machine row and a project row below Search narrow the proj

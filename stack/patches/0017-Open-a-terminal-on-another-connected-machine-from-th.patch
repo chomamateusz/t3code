@@ -176,23 +176,25 @@ refreshFavicon beside the thread list and remote-close mock.
 Port to bdca8190c7: context only. ThreadTerminalDrawer.tsx and useThreadTerminalActions.ts keep upstream's isLegacyPlainWriteAbort import, and writeToTerminal keeps upstream's onBlocked argument. No behaviour change.
 
 Port to 19fcd0ed0b: __root.tsx: RemoteTerminalCloseCoordinator mounts after upstream's DesktopHostRequestNotice in the root hosts block. The web catalogs under src/i18n/translations are regenerated with gt generate for this commit's strings; new keys carry their English text in every locale.
+
+Port to bd4434deca: upstream moved project removal into hooks/useRemoveProjectMembers.ts, which the Projects settings list also uses. The remote terminals of a removed member's threads are closed there once that member's removal landed, so both entry points close them.
 ---
- apps/server/src/terminal/Manager.test.ts      |  28 +++
+ apps/server/src/terminal/Manager.test.ts      |  29 ++-
  apps/server/src/terminal/Manager.ts           |   6 +
  .../PersistentThreadTerminals.logic.test.ts   |  21 +++
  .../PersistentThreadTerminals.logic.ts        |  20 ++
  .../components/PersistentThreadTerminals.tsx  |  96 +++++++++-
  .../ThreadTerminalDrawer.browser.test.tsx     |   1 +
- .../src/components/ThreadTerminalDrawer.tsx   | 131 +++++++++----
+ .../src/components/ThreadTerminalDrawer.tsx   | 132 ++++++++++----
  .../components/chat/useChatTerminalActions.ts |  51 ++++--
- .../ProjectSettingsPanel.browser.test.tsx     |  23 ++-
- .../settings/ProjectSettingsPanel.tsx         |   4 +
- .../terminal/NewTerminalMachineMenu.tsx       | 112 ++++++++++++
- .../RemoteTerminalCloseCoordinator.tsx        |  28 +++
+ .../ProjectSettingsPanel.browser.test.tsx     |  24 ++-
+ .../terminal/NewTerminalMachineMenu.tsx       | 113 ++++++++++++
+ .../RemoteTerminalCloseCoordinator.tsx        |  29 +++
  .../terminal/remoteTerminalClose.test.ts      |  98 ++++++++++
  .../terminal/remoteTerminalClose.ts           |  26 +++
- .../terminal/remoteTerminalCloser.ts          |  45 +++++
- .../terminal/useThreadTerminalActions.ts      | 106 ++++++++++-
+ .../terminal/remoteTerminalCloser.ts          |  46 +++++
+ .../terminal/useThreadTerminalActions.ts      | 111 ++++++++++-
+ apps/web/src/hooks/useRemoveProjectMembers.ts |   6 +
  ...useRightPanelSurfaceClose.browser.test.tsx |   4 +
  .../useThreadActions.permissions.test.ts      |  18 +-
  apps/web/src/hooks/useThreadActions.ts        |   4 +
@@ -212,10 +214,10 @@ Port to 19fcd0ed0b: __root.tsx: RemoteTerminalCloseCoordinator mounts after upst
  apps/web/src/state/terminalSessions.test.ts   |   9 +
  apps/web/src/state/terminalSessions.ts        |   6 +-
  apps/web/src/terminalUiStateStore.test.ts     |  35 +++-
- apps/web/src/terminalUiStateStore.ts          | 173 +++++++++++++++---
+ apps/web/src/terminalUiStateStore.ts          | 172 +++++++++++++++---
  docs/user/terminal.md                         |   8 +
  packages/contracts/src/terminal.ts            |   6 +-
- 38 files changed, 1034 insertions(+), 89 deletions(-)
+ 38 files changed, 1043 insertions(+), 92 deletions(-)
  create mode 100644 apps/web/src/components/PersistentThreadTerminals.logic.test.ts
  create mode 100644 apps/web/src/components/PersistentThreadTerminals.logic.ts
  create mode 100644 apps/web/src/components/terminal/NewTerminalMachineMenu.tsx
@@ -225,22 +227,27 @@ Port to 19fcd0ed0b: __root.tsx: RemoteTerminalCloseCoordinator mounts after upst
  create mode 100644 apps/web/src/components/terminal/remoteTerminalCloser.ts
 
 diff --git a/apps/server/src/terminal/Manager.test.ts b/apps/server/src/terminal/Manager.test.ts
-index ee0b50c6e185fc08649a6b8d531933062bfa4126..8d193316e80d9f5263b0cc23fa4c5092c6f56721 100644
+index 73fcd5b69bd645764adddf247b7274e2cee86aca..9a70824c79c90f470738b2d242440c5e84da9d38 100644
 --- a/apps/server/src/terminal/Manager.test.ts
 +++ b/apps/server/src/terminal/Manager.test.ts
-@@ -9,9 +9,11 @@ import {
+@@ -2,7 +2,7 @@ import { deriveProviderInstanceConfigMap } from "../provider/ProviderInstanceReg
+ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+ import * as NodeServices from "@effect/platform-node/NodeServices";
+ import { assert, it } from "@effect/vitest";
+-import { EventId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
++import { EventId, EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+ import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+ import { SecretProviderId } from "@t3tools/contracts/secretReference";
+ import {
+@@ -11,6 +11,7 @@ import {
    TERMINAL_BRACKETED_PASTE_START,
    TERMINAL_BRACKETED_PASTE_END,
-   type TerminalWriteInput,
-+  EnvironmentId,
-   ProjectId,
-   ThreadId,
    TerminalCwdNotFoundError,
 +  type TerminalSummary,
    TerminalAttachStreamEvent,
-   type TerminalEvent,
-   type TerminalOpenInput,
-@@ -1157,6 +1159,32 @@ it.layer(
+   retainedTerminalHistory,
+   terminalSequenceEnd,
+@@ -1154,6 +1155,32 @@ it.layer(
      }),
    );
  
@@ -274,18 +281,18 @@ index ee0b50c6e185fc08649a6b8d531933062bfa4126..8d193316e80d9f5263b0cc23fa4c5092
      Effect.flatMap(Effect.service(FileSystem.FileSystem), (fs) => fs.readFileString(filePath));
  
 diff --git a/apps/server/src/terminal/Manager.ts b/apps/server/src/terminal/Manager.ts
-index a070b1f571baa9d7f8c978c720442f7312ef8714..a140a590a07ea26da125460256112dec7bcd00d2 100644
+index 10a148e4ea95f24db9509220b26901757a88f783..56cb6e66f25f58a7d9d9fd44515f945aed447808 100644
 --- a/apps/server/src/terminal/Manager.ts
 +++ b/apps/server/src/terminal/Manager.ts
-@@ -26,6 +26,7 @@ import {
-   TerminalResizeError,
-   TerminalSessionLookupError,
-   TerminalWriteError,
-+  type EnvironmentId,
-   type TerminalAttachInput,
-   type TerminalAttachStreamEvent,
-   type TerminalClearInput,
-@@ -385,6 +386,7 @@ interface TerminalSessionState {
+@@ -4,6 +4,7 @@ import * as NodeCrypto from "node:crypto";
+ import * as NodeChildProcess from "node:child_process";
+ 
+ import { withTerminalLease } from "../workspace/workspaceLease.ts";
++import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+ import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+ import type { ResourceMonitorProcessTableEntry } from "@t3tools/contracts/resourceTelemetry";
+ import { ClaudeSettings, CodexSettings } from "@t3tools/contracts/settings";
+@@ -384,6 +385,7 @@ interface TerminalSessionState {
    runtimeUnsetEnv: ReadonlyArray<string>;
    stopOnSettle: boolean;
    startupError: string | null;
@@ -303,7 +310,7 @@ index a070b1f571baa9d7f8c978c720442f7312ef8714..a140a590a07ea26da125460256112dec
    };
  }
  
-@@ -4141,6 +4146,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
+@@ -4239,6 +4244,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
          runtimeUnsetEnv: normalizedRuntimeUnsetEnv(input.unsetEnv, platform),
          stopOnSettle: input.stopOnSettle ?? false,
          startupError: null,
@@ -313,11 +320,11 @@ index a070b1f571baa9d7f8c978c720442f7312ef8714..a140a590a07ea26da125460256112dec
        const createdSession = session;
 diff --git a/apps/web/src/components/PersistentThreadTerminals.logic.test.ts b/apps/web/src/components/PersistentThreadTerminals.logic.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..96abdd46e931bd9ac35cced70ba66a89e526f62e
+index 0000000000000000000000000000000000000000..80eae9fb53ce189830958393f3674e9092c6b262
 --- /dev/null
 +++ b/apps/web/src/components/PersistentThreadTerminals.logic.test.ts
 @@ -0,0 +1,21 @@
-+import type { EnvironmentId } from "@t3tools/contracts";
++import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 +import { describe, expect, it } from "vite-plus/test";
 +
 +import { drawerServerTerminalIds } from "./PersistentThreadTerminals.logic";
@@ -365,10 +372,10 @@ index 0000000000000000000000000000000000000000..1fe5972e3397baadb87421a8e8007791
 +  ];
 +}
 diff --git a/apps/web/src/components/PersistentThreadTerminals.tsx b/apps/web/src/components/PersistentThreadTerminals.tsx
-index 3c8fbb8d8555e219cc104d5e4d583682259089ab..77e5bd76c9f5ca84c1ae50518c71266c6992c1d1 100644
+index dfe686e0adb01784bfee64693742a6f4e692764a..d05d3ae5ea1b3f9ff9a036d5facc306c992cf857 100644
 --- a/apps/web/src/components/PersistentThreadTerminals.tsx
 +++ b/apps/web/src/components/PersistentThreadTerminals.tsx
-@@ -23,9 +23,18 @@ import {
+@@ -20,9 +20,18 @@ import {
  } from "../rightPanelStore";
  import { useProject, useThreadWorkspace } from "../state/entities";
  import { useEnvironmentScope } from "../state/session";
@@ -388,7 +395,7 @@ index 3c8fbb8d8555e219cc104d5e4d583682259089ab..77e5bd76c9f5ca84c1ae50518c71266c
  import { resolveTerminalWorktreePath } from "./ChatView.logic";
  
  const ThreadTerminalDrawer = lazyPanel(() => import("./ThreadTerminalDrawer"));
-@@ -40,7 +49,7 @@ export type PersistentTerminalLaunchContext = {
+@@ -37,7 +46,7 @@ export type PersistentTerminalLaunchContext = {
  interface TerminalLaunchLocationWithEnv {
    readonly cwd: string;
    readonly worktreePath: string | null;
@@ -397,7 +404,7 @@ index 3c8fbb8d8555e219cc104d5e4d583682259089ab..77e5bd76c9f5ca84c1ae50518c71266c
  }
  
  interface PersistentThreadTerminalDrawerProps {
-@@ -123,9 +132,33 @@ export const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerm
+@@ -120,9 +129,33 @@ export const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerm
        }),
      });
    }
@@ -433,7 +440,7 @@ index 3c8fbb8d8555e219cc104d5e4d583682259089ab..77e5bd76c9f5ca84c1ae50518c71266c
    const storeSetTerminalHeight = useTerminalUiStateStore((state) => state.setTerminalHeight);
    const storeSplitTerminal = useTerminalUiStateStore((state) => state.splitTerminal);
    const storeSplitTerminalVertical = useTerminalUiStateStore(
-@@ -172,11 +205,41 @@ export const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerm
+@@ -169,11 +202,41 @@ export const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerm
      if (visible) focusTerminal(threadRef, launched.terminalId);
      void launched.result;
    };
@@ -480,7 +487,7 @@ index 3c8fbb8d8555e219cc104d5e4d583682259089ab..77e5bd76c9f5ca84c1ae50518c71266c
    );
    const createNewTerminal = useStableCallback(() =>
      launchDrawerTerminal((terminalId) => storeNewTerminal(threadRef, terminalId)),
-@@ -188,7 +251,7 @@ export const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerm
+@@ -185,7 +248,7 @@ export const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerm
    };
  
    const closeTerminal = useStableCallback((terminalId: string) => {
@@ -489,7 +496,7 @@ index 3c8fbb8d8555e219cc104d5e4d583682259089ab..77e5bd76c9f5ca84c1ae50518c71266c
      terminalActions.closeTerminalSession(terminalId);
      storeCloseTerminal(threadRef, terminalId);
      if (visible) focusActiveDrawerTerminal(threadRef);
-@@ -250,6 +313,19 @@ export const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerm
+@@ -247,6 +310,19 @@ export const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerm
              onAddTerminalContext={handleAddTerminalContext}
              terminalLabelsById={terminalLabelsById}
              terminalLaunchLocationsById={terminalLaunchLocationsById}
@@ -510,10 +517,10 @@ index 3c8fbb8d8555e219cc104d5e4d583682259089ab..77e5bd76c9f5ca84c1ae50518c71266c
          </div>
        </div>
 diff --git a/apps/web/src/components/ThreadTerminalDrawer.browser.test.tsx b/apps/web/src/components/ThreadTerminalDrawer.browser.test.tsx
-index a78fe30cfeed14640fb8f08a860c6c42f37735f8..a619de0aad59caeed7e6bc4dca608b5c316f8700 100644
+index 31c8ac2d91afa05a6889d6394cb45a795eeb7688..909247a4474b8827f154d7a33a510b813ef6264c 100644
 --- a/apps/web/src/components/ThreadTerminalDrawer.browser.test.tsx
 +++ b/apps/web/src/components/ThreadTerminalDrawer.browser.test.tsx
-@@ -251,6 +251,7 @@ vi.mock("../state/terminalSessions", async () => {
+@@ -248,6 +248,7 @@ vi.mock("../state/terminalSessions", async () => {
  });
  vi.mock("../state/session", () => ({
    useEnvironmentScope: () => true,
@@ -522,18 +529,19 @@ index a78fe30cfeed14640fb8f08a860c6c42f37735f8..a619de0aad59caeed7e6bc4dca608b5c
  }));
  vi.mock("../state/use-atom-command", () => ({
 diff --git a/apps/web/src/components/ThreadTerminalDrawer.tsx b/apps/web/src/components/ThreadTerminalDrawer.tsx
-index cff8a01b7ea5a875cbc9f03d6739e284080e0307..750ac348b59cae99cad515f9ed0223837fea21b5 100644
+index ed8215c326502646ba105acbc333e2895ff7c28c..2bbdffa21ac866e75961efecbac1a8b98e6c5269 100644
 --- a/apps/web/src/components/ThreadTerminalDrawer.tsx
 +++ b/apps/web/src/components/ThreadTerminalDrawer.tsx
-@@ -32,6 +32,7 @@ import {
-   TerminalProcessChangedError,
-   type TerminalWriteInput,
-   type ContextMenuItem,
-+  type EnvironmentId,
-   type ProviderInstanceId,
-   type ResolvedKeybindingsConfig,
-   type ScopedThreadRef,
-@@ -99,7 +100,7 @@ import { serverEnvironment } from "../state/server";
+@@ -30,7 +30,7 @@ import {
+   AuthOrchestrationOperateScope,
+   AuthTerminalOperateScope,
+ } from "@t3tools/contracts/auth";
+-import type { ThreadId } from "@t3tools/contracts/baseSchemas";
++import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+ import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+ import type { ContextMenuItem } from "@t3tools/contracts/ipc";
+ import type { ResolvedKeybindingsConfig } from "@t3tools/contracts/keybindings";
+@@ -98,7 +98,7 @@ import { serverEnvironment } from "../state/server";
  import { previewEnvironment } from "../state/preview";
  import { readEnvironmentScope } from "../state/session";
  import { terminalEnvironment } from "../state/terminal";
@@ -542,7 +550,7 @@ index cff8a01b7ea5a875cbc9f03d6739e284080e0307..750ac348b59cae99cad515f9ed022383
  import { openTerminalLinkInPreview } from "./preview/openTerminalLinkInPreview";
  import { useOpenInSystemBrowser } from "../browser/useOpenInSystemBrowser";
  import { isLegacyPlainWriteAbort, terminalInputWriter } from "./terminal/terminalInputWriter";
-@@ -508,6 +509,8 @@ export function shouldHandleTerminalExit(
+@@ -507,6 +507,8 @@ export function shouldHandleTerminalExit(
  interface TerminalViewportProps {
    advancedTypography: boolean;
    threadRef: ScopedThreadRef;
@@ -551,7 +559,7 @@ index cff8a01b7ea5a875cbc9f03d6739e284080e0307..750ac348b59cae99cad515f9ed022383
    threadId: ThreadId;
    terminalId: string;
    terminalLabel: string;
-@@ -531,7 +534,7 @@ interface TerminalLaunchLocation {
+@@ -530,7 +532,7 @@ interface TerminalLaunchLocation {
  
  export function TerminalViewport(props: TerminalViewportProps) {
    const sessionKey = JSON.stringify([
@@ -560,7 +568,7 @@ index cff8a01b7ea5a875cbc9f03d6739e284080e0307..750ac348b59cae99cad515f9ed022383
      props.threadId,
      props.terminalId,
      props.cwd,
-@@ -544,6 +547,7 @@ export function TerminalViewport(props: TerminalViewportProps) {
+@@ -543,6 +545,7 @@ export function TerminalViewport(props: TerminalViewportProps) {
  function TerminalSessionViewport({
    advancedTypography,
    threadRef,
@@ -568,7 +576,7 @@ index cff8a01b7ea5a875cbc9f03d6739e284080e0307..750ac348b59cae99cad515f9ed022383
    threadId,
    terminalId,
    terminalLabel,
-@@ -563,7 +567,7 @@ function TerminalSessionViewport({
+@@ -562,7 +565,7 @@ function TerminalSessionViewport({
    const autoFocusedRef = useRef(false);
    const terminalRef = useRef<GhosttyTerminalSurface | null>(null);
    const visibleRef = useRef(visible);
@@ -577,7 +585,7 @@ index cff8a01b7ea5a875cbc9f03d6739e284080e0307..750ac348b59cae99cad515f9ed022383
    const canOperateTerminal = useEnvironmentScope(environmentId, AuthTerminalOperateScope);
    const hasTerminalWriteAccess = useEffectEvent(() =>
      readEnvironmentScope(environmentId, AuthTerminalOperateScope),
-@@ -692,6 +696,7 @@ function TerminalSessionViewport({
+@@ -691,6 +694,7 @@ function TerminalSessionViewport({
      ...(worktreePath !== undefined ? { worktreePath } : {}),
      ...(runtimeEnv ? { env: runtimeEnv } : {}),
      ...(providerInstanceId ? { providerInstanceId } : {}),
@@ -585,7 +593,7 @@ index cff8a01b7ea5a875cbc9f03d6739e284080e0307..750ac348b59cae99cad515f9ed022383
    });
    // Attaching starts with the viewport, while the WASM surface is still loading;
    // the surface reads the session itself, so output chunks never re-render here.
-@@ -747,7 +752,14 @@ function TerminalSessionViewport({
+@@ -746,7 +750,14 @@ function TerminalSessionViewport({
    const openLinkInSystemBrowser = useEffectEvent((url: string) => openInSystemBrowser(url));
    const openLinkInPreview = useEffectEvent(
      (url: string, forceBrowser: boolean, fallbackToBrowser: () => void) =>
@@ -601,7 +609,7 @@ index cff8a01b7ea5a875cbc9f03d6739e284080e0307..750ac348b59cae99cad515f9ed022383
    );
  
    // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- sets the terminal input's readOnly from the operate grant and consumes a pending focus request
-@@ -1510,6 +1522,10 @@ interface ThreadTerminalDrawerProps {
+@@ -1509,6 +1520,10 @@ interface ThreadTerminalDrawerProps {
    keybindings: ResolvedKeybindingsConfig;
    terminalLabelsById?: ReadonlyMap<string, string>;
    terminalLaunchLocationsById?: ReadonlyMap<string, TerminalLaunchLocation>;
@@ -612,7 +620,7 @@ index cff8a01b7ea5a875cbc9f03d6739e284080e0307..750ac348b59cae99cad515f9ed022383
  }
  
  function FloatingTerminalToolbar({ children }: { children: ReactNode }) {
-@@ -1522,6 +1538,13 @@ function FloatingTerminalToolbar({ children }: { children: ReactNode }) {
+@@ -1521,6 +1536,13 @@ function FloatingTerminalToolbar({ children }: { children: ReactNode }) {
    );
  }
  
@@ -626,7 +634,7 @@ index cff8a01b7ea5a875cbc9f03d6739e284080e0307..750ac348b59cae99cad515f9ed022383
  interface TerminalActionButtonProps {
    label: string;
    className: string;
-@@ -1577,6 +1600,7 @@ function TerminalSplitPanes({
+@@ -1576,6 +1598,7 @@ function TerminalSplitPanes({
    advancedTypography,
    threadRef,
    threadId,
@@ -634,7 +642,7 @@ index cff8a01b7ea5a875cbc9f03d6739e284080e0307..750ac348b59cae99cad515f9ed022383
    onAddTerminalContext,
    visible,
    keybindings,
-@@ -1591,6 +1615,7 @@ function TerminalSplitPanes({
+@@ -1590,6 +1613,7 @@ function TerminalSplitPanes({
    advancedTypography: boolean;
    threadRef: ScopedThreadRef;
    threadId: ThreadId;
@@ -642,7 +650,7 @@ index cff8a01b7ea5a875cbc9f03d6739e284080e0307..750ac348b59cae99cad515f9ed022383
    onAddTerminalContext: (selection: TerminalContextSelection) => void;
    visible: boolean;
    keybindings: ResolvedKeybindingsConfig;
-@@ -1611,6 +1636,7 @@ function TerminalSplitPanes({
+@@ -1610,6 +1634,7 @@ function TerminalSplitPanes({
      >
        {terminalIds.map((terminalId) => {
          const terminalLaunchLocation = resolveLaunchLocation(terminalId);
@@ -650,7 +658,7 @@ index cff8a01b7ea5a875cbc9f03d6739e284080e0307..750ac348b59cae99cad515f9ed022383
          return (
            <div
              key={terminalId}
-@@ -1629,6 +1655,7 @@ function TerminalSplitPanes({
+@@ -1628,6 +1653,7 @@ function TerminalSplitPanes({
                <TerminalViewport
                  advancedTypography={advancedTypography}
                  threadRef={threadRef}
@@ -658,7 +666,7 @@ index cff8a01b7ea5a875cbc9f03d6739e284080e0307..750ac348b59cae99cad515f9ed022383
                  threadId={threadId}
                  terminalId={terminalId}
                  terminalLabel={terminalLabelById.get(terminalId) ?? gt`Terminal`}
-@@ -1658,7 +1685,8 @@ function TerminalSidebarGroup({
+@@ -1657,7 +1683,8 @@ function TerminalSidebarGroup({
    showHeader,
    terminalLabelById,
    closeShortcutLabel,
@@ -668,7 +676,7 @@ index cff8a01b7ea5a875cbc9f03d6739e284080e0307..750ac348b59cae99cad515f9ed022383
    onActiveTerminalChange,
    onCloseTerminal,
  }: {
-@@ -1667,7 +1695,8 @@ function TerminalSidebarGroup({
+@@ -1666,7 +1693,8 @@ function TerminalSidebarGroup({
    showHeader: boolean;
    terminalLabelById: ReadonlyMap<string, string>;
    closeShortcutLabel: string | undefined;
@@ -678,7 +686,7 @@ index cff8a01b7ea5a875cbc9f03d6739e284080e0307..750ac348b59cae99cad515f9ed022383
    onActiveTerminalChange: (terminalId: string) => void;
    onCloseTerminal: (terminalId: string) => void;
  }) {
-@@ -1715,6 +1744,7 @@ function TerminalSidebarGroup({
+@@ -1714,6 +1742,7 @@ function TerminalSidebarGroup({
              isActive && closeShortcutLabel
                ? gt`Close ${{ terminal: terminalLabel }} (${{ shortcut: closeShortcutLabel }})`
                : gt`Close ${{ terminal: terminalLabel }}`;
@@ -686,7 +694,7 @@ index cff8a01b7ea5a875cbc9f03d6739e284080e0307..750ac348b59cae99cad515f9ed022383
            return (
              <div
                key={terminalId}
-@@ -1728,7 +1758,7 @@ function TerminalSidebarGroup({
+@@ -1727,7 +1756,7 @@ function TerminalSidebarGroup({
                    : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
                )}
              >
@@ -695,7 +703,7 @@ index cff8a01b7ea5a875cbc9f03d6739e284080e0307..750ac348b59cae99cad515f9ed022383
                  <PanelTabCloseButton
                    label={closeTerminalLabel}
                    onClick={() => onCloseTerminal(terminalId)}
-@@ -1746,6 +1776,11 @@ function TerminalSidebarGroup({
+@@ -1745,6 +1774,11 @@ function TerminalSidebarGroup({
                  onClick={() => onActiveTerminalChange(terminalId)}
                >
                  <span className="truncate">{terminalLabel}</span>
@@ -707,7 +715,7 @@ index cff8a01b7ea5a875cbc9f03d6739e284080e0307..750ac348b59cae99cad515f9ed022383
                </button>
              </div>
            );
-@@ -1785,11 +1820,24 @@ export default function ThreadTerminalDrawer({
+@@ -1784,11 +1818,24 @@ export default function ThreadTerminalDrawer({
    keybindings,
    terminalLabelsById,
    terminalLaunchLocationsById,
@@ -732,7 +740,7 @@ index cff8a01b7ea5a875cbc9f03d6739e284080e0307..750ac348b59cae99cad515f9ed022383
    const terminalArea = workspaceAreaProps("terminal", 5, gt`Terminal`);
    const isPanel = mode === "panel";
    const [advancedTypography] = useLocalStorage(
-@@ -1978,12 +2026,14 @@ export default function ThreadTerminalDrawer({
+@@ -1977,12 +2024,14 @@ export default function ThreadTerminalDrawer({
        <X className="size-3.25" />
      </TerminalActionButton>
    );
@@ -749,7 +757,7 @@ index cff8a01b7ea5a875cbc9f03d6739e284080e0307..750ac348b59cae99cad515f9ed022383
      onSplitTerminalVertical();
    };
    const onNewTerminalAction = () => {
-@@ -1991,10 +2041,14 @@ export default function ThreadTerminalDrawer({
+@@ -1990,10 +2039,14 @@ export default function ThreadTerminalDrawer({
      onNewTerminal();
    };
    const confirmCloseTerminal = (terminalId: string) => {
@@ -766,7 +774,7 @@ index cff8a01b7ea5a875cbc9f03d6739e284080e0307..750ac348b59cae99cad515f9ed022383
          onCloseTerminal(terminalId, threadRef);
        }
      });
-@@ -2127,14 +2181,17 @@ export default function ThreadTerminalDrawer({
+@@ -2126,14 +2179,17 @@ export default function ThreadTerminalDrawer({
            <p>
              <T>No terminal sessions for this thread yet.</T>
            </p>
@@ -792,7 +800,7 @@ index cff8a01b7ea5a875cbc9f03d6739e284080e0307..750ac348b59cae99cad515f9ed022383
          </div>
        </aside>
      );
-@@ -2154,7 +2211,7 @@ export default function ThreadTerminalDrawer({
+@@ -2153,7 +2209,7 @@ export default function ThreadTerminalDrawer({
        {!hasTerminalSidebar && (
          <FloatingTerminalToolbar>
            <TerminalActionButton
@@ -801,7 +809,7 @@ index cff8a01b7ea5a875cbc9f03d6739e284080e0307..750ac348b59cae99cad515f9ed022383
              className={`p-1 text-foreground/90 transition-colors ${
                hasReachedSplitLimit
                  ? "cursor-not-allowed opacity-64 hover:bg-transparent"
-@@ -2167,7 +2224,7 @@ export default function ThreadTerminalDrawer({
+@@ -2166,7 +2222,7 @@ export default function ThreadTerminalDrawer({
            </TerminalActionButton>
            <div className="h-4 w-px bg-border/80" />
            <TerminalActionButton
@@ -810,7 +818,7 @@ index cff8a01b7ea5a875cbc9f03d6739e284080e0307..750ac348b59cae99cad515f9ed022383
              className={`p-1 text-foreground/90 transition-colors ${
                hasReachedSplitLimit
                  ? "cursor-not-allowed opacity-64 hover:bg-transparent"
-@@ -2179,17 +2236,20 @@ export default function ThreadTerminalDrawer({
+@@ -2178,17 +2234,20 @@ export default function ThreadTerminalDrawer({
              <SquareSplitVertical className="size-3.25" />
            </TerminalActionButton>
            <div className="h-4 w-px bg-border/80" />
@@ -840,7 +848,7 @@ index cff8a01b7ea5a875cbc9f03d6739e284080e0307..750ac348b59cae99cad515f9ed022383
              className="p-1 text-foreground/90 transition-colors hover:bg-accent"
              onClick={() => confirmCloseTerminal(resolvedActiveTerminalId)}
              label={closeTerminalActionLabel}
-@@ -2220,6 +2280,7 @@ export default function ThreadTerminalDrawer({
+@@ -2219,6 +2278,7 @@ export default function ThreadTerminalDrawer({
                advancedTypography={advancedTypography}
                threadRef={threadRef}
                threadId={threadId}
@@ -848,7 +856,7 @@ index cff8a01b7ea5a875cbc9f03d6739e284080e0307..750ac348b59cae99cad515f9ed022383
                onAddTerminalContext={onAddTerminalContext}
                visible={visible}
                keybindings={keybindings}
-@@ -2232,7 +2293,7 @@ export default function ThreadTerminalDrawer({
+@@ -2231,7 +2291,7 @@ export default function ThreadTerminalDrawer({
                  {/* Sits above the taller touch resize handle so its buttons keep their taps. */}
                  <div className="inline-flex h-full items-stretch any-pointer-coarse:relative any-pointer-coarse:z-30">
                    <TerminalActionButton
@@ -857,7 +865,7 @@ index cff8a01b7ea5a875cbc9f03d6739e284080e0307..750ac348b59cae99cad515f9ed022383
                      className={`inline-flex h-full items-center px-1 text-foreground/90 transition-colors ${
                        hasReachedSplitLimit
                          ? "cursor-not-allowed opacity-64 hover:bg-transparent"
-@@ -2244,7 +2305,7 @@ export default function ThreadTerminalDrawer({
+@@ -2243,7 +2303,7 @@ export default function ThreadTerminalDrawer({
                      <SquareSplitHorizontal className="size-3.25" />
                    </TerminalActionButton>
                    <TerminalActionButton
@@ -866,7 +874,7 @@ index cff8a01b7ea5a875cbc9f03d6739e284080e0307..750ac348b59cae99cad515f9ed022383
                      className={`inline-flex h-full items-center border-l border-border/70 px-1 text-foreground/90 transition-colors ${
                        hasReachedSplitLimit
                          ? "cursor-not-allowed opacity-64 hover:bg-transparent"
-@@ -2263,8 +2324,9 @@ export default function ThreadTerminalDrawer({
+@@ -2262,8 +2322,9 @@ export default function ThreadTerminalDrawer({
                    >
                      <Plus className="size-3.25" />
                    </TerminalActionButton>
@@ -877,7 +885,7 @@ index cff8a01b7ea5a875cbc9f03d6739e284080e0307..750ac348b59cae99cad515f9ed022383
                      className="inline-flex h-full items-center border-l border-border/70 px-1 text-foreground/90 transition-colors hover:bg-accent/70"
                      onClick={() => confirmCloseTerminal(resolvedActiveTerminalId)}
                      label={closeTerminalActionLabel}
-@@ -2284,7 +2346,8 @@ export default function ThreadTerminalDrawer({
+@@ -2283,7 +2344,8 @@ export default function ThreadTerminalDrawer({
                      showHeader={showGroupHeaders}
                      terminalLabelById={terminalLabelById}
                      closeShortcutLabel={closeShortcutLabel}
@@ -888,10 +896,10 @@ index cff8a01b7ea5a875cbc9f03d6739e284080e0307..750ac348b59cae99cad515f9ed022383
                      onCloseTerminal={confirmCloseTerminal}
                    />
 diff --git a/apps/web/src/components/chat/useChatTerminalActions.ts b/apps/web/src/components/chat/useChatTerminalActions.ts
-index 3970865c25e8beb5cd4dff5f7c4503f4eab2cae2..29c36575fd3ccb3f5ad109a2376f28d1b14409a2 100644
+index c49835776f8b0b15e51ba5b943a809aced851e35..19a2c0051f3b75edc2af23ecfb0d505c1fa4268e 100644
 --- a/apps/web/src/components/chat/useChatTerminalActions.ts
 +++ b/apps/web/src/components/chat/useChatTerminalActions.ts
-@@ -137,6 +137,14 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
+@@ -134,6 +134,14 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
      null;
    const hasReachedSplitLimit =
      (activeTerminalGroup?.terminalIds.length ?? 0) >= MAX_TERMINALS_PER_GROUP;
@@ -906,7 +914,7 @@ index 3970865c25e8beb5cd4dff5f7c4503f4eab2cae2..29c36575fd3ccb3f5ad109a2376f28d1
    /*__HOOK__*/
    const addTerminalContextToDraft = (selection: TerminalContextSelection) => {
      composerRef.current?.addTerminalContext(selection);
-@@ -181,6 +189,22 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
+@@ -178,6 +186,22 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
    const toggleTerminalVisibilityStable = useStableCallback(toggleTerminalVisibility);
    const splitTerminal = (direction: "horizontal" | "vertical" = "horizontal") => {
      if (!activeThreadRef || hasReachedSplitLimit) return;
@@ -929,7 +937,7 @@ index 3970865c25e8beb5cd4dff5f7c4503f4eab2cae2..29c36575fd3ccb3f5ad109a2376f28d1
      const launched = terminalActions.launchTerminal({
        place: (terminalId) =>
          direction === "vertical"
-@@ -203,7 +227,7 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
+@@ -200,7 +224,7 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
    };
    const createNewTerminalStable = useStableCallback(createNewTerminal);
    const closeTerminal = (terminalId: string) => {
@@ -938,7 +946,7 @@ index 3970865c25e8beb5cd4dff5f7c4503f4eab2cae2..29c36575fd3ccb3f5ad109a2376f28d1
      terminalActions.closeTerminalSession(terminalId, activeThreadRef);
      storeCloseTerminal(activeThreadRef, terminalId);
      focusActiveDrawerTerminal(activeThreadRef);
-@@ -238,7 +262,7 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
+@@ -235,7 +259,7 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
              // another window started; the helper drops panel-owned and setup-script shells.
              drawerTerminalIds: [
                ...new Set([...terminalUiState.terminalIds, ...activeServerOrderedTerminalIds]),
@@ -947,7 +955,7 @@ index 3970865c25e8beb5cd4dff5f7c4503f4eab2cae2..29c36575fd3ccb3f5ad109a2376f28d1
              activeTerminalId: terminalUiState.activeTerminalId,
              panelTerminalIds,
              runningTerminalIds,
-@@ -391,12 +415,10 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
+@@ -390,12 +414,10 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
    };
    const closePanelTerminalStable = useStableCallback(closePanelTerminal);
    const requestCloseTerminal = (terminalId: string) => {
@@ -962,7 +970,7 @@ index 3970865c25e8beb5cd4dff5f7c4503f4eab2cae2..29c36575fd3ccb3f5ad109a2376f28d1
      });
    };
    const requestCloseTerminalStable = useStableCallback(requestCloseTerminal);
-@@ -433,23 +455,30 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
+@@ -432,23 +454,30 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
        return cycleThreadTerminal(activeThreadRef, terminalFocusOwner, "next");
      },
      "terminal.split": ({ terminalFocusOwner }) => {
@@ -999,7 +1007,7 @@ index 3970865c25e8beb5cd4dff5f7c4503f4eab2cae2..29c36575fd3ccb3f5ad109a2376f28d1
      },
      "terminal.new": ({ terminalFocusOwner }) => {
 diff --git a/apps/web/src/components/settings/ProjectSettingsPanel.browser.test.tsx b/apps/web/src/components/settings/ProjectSettingsPanel.browser.test.tsx
-index 5ef44e6c5a25a346ac759d754541219ce2b8dcf6..d5f55a56dbe3c8e2ef7588032ab2e6e6ad56efa6 100644
+index 22c9a0fc019964d51216f3b318d7e0b884e96d0f..462238c82abf5ae1025dcc1289b5a5c597d1b0f9 100644
 --- a/apps/web/src/components/settings/ProjectSettingsPanel.browser.test.tsx
 +++ b/apps/web/src/components/settings/ProjectSettingsPanel.browser.test.tsx
 @@ -1,4 +1,5 @@
@@ -1008,15 +1016,16 @@ index 5ef44e6c5a25a346ac759d754541219ce2b8dcf6..d5f55a56dbe3c8e2ef7588032ab2e6e6
  import type {
    DeleteProjectInput,
    UpdateProjectInput,
-@@ -10,6 +11,7 @@ import {
-   EnvironmentId,
-   ProjectId,
-   ProviderInstanceId,
-+  ThreadId,
+@@ -9,7 +10,7 @@ import {
    type AuthEnvironmentScope,
    type AuthSessionState,
- } from "@t3tools/contracts";
-@@ -53,6 +55,8 @@ const state = vi.hoisted(() => ({
+ } from "@t3tools/contracts/auth";
+-import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
++import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+ import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+ import { DEFAULT_SERVER_SETTINGS, DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+ import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
+@@ -52,6 +53,8 @@ const state = vi.hoisted(() => ({
    clearDraft: vi.fn(),
    toast: vi.fn(),
    refreshFavicon: vi.fn(),
@@ -1025,7 +1034,7 @@ index 5ef44e6c5a25a346ac759d754541219ce2b8dcf6..d5f55a56dbe3c8e2ef7588032ab2e6e6
  }));
  
  // Session grants come from the server; each test drives them through these atoms.
-@@ -82,7 +86,7 @@ vi.mock(import("~/state/environments"), async (original) => ({
+@@ -81,7 +84,7 @@ vi.mock(import("~/state/environments"), async (original) => ({
  vi.mock(import("~/state/entities"), async (original) => ({
    ...(await original()),
    useProjects: (() => state.projects) as never,
@@ -1034,7 +1043,7 @@ index 5ef44e6c5a25a346ac759d754541219ce2b8dcf6..d5f55a56dbe3c8e2ef7588032ab2e6e6
    useServerConfigs: (() =>
      new Map(
        environments.map((environment) => [environment.environmentId, environment.serverConfig]),
-@@ -122,6 +126,10 @@ vi.mock(import("~/localApi"), async (original) => ({
+@@ -121,6 +124,10 @@ vi.mock(import("~/localApi"), async (original) => ({
    ...(await original()),
    readLocalApi: (() => ({ dialogs: { confirm: state.confirm } })) as never,
  }));
@@ -1045,7 +1054,7 @@ index 5ef44e6c5a25a346ac759d754541219ce2b8dcf6..d5f55a56dbe3c8e2ef7588032ab2e6e6
  vi.mock(import("~/lib/composerDraftUploads"), async (original) => ({
    ...(await original()),
    releaseProjectDraftUploads: state.releaseUploads,
-@@ -225,6 +233,7 @@ function setup() {
+@@ -224,6 +231,7 @@ function setup() {
      );
      return AsyncResult.success(undefined);
    });
@@ -1053,7 +1062,7 @@ index 5ef44e6c5a25a346ac759d754541219ce2b8dcf6..d5f55a56dbe3c8e2ef7588032ab2e6e6
    state.delete.mockResolvedValue(AsyncResult.success(undefined));
    state.confirm.mockResolvedValue(true);
    useComposerDraftStore.setState({ clearProjectDraftThreadId: state.clearDraft });
-@@ -415,6 +424,15 @@ describe("project settings permissions", () => {
+@@ -414,6 +422,15 @@ describe("project settings permissions", () => {
  
    it("removes a writable checkout while removal of the mixed group stays denied", async () => {
      setup();
@@ -1069,7 +1078,7 @@ index 5ef44e6c5a25a346ac759d754541219ce2b8dcf6..d5f55a56dbe3c8e2ef7588032ab2e6e6
      await grant(remoteId, AsyncResult.success(session([])));
      await using screen = await mountPanel();
      const initialHref = screen.router.state.location.href;
-@@ -428,6 +446,9 @@ describe("project settings permissions", () => {
+@@ -427,6 +444,9 @@ describe("project settings permissions", () => {
      });
      await vi.waitFor(() => expect(state.releaseUploads).toHaveBeenCalledOnce());
      expect(state.clearDraft).toHaveBeenCalledOnce();
@@ -1079,36 +1088,15 @@ index 5ef44e6c5a25a346ac759d754541219ce2b8dcf6..d5f55a56dbe3c8e2ef7588032ab2e6e6
      expect(screen.router.state.location.href).toBe(initialHref);
    });
  
-diff --git a/apps/web/src/components/settings/ProjectSettingsPanel.tsx b/apps/web/src/components/settings/ProjectSettingsPanel.tsx
-index 04b7ee4dbf962a0f8255dc8751241d86f3ea4fa0..e0d44aad055473080c86b0ddebd47d51aef7c7c4 100644
---- a/apps/web/src/components/settings/ProjectSettingsPanel.tsx
-+++ b/apps/web/src/components/settings/ProjectSettingsPanel.tsx
-@@ -36,6 +36,7 @@ import { readThreadShells, waitForProjectRemoval } from "../../state/entities";
- import { refreshProjectFaviconUrl } from "../../state/assets";
- import { projectEnvironment } from "../../state/projects";
- import { ProjectFavicon } from "../ProjectFavicon";
-+import { closeThreadRemoteTerminals } from "../terminal/remoteTerminalClose";
- import { Alert, AlertDescription } from "../ui/alert";
- import { Button } from "../ui/button";
- import { Input } from "../ui/input";
-@@ -421,6 +422,9 @@ function ProjectDetail({
-       }
-       const projectRef = scopeProjectRef(member.environmentId, member.id);
-       await waitForProjectRemoval(projectRef);
-+      for (const thread of memberThreads) {
-+        closeThreadRemoteTerminals(scopeThreadRef(thread.environmentId, thread.id));
-+      }
-       releaseProjectDraftUploads(
-         projectRef,
-         memberThreads.map((thread) => scopeThreadRef(thread.environmentId, thread.id)),
 diff --git a/apps/web/src/components/terminal/NewTerminalMachineMenu.tsx b/apps/web/src/components/terminal/NewTerminalMachineMenu.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..eeaaea2de689e42e4dd97f47156fba88f717e2e8
+index 0000000000000000000000000000000000000000..2d2275da99bcd72315da8d04625289fc91f0c064
 --- /dev/null
 +++ b/apps/web/src/components/terminal/NewTerminalMachineMenu.tsx
-@@ -0,0 +1,112 @@
-+import { AuthTerminalOperateScope, type EnvironmentId } from "@t3tools/contracts";
-+import { resolveEnvironmentMachineKind } from "@t3tools/contracts";
+@@ -0,0 +1,113 @@
++import { AuthTerminalOperateScope } from "@t3tools/contracts/auth";
++import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
++import { resolveEnvironmentMachineKind } from "@t3tools/contracts/server";
 +import { T, useGT, useMessages } from "gt-react";
 +import { ChevronDownIcon } from "lucide-react";
 +
@@ -1221,11 +1209,12 @@ index 0000000000000000000000000000000000000000..eeaaea2de689e42e4dd97f47156fba88
 +}
 diff --git a/apps/web/src/components/terminal/RemoteTerminalCloseCoordinator.tsx b/apps/web/src/components/terminal/RemoteTerminalCloseCoordinator.tsx
 new file mode 100644
-index 0000000000000000000000000000000000000000..07854ebc726c9875f230d07435d1368222338015
+index 0000000000000000000000000000000000000000..66c68f2c7bdf914a590b4948c67d1bb78325605d
 --- /dev/null
 +++ b/apps/web/src/components/terminal/RemoteTerminalCloseCoordinator.tsx
-@@ -0,0 +1,28 @@
-+import { AuthTerminalOperateScope, type EnvironmentId } from "@t3tools/contracts";
+@@ -0,0 +1,29 @@
++import { AuthTerminalOperateScope } from "@t3tools/contracts/auth";
++import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 +import { useEffect } from "react";
 +
 +import { useEnvironments } from "../../state/environments";
@@ -1255,12 +1244,12 @@ index 0000000000000000000000000000000000000000..07854ebc726c9875f230d07435d13682
 +}
 diff --git a/apps/web/src/components/terminal/remoteTerminalClose.test.ts b/apps/web/src/components/terminal/remoteTerminalClose.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..b2977c1182bfe2c974b732e366bc7edafd71dfcd
+index 0000000000000000000000000000000000000000..2f35bbbea8d17fa4698db4e5bcd63a80815af8d0
 --- /dev/null
 +++ b/apps/web/src/components/terminal/remoteTerminalClose.test.ts
 @@ -0,0 +1,98 @@
 +import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-+import { EnvironmentId, ThreadId } from "@t3tools/contracts";
++import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 +import { describe, expect, it } from "vite-plus/test";
 +
 +import {
@@ -1359,11 +1348,11 @@ index 0000000000000000000000000000000000000000..b2977c1182bfe2c974b732e366bc7eda
 +});
 diff --git a/apps/web/src/components/terminal/remoteTerminalClose.ts b/apps/web/src/components/terminal/remoteTerminalClose.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..f3629e8b456d6f6012b02e146a26c4746c51c77a
+index 0000000000000000000000000000000000000000..f2804261b4cf2dc1d30c244de3c88739d39f1407
 --- /dev/null
 +++ b/apps/web/src/components/terminal/remoteTerminalClose.ts
 @@ -0,0 +1,26 @@
-+import { AuthTerminalOperateScope } from "@t3tools/contracts";
++import { AuthTerminalOperateScope } from "@t3tools/contracts/auth";
 +import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 +
 +import { appAtomRegistry } from "../../rpc/atomRegistry";
@@ -1391,11 +1380,12 @@ index 0000000000000000000000000000000000000000..f3629e8b456d6f6012b02e146a26c474
 +  });
 diff --git a/apps/web/src/components/terminal/remoteTerminalCloser.ts b/apps/web/src/components/terminal/remoteTerminalCloser.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..83014a8ee0e4cc365669dcbfd3ccb18e34513a33
+index 0000000000000000000000000000000000000000..59da52847a93d08cc9797e31877fe53e6e7f4dfa
 --- /dev/null
 +++ b/apps/web/src/components/terminal/remoteTerminalCloser.ts
-@@ -0,0 +1,45 @@
-+import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
+@@ -0,0 +1,46 @@
++import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
++import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 +
 +import {
 +  type PendingRemoteClose,
@@ -1441,17 +1431,18 @@ index 0000000000000000000000000000000000000000..83014a8ee0e4cc365669dcbfd3ccb18e
 +  return { closeRemoteTerminalSession, closeRemoteTerminalTab, closeThreadRemoteTerminals };
 +}
 diff --git a/apps/web/src/components/terminal/useThreadTerminalActions.ts b/apps/web/src/components/terminal/useThreadTerminalActions.ts
-index 63ae8bffc1609fb352e379e2968831dfa95c08d2..125ae37675eff042deac33001532987a4c4006ea 100644
+index e9e2f7b2b27fd2093f6e9cdcacab2bb2896169f6..75e8fe465ecbbcff267c3775332f44111e28f1e6 100644
 --- a/apps/web/src/components/terminal/useThreadTerminalActions.ts
 +++ b/apps/web/src/components/terminal/useThreadTerminalActions.ts
-@@ -1,13 +1,19 @@
- import {
+@@ -1,10 +1,19 @@
+-import { AuthTerminalOperateScope, AuthTerminalReadScope } from "@t3tools/contracts/auth";
++import {
 +  AuthFilesystemReadScope,
-   AuthTerminalOperateScope,
-   AuthTerminalReadScope,
-+  type EnvironmentId,
-   type ScopedThreadRef,
- } from "@t3tools/contracts";
++  AuthTerminalOperateScope,
++  AuthTerminalReadScope,
++} from "@t3tools/contracts/auth";
++import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+ import type { ScopedThreadRef } from "@t3tools/contracts/environment";
  import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 -import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
 +import { executeAtomQuery, isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
@@ -1465,7 +1456,7 @@ index 63ae8bffc1609fb352e379e2968831dfa95c08d2..125ae37675eff042deac33001532987a
  import { useStableCallback } from "../../hooks/useStableCallback";
  import { randomUUID } from "~/lib/utils";
  import { selectThreadRightPanelState, useRightPanelStore } from "../../rightPanelStore";
-@@ -16,7 +22,12 @@ import { readEnvironmentScope } from "../../state/session";
+@@ -13,7 +22,12 @@ import { readEnvironmentScope } from "../../state/session";
  import { terminalEnvironment } from "../../state/terminal";
  import { useKnownTerminalSessions } from "../../state/terminalSessions";
  import { useAtomCommand } from "../../state/use-atom-command";
@@ -1479,7 +1470,7 @@ index 63ae8bffc1609fb352e379e2968831dfa95c08d2..125ae37675eff042deac33001532987a
  import { closingTerminalIds, holdTerminalIdWhileClosing } from "./closingTerminals";
  import { isLegacyPlainWriteAbort, terminalInputWriter } from "./terminalInputWriter";
  
-@@ -57,6 +68,21 @@ export function useThreadTerminalActions(threadRef: ScopedThreadRef | null) {
+@@ -54,6 +68,21 @@ export function useThreadTerminalActions(threadRef: ScopedThreadRef | null) {
    const canWrite = () =>
      threadRef !== null && readEnvironmentScope(threadRef.environmentId, AuthTerminalOperateScope);
  
@@ -1501,7 +1492,7 @@ index 63ae8bffc1609fb352e379e2968831dfa95c08d2..125ae37675eff042deac33001532987a
    // Server lists lag and colliding ids share a PTY; without read access, suffix ids to avoid unseen sessions.
    const allocateTerminalId = () => {
      const ids = new Set([
-@@ -118,8 +144,76 @@ export function useThreadTerminalActions(threadRef: ScopedThreadRef | null) {
+@@ -115,8 +144,76 @@ export function useThreadTerminalActions(threadRef: ScopedThreadRef | null) {
      return { terminalId, result };
    };
  
@@ -1578,7 +1569,7 @@ index 63ae8bffc1609fb352e379e2968831dfa95c08d2..125ae37675eff042deac33001532987a
      if (!target || !readEnvironmentScope(target.environmentId, AuthTerminalOperateScope)) return;
      const environmentId = target.environmentId;
      const threadId = target.threadId;
-@@ -140,8 +234,9 @@ export function useThreadTerminalActions(threadRef: ScopedThreadRef | null) {
+@@ -137,8 +234,9 @@ export function useThreadTerminalActions(threadRef: ScopedThreadRef | null) {
  
    /** Splits input longer than one `terminal.write`, queued behind input typed into the drawer. */
    const writeToTerminal = async (terminalId: string, data: string, onBlocked: () => void) => {
@@ -1590,7 +1581,7 @@ index 63ae8bffc1609fb352e379e2968831dfa95c08d2..125ae37675eff042deac33001532987a
      const results: Array<Awaited<ReturnType<typeof writeTerminal>>> = [];
      await terminalInputWriter(JSON.stringify([environmentId, threadId, terminalId]))(
        data,
-@@ -167,8 +262,11 @@ export function useThreadTerminalActions(threadRef: ScopedThreadRef | null) {
+@@ -164,8 +262,11 @@ export function useThreadTerminalActions(threadRef: ScopedThreadRef | null) {
  
    return {
      canWrite: useStableCallback(canWrite),
@@ -1602,11 +1593,35 @@ index 63ae8bffc1609fb352e379e2968831dfa95c08d2..125ae37675eff042deac33001532987a
      closeTerminalSession: useStableCallback(closeTerminalSession),
      writeToTerminal: useStableCallback(writeToTerminal),
    };
+diff --git a/apps/web/src/hooks/useRemoveProjectMembers.ts b/apps/web/src/hooks/useRemoveProjectMembers.ts
+index 113fc1ae8d71d09a8107e4418b24fe72b3253c3e..3b5bf37535dc08be172a454fa6729b71ce83b2d7 100644
+--- a/apps/web/src/hooks/useRemoveProjectMembers.ts
++++ b/apps/web/src/hooks/useRemoveProjectMembers.ts
+@@ -4,6 +4,7 @@ import { mapAtomCommandResult, settlePromise } from "@t3tools/client-runtime/sta
+ import { shellSnapshotSequence } from "@t3tools/client-runtime/state/shell";
+ import { useGT, useMessages } from "gt-react";
+ 
++import { closeThreadRemoteTerminals } from "../components/terminal/remoteTerminalClose";
+ import { DraftId, useComposerDraftStore } from "../composerDraftStore";
+ import { releaseProjectDraftUploads } from "../lib/composerDraftUploads";
+ import { readLocalApi } from "../localApi";
+@@ -93,6 +94,11 @@ export function useRemoveProjectMembers() {
+         }
+         removed.push(member);
+         await waitForProjectRemoval(scopeProjectRef(member.environmentId, member.id));
++        for (const thread of projectThreads) {
++          if (thread.environmentId === member.environmentId && thread.projectId === member.id) {
++            closeThreadRemoteTerminals(scopeThreadRef(thread.environmentId, thread.id));
++          }
++        }
+       }
+       return true;
+     };
 diff --git a/apps/web/src/hooks/useRightPanelSurfaceClose.browser.test.tsx b/apps/web/src/hooks/useRightPanelSurfaceClose.browser.test.tsx
-index 2b584004091c112a6e7dd34d509544846a033196..600254666b2aa1d8a1226a57161b2276a5480c32 100644
+index 3eb704054f5663b62d77dd35262c2a8bf31e2fc6..450f94135a48503011c5dd68ebe76a71c4822a2c 100644
 --- a/apps/web/src/hooks/useRightPanelSurfaceClose.browser.test.tsx
 +++ b/apps/web/src/hooks/useRightPanelSurfaceClose.browser.test.tsx
-@@ -68,8 +68,12 @@ vi.mock("../state/terminal", () => ({ terminalEnvironment: { open: {}, close: {}
+@@ -69,8 +69,12 @@ vi.mock("../state/terminal", () => ({ terminalEnvironment: { open: {}, close: {}
  vi.mock("../state/preview", () => ({ previewEnvironment: { close: {} } }));
  vi.mock("../state/threads", () => ({ threadEnvironment: { delete: {} } }));
  vi.mock("../state/shell", () => ({ environmentShell: { stateValueAtom: () => null } }));
@@ -1620,10 +1635,10 @@ index 2b584004091c112a6e7dd34d509544846a033196..600254666b2aa1d8a1226a57161b2276
  
  function setup(mode: "single" | "all") {
 diff --git a/apps/web/src/hooks/useThreadActions.permissions.test.ts b/apps/web/src/hooks/useThreadActions.permissions.test.ts
-index de139bac2bc98080a30b4ec24c096aec04c29323..fda019d43459967ca18f01bcf240a2a2b8fd5632 100644
+index da1bacf1d35174f8a6fa61dcbd6b8e56268d9876..b7db8112ec298ffab4ff5d27c705dd8d41710636 100644
 --- a/apps/web/src/hooks/useThreadActions.permissions.test.ts
 +++ b/apps/web/src/hooks/useThreadActions.permissions.test.ts
-@@ -60,6 +60,8 @@ const state = vi.hoisted(() => ({
+@@ -58,6 +58,8 @@ const state = vi.hoisted(() => ({
    onArchivedSnapshotRead: undefined as (() => void) | undefined,
    archivedSnapshotFails: false,
    sessionLookupFails: false,
@@ -1632,7 +1647,7 @@ index de139bac2bc98080a30b4ec24c096aec04c29323..fda019d43459967ca18f01bcf240a2a2
  }));
  
  vi.mock("gt-react", async (importOriginal) => {
-@@ -93,7 +95,10 @@ vi.mock("../state/use-atom-command", () => ({
+@@ -91,7 +93,10 @@ vi.mock("../state/use-atom-command", () => ({
        state.requests.push({ action, ...request });
        const scope =
          action === "removeWorktree" ? AuthSourceControlWriteScope : AuthOrchestrationOperateScope;
@@ -1644,7 +1659,7 @@ index de139bac2bc98080a30b4ec24c096aec04c29323..fda019d43459967ca18f01bcf240a2a2
          return AsyncResult.failure(Cause.fail(new Error("Server denied the request")));
        }
        state.afterRequest?.(action);
-@@ -194,6 +199,9 @@ vi.mock("../terminalUiStateStore", () => ({
+@@ -192,6 +197,9 @@ vi.mock("../terminalUiStateStore", () => ({
        clearTerminalUiState: () => state.localEffects.push("clear-terminal-ui"),
      }),
  }));
@@ -1654,7 +1669,7 @@ index de139bac2bc98080a30b4ec24c096aec04c29323..fda019d43459967ca18f01bcf240a2a2
  vi.mock("../uiStateStore", () => ({
    useUiStateStore: (select: (store: unknown) => unknown) =>
      select({
-@@ -368,6 +376,8 @@ beforeEach(() => {
+@@ -366,6 +374,8 @@ beforeEach(() => {
    state.onArchivedSnapshotRead = undefined;
    state.archivedSnapshotFails = false;
    state.sessionLookupFails = false;
@@ -1663,7 +1678,7 @@ index de139bac2bc98080a30b4ec24c096aec04c29323..fda019d43459967ca18f01bcf240a2a2
    useRightPanelStore.setState(useRightPanelStore.getInitialState(), true);
    useDiffPanelStore.setState(useDiffPanelStore.getInitialState(), true);
    usePreviewMiniPlayerStore.setState(usePreviewMiniPlayerStore.getInitialState(), true);
-@@ -431,12 +441,18 @@ describe("thread action permissions", () => {
+@@ -429,12 +439,18 @@ describe("thread action permissions", () => {
      expect(threadPanelStatePresence(target)).toEqual(panelStateKept);
      expect(readThreadDetailsExpanded(sideChatRef, "pullRequests")).toBe(true);
      state.scopes.get(secondary)!.add(AuthOrchestrationOperateScope);
@@ -1683,7 +1698,7 @@ index de139bac2bc98080a30b4ec24c096aec04c29323..fda019d43459967ca18f01bcf240a2a2
        "release-uploads:thread",
        "clear-draft:thread",
 diff --git a/apps/web/src/hooks/useThreadActions.ts b/apps/web/src/hooks/useThreadActions.ts
-index e40ee35a9837a9b7dd56ea3648b04493466782a4..56e89467b6b8ab6b07c18648bdfeadb742b4fbb6 100644
+index 5256fbe1858b4e55ccf36f167350f426b28df5f5..75dd95c4d6c63fe97d46ba141d676ebd6f1c72b7 100644
 --- a/apps/web/src/hooks/useThreadActions.ts
 +++ b/apps/web/src/hooks/useThreadActions.ts
 @@ -74,6 +74,7 @@ import { clearThreadPreviewState } from "../previewStateStore";
@@ -1719,10 +1734,10 @@ index e40ee35a9837a9b7dd56ea3648b04493466782a4..56e89467b6b8ab6b07c18648bdfeadb7
      clearDeletedThreadPanelState(threadRef);
  
 diff --git a/apps/web/src/hooks/useThreadActions.undo.test.ts b/apps/web/src/hooks/useThreadActions.undo.test.ts
-index 54d6d7db5ca78e4b4d9b5ea88981940331423e95..73b73e7ab3839dd6e25774e873db9f9f633d0594 100644
+index 2cc692a1d051035e467122c75c0f7e749c9ce523..2ef161988794611e38c349f9b8337ff7466405ba 100644
 --- a/apps/web/src/hooks/useThreadActions.undo.test.ts
 +++ b/apps/web/src/hooks/useThreadActions.undo.test.ts
-@@ -57,7 +57,12 @@ vi.mock("./useHandleNewThread", () => ({
+@@ -59,7 +59,12 @@ vi.mock("./useHandleNewThread", () => ({
  }));
  vi.mock("../composerDraftStore", () => ({ useComposerDraftStore: () => vi.fn() }));
  vi.mock("../lib/composerDraftUploads", () => ({ releaseComposerDraftUploads: vi.fn() }));
@@ -1737,13 +1752,13 @@ index 54d6d7db5ca78e4b4d9b5ea88981940331423e95..73b73e7ab3839dd6e25774e873db9f9f
  vi.mock("../lib/announce", () => ({ announce: vi.fn(), cancelAnnouncement: vi.fn() }));
  vi.mock("../lib/archivedThreadsState", () => ({
 diff --git a/apps/web/src/i18n/translations/de.json b/apps/web/src/i18n/translations/de.json
-index 711e1b6083d0ad2d1e71ad0b8ec089dbe1d27298..b75fec940abaece2302570b41170ed8c110fb400 100644
+index 05877bf7240e59de8e3b432a4e4031f503911333..494124516e359b63a1c051ae3f69325a1c8fdc53 100644
 --- a/apps/web/src/i18n/translations/de.json
 +++ b/apps/web/src/i18n/translations/de.json
-@@ -22413,6 +22413,11 @@
-     ["version"],
-     " erneut über die Update-Schaltfläche."
-   ],
+@@ -12347,6 +12347,11 @@
+   "a7be9c004ebea0fa": ["Nach ", ["minutes"], " Minuten nicht zurück"],
+   "2d7f09fb99b5c4a9": "Update wurde nicht angewendet",
+   "03deefc7f37055c1": ["T3 Code ist noch auf ", ["current"], ". Installiere ", ["version"], " erneut über die Update-Schaltfläche."],
 +  "7daed4010c9cb2fd": "No terminal access",
 +  "9f6b439458af058c": "Connecting",
 +  "501d7884a2ee240a": "New Terminal on…",
@@ -1751,15 +1766,15 @@ index 711e1b6083d0ad2d1e71ad0b8ec089dbe1d27298..b75fec940abaece2302570b41170ed8c
 +  "21a392236b8f4581": "This thread",
    "9e415f0ae5ad30e1": "Anbieter-Update unterbrochen",
    "aed147971ae54e39": "Kopieren fehlgeschlagen",
-   "6f1987ad33d55517": ["Sättigung und Helligkeit von ", ["label"]],
+   "72d1c7bd9f9a10ec": "Vorheriger Monat",
 diff --git a/apps/web/src/i18n/translations/en.json b/apps/web/src/i18n/translations/en.json
-index 941ec54a1f5f312d58a18ba9ae413e975c8bf947..470218efe282c48bff6e3e1bf53d0af561d438ff 100644
+index 1dc6b17f05ce2b3e934c41d608fa5ec18c27cabd..2d2d95a02df91e6f9d3171f2ac6b5544c5a0c15d 100644
 --- a/apps/web/src/i18n/translations/en.json
 +++ b/apps/web/src/i18n/translations/en.json
-@@ -22055,6 +22055,11 @@
-     ["version"],
-     " again from the update button."
-   ],
+@@ -11563,6 +11563,11 @@
+   "a7be9c004ebea0fa": ["Not back after ", ["minutes"], " minutes"],
+   "2d7f09fb99b5c4a9": "Update did not apply",
+   "03deefc7f37055c1": ["T3 Code is still on ", ["current"], ". Install ", ["version"], " again from the update button."],
 +  "7daed4010c9cb2fd": "No terminal access",
 +  "9f6b439458af058c": "Connecting",
 +  "501d7884a2ee240a": "New Terminal on…",
@@ -1767,15 +1782,15 @@ index 941ec54a1f5f312d58a18ba9ae413e975c8bf947..470218efe282c48bff6e3e1bf53d0af5
 +  "21a392236b8f4581": "This thread",
    "9e415f0ae5ad30e1": "Provider update interrupted",
    "aed147971ae54e39": "Failed to copy",
-   "6f1987ad33d55517": [["label"], " saturation and brightness"],
+   "72d1c7bd9f9a10ec": "Previous month",
 diff --git a/apps/web/src/i18n/translations/es.json b/apps/web/src/i18n/translations/es.json
-index be35a9710f5b6ed3a231046ab38aa244b0b1e17e..4cc568d0c8bd27fd0b5cb8bd1410cb52f6169ff3 100644
+index 11b8ca9a6e5e989c571f87e4eb16072ef194d96d..0ee5b66c6f3a55958dfe9fa3721db8e229921add 100644
 --- a/apps/web/src/i18n/translations/es.json
 +++ b/apps/web/src/i18n/translations/es.json
-@@ -22325,6 +22325,11 @@
-     ["version"],
-     " desde el botón de actualizar."
-   ],
+@@ -12093,6 +12093,11 @@
+   "a7be9c004ebea0fa": ["No ha vuelto tras ", ["minutes"], " minutos"],
+   "2d7f09fb99b5c4a9": "No se aplicó la actualización",
+   "03deefc7f37055c1": ["T3 Code sigue en ", ["current"], ". Vuelve a instalar ", ["version"], " desde el botón de actualizar."],
 +  "7daed4010c9cb2fd": "No terminal access",
 +  "9f6b439458af058c": "Connecting",
 +  "501d7884a2ee240a": "New Terminal on…",
@@ -1783,15 +1798,15 @@ index be35a9710f5b6ed3a231046ab38aa244b0b1e17e..4cc568d0c8bd27fd0b5cb8bd1410cb52
 +  "21a392236b8f4581": "This thread",
    "9e415f0ae5ad30e1": "Actualización del proveedor interrumpida",
    "aed147971ae54e39": "No se pudo copiar",
-   "6f1987ad33d55517": ["Saturación y brillo de ", ["label"]],
+   "72d1c7bd9f9a10ec": "Mes anterior",
 diff --git a/apps/web/src/i18n/translations/fr.json b/apps/web/src/i18n/translations/fr.json
-index f4c7f53a6cf65e90c6457ed305cc0e9e987b5b1e..24e4cdb019fe22f44a4ac9d73abffed8d35c3bef 100644
+index b4d827a05c07e99eb036361c49c803a0b7fe37be..794d6689c0aab4ef3f127b9bc6bdc3a2f1965846 100644
 --- a/apps/web/src/i18n/translations/fr.json
 +++ b/apps/web/src/i18n/translations/fr.json
-@@ -22443,6 +22443,11 @@
-     ["version"],
-     " depuis le bouton de mise à jour."
-   ],
+@@ -12156,6 +12156,11 @@
+   "a7be9c004ebea0fa": ["Pas revenu après ", ["minutes"], " minutes"],
+   "2d7f09fb99b5c4a9": "La mise à jour ne s’est pas appliquée",
+   "03deefc7f37055c1": ["T3 Code est toujours en ", ["current"], ". Installez à nouveau ", ["version"], " depuis le bouton de mise à jour."],
 +  "7daed4010c9cb2fd": "No terminal access",
 +  "9f6b439458af058c": "Connecting",
 +  "501d7884a2ee240a": "New Terminal on…",
@@ -1799,15 +1814,15 @@ index f4c7f53a6cf65e90c6457ed305cc0e9e987b5b1e..24e4cdb019fe22f44a4ac9d73abffed8
 +  "21a392236b8f4581": "This thread",
    "9e415f0ae5ad30e1": "Mise à jour du fournisseur interrompue",
    "aed147971ae54e39": "Échec de la copie",
-   "6f1987ad33d55517": ["Saturation et luminosité de ", ["label"]],
+   "72d1c7bd9f9a10ec": "Mois précédent",
 diff --git a/apps/web/src/i18n/translations/ja.json b/apps/web/src/i18n/translations/ja.json
-index fe544314e3918dca859e714a91595bb31ca038ed..67e770f0289483ccc487bc756edcf9c16108473b 100644
+index d3f1d38becb6170d2421098b1149f9ffba2e8e78..61858f7c30ce6df1645181c474fe76b66f268a64 100644
 --- a/apps/web/src/i18n/translations/ja.json
 +++ b/apps/web/src/i18n/translations/ja.json
-@@ -21381,6 +21381,11 @@
-     ["version"],
-     " をインストールしてください。"
-   ],
+@@ -12173,6 +12173,11 @@
+   "a7be9c004ebea0fa": [["minutes"], " 分経っても復帰しません"],
+   "2d7f09fb99b5c4a9": "更新は適用されませんでした",
+   "03deefc7f37055c1": ["T3 Code はまだ ", ["current"], " です。更新ボタンからもう一度 ", ["version"], " をインストールしてください。"],
 +  "7daed4010c9cb2fd": "No terminal access",
 +  "9f6b439458af058c": "Connecting",
 +  "501d7884a2ee240a": "New Terminal on…",
@@ -1815,15 +1830,15 @@ index fe544314e3918dca859e714a91595bb31ca038ed..67e770f0289483ccc487bc756edcf9c1
 +  "21a392236b8f4581": "This thread",
    "9e415f0ae5ad30e1": "プロバイダーの更新が中断されました",
    "aed147971ae54e39": "コピーできませんでした",
-   "6f1987ad33d55517": [["label"], " の彩度と明度"],
+   "72d1c7bd9f9a10ec": "前の月",
 diff --git a/apps/web/src/i18n/translations/ko.json b/apps/web/src/i18n/translations/ko.json
-index 4598e0e406b17ff0f661b045fd9be192d6758216..3b86e7f99246d08d570c57c3d8187590ea72fc21 100644
+index 4c2ceb39ff25f4f80992f8e4fa74c7306e1d24ba..6f5042301bcfe92771b245011b5da6799ceb4a7e 100644
 --- a/apps/web/src/i18n/translations/ko.json
 +++ b/apps/web/src/i18n/translations/ko.json
-@@ -21228,6 +21228,11 @@
-     ["version"],
-     "을(를) 다시 설치하세요."
-   ],
+@@ -11337,6 +11337,11 @@
+   "a7be9c004ebea0fa": [["minutes"], "분이 지나도 돌아오지 않음"],
+   "2d7f09fb99b5c4a9": "업데이트가 적용되지 않았습니다",
+   "03deefc7f37055c1": ["T3 Code가 아직 ", ["current"], "입니다. 업데이트 버튼에서 ", ["version"], "을(를) 다시 설치하세요."],
 +  "7daed4010c9cb2fd": "No terminal access",
 +  "9f6b439458af058c": "Connecting",
 +  "501d7884a2ee240a": "New Terminal on…",
@@ -1831,15 +1846,15 @@ index 4598e0e406b17ff0f661b045fd9be192d6758216..3b86e7f99246d08d570c57c3d8187590
 +  "21a392236b8f4581": "This thread",
    "9e415f0ae5ad30e1": "제공자 업데이트가 중단되었습니다",
    "aed147971ae54e39": "복사하지 못했습니다",
-   "6f1987ad33d55517": [["label"], " 채도 및 밝기"],
+   "72d1c7bd9f9a10ec": "이전 달",
 diff --git a/apps/web/src/i18n/translations/pl.json b/apps/web/src/i18n/translations/pl.json
-index c40e139d9420fff9c23ecc37713e901cf8c736d8..7441390b7ee03499e0f2ef1339c02f579417130c 100644
+index cc1ccd2807777d6703753da11ba266992a4b1216..aa7c4f0adf2b883c10e5bd0680e99c07aacd43fd 100644
 --- a/apps/web/src/i18n/translations/pl.json
 +++ b/apps/web/src/i18n/translations/pl.json
-@@ -24015,6 +24015,11 @@
-     ["version"],
-     " ponownie z przycisku aktualizacji."
-   ],
+@@ -12823,6 +12823,11 @@
+   "a7be9c004ebea0fa": ["Nie wróciła po ", ["minutes"], " minutach"],
+   "2d7f09fb99b5c4a9": "Aktualizacja nie została zastosowana",
+   "03deefc7f37055c1": ["T3 Code jest nadal na ", ["current"], ". Zainstaluj ", ["version"], " ponownie z przycisku aktualizacji."],
 +  "7daed4010c9cb2fd": "No terminal access",
 +  "9f6b439458af058c": "Connecting",
 +  "501d7884a2ee240a": "New Terminal on…",
@@ -1847,15 +1862,15 @@ index c40e139d9420fff9c23ecc37713e901cf8c736d8..7441390b7ee03499e0f2ef1339c02f57
 +  "21a392236b8f4581": "This thread",
    "9e415f0ae5ad30e1": "Aktualizacja dostawcy przerwana",
    "aed147971ae54e39": "Nie udało się skopiować",
-   "6f1987ad33d55517": ["Nasycenie i jasność: ", ["label"]],
+   "72d1c7bd9f9a10ec": "Poprzedni miesiąc",
 diff --git a/apps/web/src/i18n/translations/pt-BR.json b/apps/web/src/i18n/translations/pt-BR.json
-index ad3a61e531884f2bbff02bff1151607140e00d94..d6768c5788b718fcc4f66bbef16dae19e9a4b683 100644
+index 406add49bdf5248a587c02299db9975aa34afb4b..e588d70738552e771454e18df61c86e4438e8257 100644
 --- a/apps/web/src/i18n/translations/pt-BR.json
 +++ b/apps/web/src/i18n/translations/pt-BR.json
-@@ -22352,6 +22352,11 @@
-     ["version"],
-     " novamente pelo botão de atualização."
-   ],
+@@ -12055,6 +12055,11 @@
+   "a7be9c004ebea0fa": ["Não voltou após ", ["minutes"], " minutos"],
+   "2d7f09fb99b5c4a9": "A atualização não foi aplicada",
+   "03deefc7f37055c1": ["O T3 Code ainda está na ", ["current"], ". Instale a ", ["version"], " novamente pelo botão de atualização."],
 +  "7daed4010c9cb2fd": "No terminal access",
 +  "9f6b439458af058c": "Connecting",
 +  "501d7884a2ee240a": "New Terminal on…",
@@ -1863,15 +1878,15 @@ index ad3a61e531884f2bbff02bff1151607140e00d94..d6768c5788b718fcc4f66bbef16dae19
 +  "21a392236b8f4581": "This thread",
    "9e415f0ae5ad30e1": "Atualização do provedor interrompida",
    "aed147971ae54e39": "Falha ao copiar",
-   "6f1987ad33d55517": ["Saturação e brilho de ", ["label"]],
+   "72d1c7bd9f9a10ec": "Mês anterior",
 diff --git a/apps/web/src/i18n/translations/ru.json b/apps/web/src/i18n/translations/ru.json
-index e554b552964720842383c2c2c4d426d315dfcca5..cf40a101f40f562e430f76e4e1593fde53968b75 100644
+index fc43c973ea7323d58cd585fd677c49ab9d63c21f..3f62f1d80368f56c39aeb1fc4349b6c8976dbaf2 100644
 --- a/apps/web/src/i18n/translations/ru.json
 +++ b/apps/web/src/i18n/translations/ru.json
-@@ -23828,6 +23828,11 @@
-     ["version"],
-     " снова с помощью кнопки обновления."
-   ],
+@@ -12781,6 +12781,11 @@
+   "a7be9c004ebea0fa": ["Не вернулся через ", ["minutes"], " мин"],
+   "2d7f09fb99b5c4a9": "Обновление не применилось",
+   "03deefc7f37055c1": ["T3 Code всё ещё на ", ["current"], ". Установите ", ["version"], " снова с помощью кнопки обновления."],
 +  "7daed4010c9cb2fd": "No terminal access",
 +  "9f6b439458af058c": "Connecting",
 +  "501d7884a2ee240a": "New Terminal on…",
@@ -1879,15 +1894,15 @@ index e554b552964720842383c2c2c4d426d315dfcca5..cf40a101f40f562e430f76e4e1593fde
 +  "21a392236b8f4581": "This thread",
    "9e415f0ae5ad30e1": "Обновление провайдера прервано",
    "aed147971ae54e39": "Не удалось скопировать",
-   "6f1987ad33d55517": ["Насыщенность и яркость ", ["label"]],
+   "72d1c7bd9f9a10ec": "Предыдущий месяц",
 diff --git a/apps/web/src/i18n/translations/sv.json b/apps/web/src/i18n/translations/sv.json
-index 1a1a6b420b3faab631570a3c1da2b3ef9f5ae0f5..590e4d2e21496dd7ddd58eec38ef7b3ef4844f12 100644
+index 6cc82703caf65f12e9e2b3579ac86b73b4053bfb..23b9c248f182abcd9e1948f0f20a3df072532b59 100644
 --- a/apps/web/src/i18n/translations/sv.json
 +++ b/apps/web/src/i18n/translations/sv.json
-@@ -22208,6 +22208,11 @@
-     ["version"],
-     " igen med uppdateringsknappen."
-   ],
+@@ -11837,6 +11837,11 @@
+   "a7be9c004ebea0fa": ["Inte tillbaka efter ", ["minutes"], " minuter"],
+   "2d7f09fb99b5c4a9": "Uppdateringen tillämpades inte",
+   "03deefc7f37055c1": ["T3 Code har fortfarande ", ["current"], ". Installera ", ["version"], " igen med uppdateringsknappen."],
 +  "7daed4010c9cb2fd": "No terminal access",
 +  "9f6b439458af058c": "Connecting",
 +  "501d7884a2ee240a": "New Terminal on…",
@@ -1895,15 +1910,15 @@ index 1a1a6b420b3faab631570a3c1da2b3ef9f5ae0f5..590e4d2e21496dd7ddd58eec38ef7b3e
 +  "21a392236b8f4581": "This thread",
    "9e415f0ae5ad30e1": "Leverantörsuppdateringen avbröts",
    "aed147971ae54e39": "Kunde inte kopiera",
-   "6f1987ad33d55517": ["Mättnad och ljusstyrka för ", ["label"]],
+   "72d1c7bd9f9a10ec": "Föregående månad",
 diff --git a/apps/web/src/i18n/translations/zh.json b/apps/web/src/i18n/translations/zh.json
-index c703580b75710f61a4d1b4a473e69f4c1fbc91d4..827ea73ccb7416a63a7a174f4933ce00d909cbe6 100644
+index 5a59b5403b51d0a5edda9411bd292e364851e39d..bde29b77fcd8239ed3847e25b049999df056f15c 100644
 --- a/apps/web/src/i18n/translations/zh.json
 +++ b/apps/web/src/i18n/translations/zh.json
-@@ -20854,6 +20854,11 @@
-     ["version"],
-     "。"
-   ],
+@@ -11121,6 +11121,11 @@
+   "a7be9c004ebea0fa": [["minutes"], " 分钟后仍未恢复"],
+   "2d7f09fb99b5c4a9": "更新未生效",
+   "03deefc7f37055c1": ["T3 Code 仍为 ", ["current"], "。请通过更新按钮重新安装 ", ["version"], "。"],
 +  "7daed4010c9cb2fd": "No terminal access",
 +  "9f6b439458af058c": "Connecting",
 +  "501d7884a2ee240a": "New Terminal on…",
@@ -1911,9 +1926,9 @@ index c703580b75710f61a4d1b4a473e69f4c1fbc91d4..827ea73ccb7416a63a7a174f4933ce00
 +  "21a392236b8f4581": "This thread",
    "9e415f0ae5ad30e1": "提供方更新已中断",
    "aed147971ae54e39": "复制失败",
-   "6f1987ad33d55517": [["label"], " 饱和度与亮度"],
+   "72d1c7bd9f9a10ec": "上个月",
 diff --git a/apps/web/src/routes/__root.tsx b/apps/web/src/routes/__root.tsx
-index 40996cdbbdad6b3a5c1164f8da93c07384c2bfd1..f919c8d624b63abeb00adb36f93defeab0efce04 100644
+index f2caa88f241c471aa5f0af398e3214b30033ab0b..92896ff2b41888d864d909165ff6902da3cd7362 100644
 --- a/apps/web/src/routes/__root.tsx
 +++ b/apps/web/src/routes/__root.tsx
 @@ -43,6 +43,7 @@ import { isShellLessPage } from "../components/sidebar/mainAppLocation";
@@ -1933,10 +1948,10 @@ index 40996cdbbdad6b3a5c1164f8da93c07384c2bfd1..f919c8d624b63abeb00adb36f93defea
        <UseInAnotherAppDialogHost />
        {import.meta.env.DEV && primaryEnvironmentAuthenticated ? <DevReplayHost /> : null}
 diff --git a/apps/web/src/state/terminalSessions.test.ts b/apps/web/src/state/terminalSessions.test.ts
-index 8cd6b1a926ebce7585af2d56ac2dc27d90e9277a..ee346e5701385b3113cdd497bd6b5b1523071cee 100644
+index 050c7c0dc73e41b9eccead0f00e25d82347d3533..c4802f2498bf56632e3732e21108204daeb48f84 100644
 --- a/apps/web/src/state/terminalSessions.test.ts
 +++ b/apps/web/src/state/terminalSessions.test.ts
-@@ -106,6 +106,15 @@ describe("selectKnownTerminalSessions", () => {
+@@ -108,6 +108,15 @@ describe("selectKnownTerminalSessions", () => {
      ).toBe("Renamed");
      expect(selectKnownTerminalSessions([other], environmentA, threadA)).toEqual([]);
      expect(selectKnownTerminalSessions([other], environmentA, threadB)).toBe(beforeB);
@@ -1953,10 +1968,10 @@ index 8cd6b1a926ebce7585af2d56ac2dc27d90e9277a..ee346e5701385b3113cdd497bd6b5b15
  });
  
 diff --git a/apps/web/src/state/terminalSessions.ts b/apps/web/src/state/terminalSessions.ts
-index 0aff8f9421262bf13eba68639416ce18e2d8b99f..09c5ad06532fa47ff133643f5e948e6da5f4a4c7 100644
+index 5486cb627a72a4542e49da74531c8e02648cf074..4ea31a369725022f6cbe1b3323e8e1b1833ecd8b 100644
 --- a/apps/web/src/state/terminalSessions.ts
 +++ b/apps/web/src/state/terminalSessions.ts
-@@ -105,7 +105,11 @@ export function selectKnownTerminalSessions(
+@@ -101,7 +101,11 @@ export function selectKnownTerminalSessions(
    let views = index.views.get(environmentId);
    const cached = views?.get(threadId);
    if (cached) return cached;
@@ -1970,11 +1985,11 @@ index 0aff8f9421262bf13eba68639416ce18e2d8b99f..09c5ad06532fa47ff133643f5e948e6d
  
    const anchor = summaries[0]!;
 diff --git a/apps/web/src/terminalUiStateStore.test.ts b/apps/web/src/terminalUiStateStore.test.ts
-index d4f32e5a34248138b99b15b20451147e68cc0f5d..8df27a3ad5509c979e58ede73a0dea64353accde 100644
+index b77860fe6efc3f6290f5140546d0b55980d1dbba..2e845cffc61b8248463fae0598ed7df245898e83 100644
 --- a/apps/web/src/terminalUiStateStore.test.ts
 +++ b/apps/web/src/terminalUiStateStore.test.ts
 @@ -2,7 +2,11 @@ import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environ
- import { ThreadId } from "@t3tools/contracts";
+ import { ThreadId } from "@t3tools/contracts/baseSchemas";
  import { beforeEach, describe, expect, it } from "vite-plus/test";
  
 -import { selectThreadTerminalUiState, useTerminalUiStateStore } from "./terminalUiStateStore";
@@ -2026,17 +2041,16 @@ index d4f32e5a34248138b99b15b20451147e68cc0f5d..8df27a3ad5509c979e58ede73a0dea64
      const store = useTerminalUiStateStore.getState();
      store.newTerminal(THREAD_REF, "terminal-only");
 diff --git a/apps/web/src/terminalUiStateStore.ts b/apps/web/src/terminalUiStateStore.ts
-index e10ad020461c5d2dda8e1f2e8d966a91bf486e26..d278bb0a6d7f10e79586db37b9563767c568b6a3 100644
+index df558202a23b86a1f2f73346ccca2d087d67c6e0..b51a1403d8001dac0ce3de3012d35daaf8582f9d 100644
 --- a/apps/web/src/terminalUiStateStore.ts
 +++ b/apps/web/src/terminalUiStateStore.ts
-@@ -1,5 +1,5 @@
+@@ -1,4 +1,5 @@
  import { parseScopedThreadKey, scopedThreadKey } from "@t3tools/client-runtime/environment";
--import { type ScopedThreadRef } from "@t3tools/contracts";
-+import { type EnvironmentId, type ScopedThreadRef } from "@t3tools/contracts";
++import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+ import type { ScopedThreadRef } from "@t3tools/contracts/environment";
  import { create } from "zustand";
  import { createJSONStorage, persist } from "zustand/middleware";
- import { resolveStorage } from "./lib/storage";
-@@ -19,11 +19,35 @@ interface ThreadTerminalUiState {
+@@ -19,11 +20,35 @@ interface ThreadTerminalUiState {
    activeTerminalGroupId: string;
  }
  
@@ -2072,7 +2086,7 @@ index e10ad020461c5d2dda8e1f2e8d966a91bf486e26..d278bb0a6d7f10e79586db37b9563767
  }
  
  function migratePersistedTerminalUiStateStoreState(
-@@ -43,7 +67,17 @@ function migratePersistedTerminalUiStateStoreState(
+@@ -43,7 +68,17 @@ function migratePersistedTerminalUiStateStoreState(
      ),
    );
  
@@ -2091,7 +2105,7 @@ index e10ad020461c5d2dda8e1f2e8d966a91bf486e26..d278bb0a6d7f10e79586db37b9563767
  }
  
  function createTerminalUiStateStorage() {
-@@ -522,6 +556,35 @@ function updateTerminalUiStateByThreadKey(
+@@ -522,6 +557,35 @@ function updateTerminalUiStateByThreadKey(
    };
  }
  
@@ -2127,7 +2141,7 @@ index e10ad020461c5d2dda8e1f2e8d966a91bf486e26..d278bb0a6d7f10e79586db37b9563767
  function updateSuppressedTerminalId(
    suppressedTerminalIdsByThreadKey: Record<string, string[]>,
    threadRef: ScopedThreadRef,
-@@ -588,11 +651,19 @@ interface TerminalUiStateStoreState {
+@@ -588,11 +652,19 @@ interface TerminalUiStateStoreState {
    serverObservationsByThreadKey: Record<string, TerminalServerObservation>;
    terminalUiStateByThreadKey: Record<string, ThreadTerminalUiState>;
    suppressedTerminalIdsByThreadKey: Record<string, string[]>;
@@ -2150,7 +2164,7 @@ index e10ad020461c5d2dda8e1f2e8d966a91bf486e26..d278bb0a6d7f10e79586db37b9563767
    ensureTerminal: (
      threadRef: ScopedThreadRef,
      terminalId: string,
-@@ -619,7 +690,8 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
+@@ -619,7 +691,8 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
            if (
              state.terminalUiStateByThreadKey[threadKey] === undefined &&
              state.suppressedTerminalIdsByThreadKey[threadKey] === undefined &&
@@ -2160,7 +2174,7 @@ index e10ad020461c5d2dda8e1f2e8d966a91bf486e26..d278bb0a6d7f10e79586db37b9563767
            ) {
              return state;
            }
-@@ -636,6 +708,10 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
+@@ -636,6 +709,10 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
                state.serverObservationsByThreadKey,
                threadKey,
              ),
@@ -2171,7 +2185,7 @@ index e10ad020461c5d2dda8e1f2e8d966a91bf486e26..d278bb0a6d7f10e79586db37b9563767
            };
          });
  
-@@ -643,6 +719,7 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
+@@ -643,6 +720,7 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
          threadRef: ScopedThreadRef,
          updater: (state: ThreadTerminalUiState) => ThreadTerminalUiState,
          suppression?: { terminalId: string; suppressed: boolean },
@@ -2179,7 +2193,7 @@ index e10ad020461c5d2dda8e1f2e8d966a91bf486e26..d278bb0a6d7f10e79586db37b9563767
        ) => {
          set((state) => {
            const nextTerminalUiStateByThreadKey = updateTerminalUiStateByThreadKey(
-@@ -650,6 +727,12 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
+@@ -650,6 +728,12 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
              threadRef,
              updater,
            );
@@ -2192,7 +2206,7 @@ index e10ad020461c5d2dda8e1f2e8d966a91bf486e26..d278bb0a6d7f10e79586db37b9563767
            const nextSuppressedTerminalIdsByThreadKey = suppression
              ? updateSuppressedTerminalId(
                  state.suppressedTerminalIdsByThreadKey,
-@@ -676,7 +759,8 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
+@@ -676,7 +760,8 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
            if (
              nextTerminalUiStateByThreadKey === state.terminalUiStateByThreadKey &&
              nextSuppressedTerminalIdsByThreadKey === state.suppressedTerminalIdsByThreadKey &&
@@ -2202,7 +2216,7 @@ index e10ad020461c5d2dda8e1f2e8d966a91bf486e26..d278bb0a6d7f10e79586db37b9563767
            ) {
              return state;
            }
-@@ -684,6 +768,7 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
+@@ -684,6 +769,7 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
              terminalUiStateByThreadKey: nextTerminalUiStateByThreadKey,
              suppressedTerminalIdsByThreadKey: nextSuppressedTerminalIdsByThreadKey,
              serverObservationsByThreadKey: nextServerObservationsByThreadKey,
@@ -2210,7 +2224,7 @@ index e10ad020461c5d2dda8e1f2e8d966a91bf486e26..d278bb0a6d7f10e79586db37b9563767
            };
          });
        };
-@@ -692,6 +777,24 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
+@@ -692,6 +778,24 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
          terminalUiStateByThreadKey: {},
          serverObservationsByThreadKey: {},
          suppressedTerminalIdsByThreadKey: {},
@@ -2235,7 +2249,7 @@ index e10ad020461c5d2dda8e1f2e8d966a91bf486e26..d278bb0a6d7f10e79586db37b9563767
          setTerminalOpen: (threadRef, open) => {
            const terminalState = selectThreadTerminalUiState(
              get().terminalUiStateByThreadKey,
-@@ -707,21 +810,27 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
+@@ -707,21 +811,27 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
          },
          setTerminalHeight: (threadRef, height) =>
            updateTerminal(threadRef, (state) => setThreadTerminalHeight(state, height)),
@@ -2278,7 +2292,7 @@ index e10ad020461c5d2dda8e1f2e8d966a91bf486e26..d278bb0a6d7f10e79586db37b9563767
          ensureTerminal: (threadRef, terminalId, options) =>
            updateTerminal(
              threadRef,
-@@ -789,11 +898,21 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
+@@ -789,11 +899,21 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
                [threadKey]: { ids: observedIds, snapshotId },
              };
            }
@@ -2302,7 +2316,7 @@ index e10ad020461c5d2dda8e1f2e8d966a91bf486e26..d278bb0a6d7f10e79586db37b9563767
            }
          },
          clearTerminalUiState: removeTerminalUiState,
-@@ -805,6 +924,7 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
+@@ -805,6 +925,7 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
                  ...Object.keys(state.terminalUiStateByThreadKey),
                  ...Object.keys(state.suppressedTerminalIdsByThreadKey),
                  ...Object.keys(state.serverObservationsByThreadKey),
@@ -2310,7 +2324,7 @@ index e10ad020461c5d2dda8e1f2e8d966a91bf486e26..d278bb0a6d7f10e79586db37b9563767
                ].filter((key) => !activeThreadKeys.has(key)),
              );
              if (orphanedIds.size === 0) {
-@@ -815,15 +935,18 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
+@@ -815,15 +936,18 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
                ...state.suppressedTerminalIdsByThreadKey,
              };
              const serverObservationsByThreadKey = { ...state.serverObservationsByThreadKey };
@@ -2329,7 +2343,7 @@ index e10ad020461c5d2dda8e1f2e8d966a91bf486e26..d278bb0a6d7f10e79586db37b9563767
              };
            }),
        };
-@@ -840,6 +963,8 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
+@@ -840,6 +964,8 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
              ([, observation]) => typeof observation.snapshotId === "string",
            ),
          ),
@@ -2358,7 +2372,7 @@ index dbef783b81ec0f11f2e837458c28d085ca21005f..a59f885999a484537c02e4bc10cf8865
  
  T3 Code launches `fish` with `no-query-term` to avoid startup delays, which overrides universal `fish_features`. To keep custom flags or re-enable `query-term`, export `fish_features` in the environment that launches T3 Code.
 diff --git a/packages/contracts/src/terminal.ts b/packages/contracts/src/terminal.ts
-index f5bac52a393d3fa7fd0e0f4013abbce0c39e3609..c446871c92fe98bec218742bef3b2d36911beafe 100644
+index c6327337427dd2a3a86e9354184571fd02d7375c..aa5df3a4077a7c893855bb47f98e9e4869c79a05 100644
 --- a/packages/contracts/src/terminal.ts
 +++ b/packages/contracts/src/terminal.ts
 @@ -1,5 +1,5 @@
@@ -2368,7 +2382,7 @@ index f5bac52a393d3fa7fd0e0f4013abbce0c39e3609..c446871c92fe98bec218742bef3b2d36
  import { ProviderInstanceId } from "./providerInstance.ts";
  
  export const DEFAULT_TERMINAL_ID = "term-1";
-@@ -254,6 +254,8 @@ export const TerminalOpenInput = Schema.Struct({
+@@ -265,6 +265,8 @@ export const TerminalOpenInput = Schema.Struct({
    env: Schema.optional(TerminalEnvSchema),
    providerInstanceId: Schema.optional(ProviderInstanceId),
    stopOnSettle: Schema.optional(Schema.Boolean),
@@ -2377,7 +2391,7 @@ index f5bac52a393d3fa7fd0e0f4013abbce0c39e3609..c446871c92fe98bec218742bef3b2d36
  });
  export type TerminalOpenInput = typeof TerminalOpenInput.Type;
  
-@@ -278,6 +280,7 @@ export const TerminalAttachInput = Schema.Struct({
+@@ -289,6 +291,7 @@ export const TerminalAttachInput = Schema.Struct({
    env: Schema.optional(TerminalEnvSchema),
    providerInstanceId: Schema.optional(ProviderInstanceId),
    stopOnSettle: Schema.optional(Schema.Boolean),
@@ -2385,7 +2399,7 @@ index f5bac52a393d3fa7fd0e0f4013abbce0c39e3609..c446871c92fe98bec218742bef3b2d36
    restartIfNotRunning: Schema.optional(Schema.Boolean),
    // Resubscriptions preserve stopped terminals; unknown IDs recover after a server restart.
    resume: Schema.optional(Schema.Boolean),
-@@ -391,6 +394,7 @@ export const TerminalSummary = Schema.Struct({
+@@ -402,6 +405,7 @@ export const TerminalSummary = Schema.Struct({
    hasRunningSubprocess: Schema.Boolean,
    label: Schema.String.check(Schema.isMaxLength(128)),
    updatedAt: Schema.String,
