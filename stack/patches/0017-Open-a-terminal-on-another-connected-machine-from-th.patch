@@ -180,22 +180,24 @@ Port to 19fcd0ed0b: __root.tsx: RemoteTerminalCloseCoordinator mounts after upst
 Port to bd4434deca: upstream moved project removal into hooks/useRemoveProjectMembers.ts, which the Projects settings list also uses. The remote terminals of a removed member's threads are closed there once that member's removal landed, so both entry points close them.
 
 Port to 9148f743da8: Combine remote-terminal imports with upstream cross-tab tests; persist pending remote closes as keyed records with a version-five migration so upstream tab merging preserves remote state.
+
+Port to a1ff8260047: the version 5 migration of the saved terminal layout also carries the server listings of version 4, so a terminal that closed while the app was not looking does not come back after the update.
 ---
  apps/server/src/terminal/Manager.test.ts      |  29 ++-
  apps/server/src/terminal/Manager.ts           |   6 +
  .../PersistentThreadTerminals.logic.test.ts   |  21 ++
  .../PersistentThreadTerminals.logic.ts        |  20 ++
- .../components/PersistentThreadTerminals.tsx  |  96 ++++++++-
+ .../components/PersistentThreadTerminals.tsx  |  96 +++++++-
  .../ThreadTerminalDrawer.browser.test.tsx     |   1 +
- .../src/components/ThreadTerminalDrawer.tsx   | 132 +++++++++---
+ .../src/components/ThreadTerminalDrawer.tsx   | 132 ++++++++---
  .../components/chat/useChatTerminalActions.ts |  51 ++++-
- .../ProjectSettingsPanel.browser.test.tsx     |  24 ++-
+ .../ProjectSettingsPanel.browser.test.tsx     |  24 +-
  .../terminal/NewTerminalMachineMenu.tsx       | 113 ++++++++++
  .../RemoteTerminalCloseCoordinator.tsx        |  29 +++
- .../terminal/remoteTerminalClose.test.ts      |  98 +++++++++
+ .../terminal/remoteTerminalClose.test.ts      |  98 ++++++++
  .../terminal/remoteTerminalClose.ts           |  26 +++
  .../terminal/remoteTerminalCloser.ts          |  46 ++++
- .../terminal/useThreadTerminalActions.ts      | 111 +++++++++-
+ .../terminal/useThreadTerminalActions.ts      | 111 ++++++++-
  apps/web/src/hooks/useRemoveProjectMembers.ts |   6 +
  ...useRightPanelSurfaceClose.browser.test.tsx |   4 +
  .../useThreadActions.permissions.test.ts      |  18 +-
@@ -215,11 +217,11 @@ Port to 9148f743da8: Combine remote-terminal imports with upstream cross-tab tes
  apps/web/src/routes/__root.tsx                |   2 +
  apps/web/src/state/terminalSessions.test.ts   |   9 +
  apps/web/src/state/terminalSessions.ts        |   6 +-
- apps/web/src/terminalUiStateStore.test.ts     |  35 ++-
- apps/web/src/terminalUiStateStore.ts          | 202 +++++++++++++++---
+ apps/web/src/terminalUiStateStore.test.ts     |  76 ++++++-
+ apps/web/src/terminalUiStateStore.ts          | 211 +++++++++++++++---
  docs/user/terminal.md                         |   8 +
  packages/contracts/src/terminal.ts            |   6 +-
- 38 files changed, 1067 insertions(+), 98 deletions(-)
+ 38 files changed, 1117 insertions(+), 98 deletions(-)
  create mode 100644 apps/web/src/components/PersistentThreadTerminals.logic.test.ts
  create mode 100644 apps/web/src/components/PersistentThreadTerminals.logic.ts
  create mode 100644 apps/web/src/components/terminal/NewTerminalMachineMenu.tsx
@@ -1987,7 +1989,7 @@ index 5486cb627a72a4542e49da74531c8e02648cf074..4ea31a369725022f6cbe1b3323e8e1b1
  
    const anchor = summaries[0]!;
 diff --git a/apps/web/src/terminalUiStateStore.test.ts b/apps/web/src/terminalUiStateStore.test.ts
-index 638a2ec70324e105b907e355b97dc70baf152c76..d0e6de7dcf741b6d714f52dc42da55507a7c8303 100644
+index 638a2ec70324e105b907e355b97dc70baf152c76..0330dbc456cd30b086009da61271f10986282dc1 100644
 --- a/apps/web/src/terminalUiStateStore.test.ts
 +++ b/apps/web/src/terminalUiStateStore.test.ts
 @@ -3,7 +3,11 @@ import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
@@ -2042,8 +2044,56 @@ index 638a2ec70324e105b907e355b97dc70baf152c76..d0e6de7dcf741b6d714f52dc42da5550
    it("resets to default and clears persisted entry when closing the last terminal", () => {
      const store = useTerminalUiStateStore.getState();
      store.newTerminal(THREAD_REF, "terminal-only");
+@@ -169,6 +202,47 @@ describe("terminalUiStateStore actions", () => {
+     }
+   });
+ 
++  it("keeps version 4 server listings and pending remote closes when it loads them", async () => {
++    const localStorage = createMemoryStorage();
++    vi.stubGlobal("window", { localStorage });
++    const openTab = async () => {
++      vi.resetModules();
++      return (await import("./terminalUiStateStore")).useTerminalUiStateStore;
++    };
++    const storageKey = "t3code:terminal-state:v1";
++    const both = [DEFAULT_THREAD_TERMINAL_ID, "terminal-2"];
++    const pendingClose = {
++      environmentId: EnvironmentId.make("environment-b"),
++      threadId: "thread-1",
++      terminalId: "terminal-remote",
++    };
++    try {
++      const seed = (await openTab()).getState();
++      seed.setTerminalOpen(THREAD_REF, true);
++      seed.splitTerminal(THREAD_REF, "terminal-2");
++      seed.reconcileTerminalIds(THREAD_REF, both, "snapshot-1");
++      const { pendingRemoteClosesByKey: _keyed, ...state } = JSON.parse(
++        localStorage.getItem(storageKey) as string,
++      ).state;
++      localStorage.setItem(
++        storageKey,
++        JSON.stringify({ version: 4, state: { ...state, pendingRemoteCloses: [pendingClose] } }),
++      );
++
++      const updated = await openTab();
++      expect(updated.getState().pendingRemoteCloses).toEqual([pendingClose]);
++      updated
++        .getState()
++        .reconcileTerminalIds(THREAD_REF, [DEFAULT_THREAD_TERMINAL_ID], "snapshot-1");
++      expect(
++        updated.getState().terminalUiStateByThreadKey[scopedThreadKey(THREAD_REF)]?.terminalIds,
++      ).toEqual([DEFAULT_THREAD_TERMINAL_ID]);
++    } finally {
++      vi.unstubAllGlobals();
++      vi.resetModules();
++    }
++  });
++
+   it.each(["the closing tab", "the tab with the older listing"])(
+     "drops a closed terminal after a reload when %s saved last",
+     async (last) => {
 diff --git a/apps/web/src/terminalUiStateStore.ts b/apps/web/src/terminalUiStateStore.ts
-index b1889342ccc19182e9725599b09905d54dbee301..5b08ef534e72d2e5870637177da0c257709ac332 100644
+index b1889342ccc19182e9725599b09905d54dbee301..fa871027d431d9c3183cb76fcaecf89eb762c3f6 100644
 --- a/apps/web/src/terminalUiStateStore.ts
 +++ b/apps/web/src/terminalUiStateStore.ts
 @@ -1,4 +1,5 @@
@@ -2052,7 +2102,7 @@ index b1889342ccc19182e9725599b09905d54dbee301..5b08ef534e72d2e5870637177da0c257
  import type { ScopedThreadRef } from "@t3tools/contracts/environment";
  import { create } from "zustand";
  import { persist } from "zustand/middleware";
-@@ -19,19 +20,45 @@ interface ThreadTerminalUiState {
+@@ -19,19 +20,47 @@ interface ThreadTerminalUiState {
    activeTerminalGroupId: string;
  }
  
@@ -2083,6 +2133,7 @@ index b1889342ccc19182e9725599b09905d54dbee301..5b08ef534e72d2e5870637177da0c257
  interface PersistedTerminalUiStateStoreState {
    terminalUiStateByThreadKey?: Record<string, ThreadTerminalUiState>;
    terminalStateByThreadKey?: Record<string, ThreadTerminalUiState>;
++  serverObservationsByThreadKey?: Record<string, TerminalServerObservation>;
 +  remoteTerminalsByThreadKey?: Record<string, ThreadRemoteTerminals>;
 +  pendingRemoteCloses?: PendingRemoteClose[];
 +  pendingRemoteClosesByKey?: Record<string, PendingRemoteClose>;
@@ -2097,17 +2148,24 @@ index b1889342ccc19182e9725599b09905d54dbee301..5b08ef534e72d2e5870637177da0c257
 -    return { terminalUiStateByThreadKey: {} };
 +    return {
 +      terminalUiStateByThreadKey: {},
++      serverObservationsByThreadKey: {},
 +      remoteTerminalsByThreadKey: {},
 +      pendingRemoteClosesByKey: {},
 +    };
    }
  
    const candidate = persistedState as PersistedTerminalUiStateStoreState;
-@@ -43,7 +70,21 @@ function migratePersistedTerminalUiStateStoreState(
+@@ -43,7 +72,28 @@ function migratePersistedTerminalUiStateStoreState(
      ),
    );
  
 -  return { terminalUiStateByThreadKey };
++  const serverObservationsByThreadKey = Object.fromEntries(
++    Object.entries(candidate.serverObservationsByThreadKey ?? {}).filter(([threadKey]) =>
++      parseScopedThreadKey(threadKey),
++    ),
++  );
++
 +  const remoteTerminalsByThreadKey = Object.fromEntries(
 +    Object.entries(candidate.remoteTerminalsByThreadKey ?? {}).filter(([threadKey]) =>
 +      parseScopedThreadKey(threadKey),
@@ -2116,6 +2174,7 @@ index b1889342ccc19182e9725599b09905d54dbee301..5b08ef534e72d2e5870637177da0c257
 +
 +  return {
 +    terminalUiStateByThreadKey,
++    serverObservationsByThreadKey,
 +    remoteTerminalsByThreadKey,
 +    pendingRemoteClosesByKey:
 +      candidate.pendingRemoteClosesByKey ??
@@ -2126,7 +2185,7 @@ index b1889342ccc19182e9725599b09905d54dbee301..5b08ef534e72d2e5870637177da0c257
  }
  
  const terminalUiStateStorage = createTabMergedStorage({
-@@ -525,6 +566,35 @@ function updateTerminalUiStateByThreadKey(
+@@ -525,6 +575,35 @@ function updateTerminalUiStateByThreadKey(
    };
  }
  
@@ -2162,7 +2221,7 @@ index b1889342ccc19182e9725599b09905d54dbee301..5b08ef534e72d2e5870637177da0c257
  function updateSuppressedTerminalId(
    suppressedTerminalIdsByThreadKey: Record<string, string[]>,
    threadRef: ScopedThreadRef,
-@@ -591,11 +661,19 @@ interface TerminalUiStateStoreState {
+@@ -591,11 +670,19 @@ interface TerminalUiStateStoreState {
    serverObservationsByThreadKey: Record<string, TerminalServerObservation>;
    terminalUiStateByThreadKey: Record<string, ThreadTerminalUiState>;
    suppressedTerminalIdsByThreadKey: Record<string, string[]>;
@@ -2185,7 +2244,7 @@ index b1889342ccc19182e9725599b09905d54dbee301..5b08ef534e72d2e5870637177da0c257
    ensureTerminal: (
      threadRef: ScopedThreadRef,
      terminalId: string,
-@@ -623,7 +701,8 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
+@@ -623,7 +710,8 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
            if (
              state.terminalUiStateByThreadKey[threadKey] === undefined &&
              state.suppressedTerminalIdsByThreadKey[threadKey] === undefined &&
@@ -2195,7 +2254,7 @@ index b1889342ccc19182e9725599b09905d54dbee301..5b08ef534e72d2e5870637177da0c257
            ) {
              return state;
            }
-@@ -640,6 +719,10 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
+@@ -640,6 +728,10 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
                state.serverObservationsByThreadKey,
                threadKey,
              ),
@@ -2206,7 +2265,7 @@ index b1889342ccc19182e9725599b09905d54dbee301..5b08ef534e72d2e5870637177da0c257
            };
          });
        };
-@@ -648,6 +731,7 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
+@@ -648,6 +740,7 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
          threadRef: ScopedThreadRef,
          updater: (state: ThreadTerminalUiState) => ThreadTerminalUiState,
          suppression?: { terminalId: string; suppressed: boolean },
@@ -2214,7 +2273,7 @@ index b1889342ccc19182e9725599b09905d54dbee301..5b08ef534e72d2e5870637177da0c257
        ) => {
          set((state) => {
            const nextTerminalUiStateByThreadKey = updateTerminalUiStateByThreadKey(
-@@ -655,6 +739,12 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
+@@ -655,6 +748,12 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
              threadRef,
              updater,
            );
@@ -2227,7 +2286,7 @@ index b1889342ccc19182e9725599b09905d54dbee301..5b08ef534e72d2e5870637177da0c257
            const nextSuppressedTerminalIdsByThreadKey = suppression
              ? updateSuppressedTerminalId(
                  state.suppressedTerminalIdsByThreadKey,
-@@ -681,7 +771,8 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
+@@ -681,7 +780,8 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
            if (
              nextTerminalUiStateByThreadKey === state.terminalUiStateByThreadKey &&
              nextSuppressedTerminalIdsByThreadKey === state.suppressedTerminalIdsByThreadKey &&
@@ -2237,7 +2296,7 @@ index b1889342ccc19182e9725599b09905d54dbee301..5b08ef534e72d2e5870637177da0c257
            ) {
              return state;
            }
-@@ -689,6 +780,7 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
+@@ -689,6 +789,7 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
              terminalUiStateByThreadKey: nextTerminalUiStateByThreadKey,
              suppressedTerminalIdsByThreadKey: nextSuppressedTerminalIdsByThreadKey,
              serverObservationsByThreadKey: nextServerObservationsByThreadKey,
@@ -2245,7 +2304,7 @@ index b1889342ccc19182e9725599b09905d54dbee301..5b08ef534e72d2e5870637177da0c257
            };
          });
        };
-@@ -697,6 +789,24 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
+@@ -697,6 +798,24 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
          terminalUiStateByThreadKey: {},
          serverObservationsByThreadKey: {},
          suppressedTerminalIdsByThreadKey: {},
@@ -2270,7 +2329,7 @@ index b1889342ccc19182e9725599b09905d54dbee301..5b08ef534e72d2e5870637177da0c257
          setTerminalOpen: (threadRef, open) => {
            const terminalState = selectThreadTerminalUiState(
              get().terminalUiStateByThreadKey,
-@@ -712,21 +822,27 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
+@@ -712,21 +831,27 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
          },
          setTerminalHeight: (threadRef, height) =>
            updateTerminal(threadRef, (state) => setThreadTerminalHeight(state, height)),
@@ -2313,7 +2372,7 @@ index b1889342ccc19182e9725599b09905d54dbee301..5b08ef534e72d2e5870637177da0c257
          ensureTerminal: (threadRef, terminalId, options) =>
            updateTerminal(
              threadRef,
-@@ -794,11 +910,21 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
+@@ -794,11 +919,21 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
                [threadKey]: { ids: observedIds, snapshotId },
              };
            }
@@ -2337,7 +2396,7 @@ index b1889342ccc19182e9725599b09905d54dbee301..5b08ef534e72d2e5870637177da0c257
            }
          },
          clearTerminalUiState: removeTerminalUiState,
-@@ -810,6 +936,7 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
+@@ -810,6 +945,7 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
                  ...Object.keys(state.terminalUiStateByThreadKey),
                  ...Object.keys(state.suppressedTerminalIdsByThreadKey),
                  ...Object.keys(state.serverObservationsByThreadKey),
@@ -2345,7 +2404,7 @@ index b1889342ccc19182e9725599b09905d54dbee301..5b08ef534e72d2e5870637177da0c257
                ].filter((key) => !activeThreadKeys.has(key)),
              );
              if (orphanedIds.size === 0) {
-@@ -820,24 +947,37 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
+@@ -820,24 +956,37 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
                ...state.suppressedTerminalIdsByThreadKey,
              };
              const serverObservationsByThreadKey = { ...state.serverObservationsByThreadKey };
@@ -2384,7 +2443,7 @@ index b1889342ccc19182e9725599b09905d54dbee301..5b08ef534e72d2e5870637177da0c257
        partialize: (state) => ({
          terminalUiStateByThreadKey: state.terminalUiStateByThreadKey,
          serverObservationsByThreadKey: Object.fromEntries(
-@@ -845,6 +985,10 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
+@@ -845,6 +994,10 @@ export const useTerminalUiStateStore = create<TerminalUiStateStoreState>()(
              ([, observation]) => typeof observation.snapshotId === "string",
            ),
          ),

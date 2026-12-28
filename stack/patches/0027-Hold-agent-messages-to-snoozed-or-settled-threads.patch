@@ -64,16 +64,18 @@ OrchestratorMcpService.test.ts: upstream now reads the send result's dispatch ev
 Port to bd4434deca: the hold checks stand beside upstream's sentByUserFromClient and its idle compaction, which does not unsettle a thread. The MCP tool list budget is measured again.
 
 Port to 9148f743da8: Combine resting-thread holds with upstream restart-held releases, stable queue positions and urgent-message guidance; retain the next result field beside held and measure the tool budget at 67197 bytes.
+
+Port to a1ff8260047: upstream b610a27c2d4 (#66580) lets Send now release a held message, and d2b4e4b2800 (#66729) releases what a failed rewind held. Both now go through releasedQueuedRun, so heldWhileSnoozedOrSettled does not outlive the hold. With the marker left on, a message sent now, still queued behind a live turn and then stopped was sent by RestHeldQueueWorker once the thread was awake. RestHeldQueueWorker.test.ts covers that sequence.
 ---
  .../OrchestratorMcpService.activity.test.ts   |   1 +
  .../src/mcp/OrchestratorMcpService.test.ts    | 240 +++++++
  apps/server/src/mcp/OrchestratorMcpService.ts |  78 ++
  .../src/mcp/toolkits/orchestrator/tools.ts    |   2 +-
  .../src/orchestration-v2/EffectWorker.ts      |   3 +
- .../src/orchestration-v2/Orchestrator.ts      | 234 +++++-
+ .../src/orchestration-v2/Orchestrator.ts      | 238 +++++--
  .../src/orchestration-v2/ProjectionStore.ts   |  71 +-
  .../orchestration-v2/RestHeldMessages.test.ts | 671 ++++++++++++++++++
- .../RestHeldQueueWorker.test.ts               | 122 ++++
+ .../RestHeldQueueWorker.test.ts               | 207 ++++++
  .../orchestration-v2/RestHeldQueueWorker.ts   |  69 ++
  .../RestHeldSteering.integration.test.ts      | 544 ++++++++++++++
  .../ThreadManagementService.ts                |   4 +
@@ -84,7 +86,7 @@ Port to 9148f743da8: Combine resting-thread holds with upstream restart-held rel
  .../src/provider/agentContextBudget.json      |   2 +-
  packages/contracts/src/orchestrationV2.ts     |   8 +
  packages/contracts/src/orchestratorMcp.ts     |   7 +
- 19 files changed, 2042 insertions(+), 43 deletions(-)
+ 19 files changed, 2129 insertions(+), 45 deletions(-)
  create mode 100644 apps/server/src/orchestration-v2/RestHeldMessages.test.ts
  create mode 100644 apps/server/src/orchestration-v2/RestHeldQueueWorker.test.ts
  create mode 100644 apps/server/src/orchestration-v2/RestHeldQueueWorker.ts
@@ -520,7 +522,7 @@ index 7675dda9bbc65c85bcfdc1b952c020c479c5f240..62dffe8ef2df146ff5b90edd8022bb3a
                        .pipe(
                          // A disabled instance cannot retry this completed turn; its result stands.
 diff --git a/apps/server/src/orchestration-v2/Orchestrator.ts b/apps/server/src/orchestration-v2/Orchestrator.ts
-index 4a726c09d51cbcb1e5c4256c9b427fe0d8ead412..41e3251eb04748d84f6cbc282b81e290cf139230 100644
+index 4a726c09d51cbcb1e5c4256c9b427fe0d8ead412..e61e23d31ae7ffa7301e97b5e0c54783320179b7 100644
 --- a/apps/server/src/orchestration-v2/Orchestrator.ts
 +++ b/apps/server/src/orchestration-v2/Orchestrator.ts
 @@ -318,6 +318,7 @@ import {
@@ -976,6 +978,15 @@ index 4a726c09d51cbcb1e5c4256c9b427fe0d8ead412..41e3251eb04748d84f6cbc282b81e290
        id: command.messageId,
        threadId: command.threadId,
        runId,
+@@ -15100,7 +15217,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+           cause: "Retry worktree setup or choose a workspace before resuming the queue.",
+         });
+       }
+-      return { ...queuedRun, queueHeld: false };
++      return releasedQueuedRun(queuedRun);
+     });
+     // The ended turn's reaction already skipped this message, so nothing else would start it.
+     const startsReleased =
 @@ -15324,6 +15441,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          ? {}
          : { idleCompaction: queuedMessage.idleCompaction }),
@@ -1006,6 +1017,15 @@ index 4a726c09d51cbcb1e5c4256c9b427fe0d8ead412..41e3251eb04748d84f6cbc282b81e290
        });
      }
    });
+@@ -18630,7 +18752,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+           runId: run.id,
+           providerInstanceId: run.providerInstanceId,
+           occurredAt: now,
+-          payload: { ...run, queueHeld: false },
++          payload: releasedQueuedRun(run),
+         });
+       }
+     },
 @@ -20590,7 +20712,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
              runId: run.id,
              providerInstanceId: run.providerInstanceId,
@@ -1887,16 +1907,17 @@ index 0000000000000000000000000000000000000000..3e93bd039b649311222a18acf63f0e35
 +);
 diff --git a/apps/server/src/orchestration-v2/RestHeldQueueWorker.test.ts b/apps/server/src/orchestration-v2/RestHeldQueueWorker.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..a522f1313241b88dfc8ed7c6fca2c1a5731bbfe2
+index 0000000000000000000000000000000000000000..8ac4121ed74882fef579f173436679b3800e7be8
 --- /dev/null
 +++ b/apps/server/src/orchestration-v2/RestHeldQueueWorker.test.ts
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,207 @@
 +import { assert, it } from "@effect/vitest";
 +import { CommandId, MessageId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 +import type { OrchestrationV2ServerCommand } from "@t3tools/contracts/orchestrationV2";
 +import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 +import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 +import * as DateTime from "effect/DateTime";
++import * as Deferred from "effect/Deferred";
 +import * as Effect from "effect/Effect";
 +import * as Layer from "effect/Layer";
 +import * as Option from "effect/Option";
@@ -1925,6 +1946,62 @@ index 0000000000000000000000000000000000000000..a522f1313241b88dfc8ed7c6fca2c1a5
 +  { runEffectWorker: false },
 +);
 +
++const snoozedThreadWithHeldMessage = Effect.fn("test.snoozedThreadWithHeldMessage")(function* (
++  name: string,
++  until: number,
++  text: string,
++  turnRunning = false,
++) {
++  const orchestrator = yield* Orchestrator.OrchestratorV2;
++  const threadId = ThreadId.make(`thread:${name}`);
++  yield* orchestrator.dispatch({
++    type: "thread.create",
++    commandId: CommandId.make(`create-${name}`),
++    threadId,
++    projectId: ProjectId.make(`project:${name}`),
++    title: name,
++    modelSelection: { instanceId, model: "gpt-5.4" },
++    runtimeMode: "full-access",
++    interactionMode: "default",
++    branch: null,
++    worktreePath: null,
++    createdBy: "user",
++    creationSource: "web",
++  });
++  if (turnRunning) {
++    yield* orchestrator.dispatch({
++      type: "message.dispatch",
++      commandId: CommandId.make(`turn-${name}`),
++      threadId,
++      messageId: MessageId.make(`turn-${name}`),
++      text: "The live turn",
++      attachments: [],
++      dispatchMode: { type: "start_immediately" },
++      createdBy: "user",
++      creationSource: "web",
++    });
++  }
++  yield* orchestrator.dispatch({
++    type: "thread.snooze",
++    commandId: CommandId.make(`snooze-${name}`),
++    threadId,
++    snoozedUntil: DateTime.formatIso(DateTime.makeUnsafe(until)),
++  });
++  yield* orchestrator.dispatch({
++    type: "message.dispatch",
++    commandId: CommandId.make(`held-${name}`),
++    threadId,
++    messageId: MessageId.make(`held-${name}`),
++    text,
++    attachments: [],
++    dispatchMode: { type: "start_immediately" },
++    createdBy: "agent",
++    creationSource: "mcp",
++    holdWhileSnoozedOrSettled: true,
++  });
++  return threadId;
++});
++
 +it.effect("wakes an awake thread's held queue now and a snoozed one when the snooze ends", () =>
 +  Effect.gen(function* () {
 +    const startMs = Date.parse("2026-11-30T09:00:00.000Z");
@@ -1935,39 +2012,7 @@ index 0000000000000000000000000000000000000000..a522f1313241b88dfc8ed7c6fca2c1a5
 +      ["awake", startMs],
 +      ["snoozed", startMs + 60_000],
 +    ] as const) {
-+      const threadId = ThreadId.make(`thread:${name}`);
-+      yield* orchestrator.dispatch({
-+        type: "thread.create",
-+        commandId: CommandId.make(`create-${name}`),
-+        threadId,
-+        projectId: ProjectId.make(`project:${name}`),
-+        title: name,
-+        modelSelection: { instanceId, model: "gpt-5.4" },
-+        runtimeMode: "full-access",
-+        interactionMode: "default",
-+        branch: null,
-+        worktreePath: null,
-+        createdBy: "user",
-+        creationSource: "web",
-+      });
-+      yield* orchestrator.dispatch({
-+        type: "thread.snooze",
-+        commandId: CommandId.make(`snooze-${name}`),
-+        threadId,
-+        snoozedUntil: DateTime.formatIso(DateTime.makeUnsafe(until)),
-+      });
-+      yield* orchestrator.dispatch({
-+        type: "message.dispatch",
-+        commandId: CommandId.make(`held-${name}`),
-+        threadId,
-+        messageId: MessageId.make(`held-${name}`),
-+        text: "A held agent message",
-+        attachments: [],
-+        dispatchMode: { type: "start_immediately" },
-+        createdBy: "agent",
-+        creationSource: "mcp",
-+        holdWhileSnoozedOrSettled: true,
-+      });
++      yield* snoozedThreadWithHeldMessage(name, until, "A held agent message");
 +    }
 +    const queues = yield* projections.getRestHeldQueues();
 +    assert.equal(queues.length, 2);
@@ -2011,6 +2056,66 @@ index 0000000000000000000000000000000000000000..a522f1313241b88dfc8ed7c6fca2c1a5
 +        (yield* projections.getThreadProjection(snoozed.threadId)).runs[0]!.queueHeld === true,
 +      );
 +    }).pipe(Effect.provide(layerWorker));
++  }).pipe(Effect.provide(layerCore)),
++);
++
++it.effect("keeps a held message the owner sent now and then stopped", () =>
++  Effect.gen(function* () {
++    const startMs = Date.parse("2026-11-30T09:00:00.000Z");
++    yield* TestClock.setTime(startMs - 1_000);
++    const orchestrator = yield* Orchestrator.OrchestratorV2;
++    const projections = yield* ProjectionStore.ProjectionStoreV2;
++    const stopped = yield* snoozedThreadWithHeldMessage("a-stopped", startMs, "/review", true);
++    const control = yield* snoozedThreadWithHeldMessage("b-control", startMs, "Wake me");
++    const heldRun = Effect.map(projections.getThreadProjection(stopped), ({ runs }) =>
++      runs.find((run) => run.userMessageId === MessageId.make("held-a-stopped"))!,
++    );
++    const live = (yield* projections.getThreadProjection(stopped)).runs[0]!;
++    assert.isTrue((yield* heldRun).heldWhileSnoozedOrSettled);
++
++    yield* orchestrator.dispatch({
++      type: "queued-message.promote-to-steer",
++      commandId: CommandId.make("send-now"),
++      threadId: stopped,
++      queuedRunId: (yield* heldRun).id,
++      targetRunId: live.id,
++    });
++    const sentNow = yield* heldRun;
++    assert.equal(sentNow.status, "queued");
++    assert.isFalse(sentNow.queueHeld);
++
++    yield* orchestrator.dispatch({
++      type: "thread.stop",
++      commandId: CommandId.make("stop"),
++      threadId: stopped,
++    });
++    assert.isTrue((yield* heldRun).queueHeld);
++
++    yield* TestClock.setTime(startMs);
++    const controlWoke = yield* Deferred.make<void>();
++    const observedOrchestrator = Layer.succeed(Orchestrator.OrchestratorV2, {
++      ...orchestrator,
++      dispatch: (command) =>
++        orchestrator
++          .dispatch(command)
++          .pipe(
++            Effect.tap(() =>
++              command.type === "queue.wake" && command.threadId === control
++                ? Deferred.succeed(controlWoke, undefined)
++                : Effect.void,
++            ),
++          ),
++    });
++    yield* Deferred.await(controlWoke).pipe(
++      Effect.provide(
++        RestHeldQueueWorker.layer.pipe(
++          Layer.provide(Layer.merge(Scheduler.layer, observedOrchestrator)),
++        ),
++      ),
++    );
++    const afterWorker = yield* heldRun;
++    assert.equal(afterWorker.status, "queued");
++    assert.isTrue(afterWorker.queueHeld);
 +  }).pipe(Effect.provide(layerCore)),
 +);
 diff --git a/apps/server/src/orchestration-v2/RestHeldQueueWorker.ts b/apps/server/src/orchestration-v2/RestHeldQueueWorker.ts

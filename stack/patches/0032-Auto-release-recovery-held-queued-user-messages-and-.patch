@@ -50,14 +50,16 @@ Port to bdca8190c7: context only. The recovery release follows upstream's unheld
 Port to 19fcd0ed0b: QueuedRunsControl.browser.test.tsx keeps upstream's model-mention chip test and this commit's paused-queue banner tests side by side. The web catalogs under src/i18n/translations are regenerated with gt generate for this commit's strings; new keys carry their English text in every locale.
 
 Port to 9148f743da8: Compose delivery-ordered recovery-chain release with upstream compaction-restart release while retaining resting-thread holds.
+
+Port to a1ff8260047: upstream 0cb30c08466 (#66470) spreads queue positions by run ordinal and no longer renumbers the queue around a steer that comes back. Runs numbered from 1, by a server before that change or by restart recovery, then sort before an unconfirmed steer they were sent after, and the clean continuation released them past it. releaseCompletedRunHolds now also keeps such a run held when it was sent after a held user run, by run ordinal, whatever its stored position; a run placed ahead of one sent before the steer still counts as ahead. QueuedRunOrder.ts is unchanged. A continuation chain in which a /compact ended without compacting no longer releases recovery-held messages, which matches upstream 0aac38f4dc0 (#67005). Tests cover positions numbered from 1, spread and mixed, a promoted message, and the failed compaction.
 ---
- .../src/orchestration-v2/Orchestrator.ts      | 125 ++++-
- .../ProviderRuntimeRecoveryService.ts         |  82 +++-
- .../src/orchestration-v2/runtimeLayer.test.ts | 429 ++++++++++++++++++
- .../stories/RestartAndRecovery.story.ts       |  10 +-
+ .../src/orchestration-v2/Orchestrator.ts      | 202 +++++-
+ .../ProviderRuntimeRecoveryService.ts         |  82 ++-
+ .../src/orchestration-v2/runtimeLayer.test.ts | 642 ++++++++++++++++++
+ .../stories/RestartAndRecovery.story.ts       |  38 +-
  apps/web/src/components/ChatView.tsx          |   7 +
- .../chat/QueuedRunsControl.browser.test.tsx   | 126 +++++
- .../src/components/chat/QueuedRunsControl.tsx |  93 +++-
+ .../chat/QueuedRunsControl.browser.test.tsx   | 126 ++++
+ .../src/components/chat/QueuedRunsControl.tsx |  93 ++-
  apps/web/src/i18n/translations/de.json        |  17 +
  apps/web/src/i18n/translations/en.json        |  17 +
  apps/web/src/i18n/translations/es.json        |  17 +
@@ -70,13 +72,13 @@ Port to 9148f743da8: Compose delivery-ordered recovery-chain release with upstre
  apps/web/src/i18n/translations/sv.json        |  17 +
  apps/web/src/i18n/translations/zh.json        |  17 +
  packages/contracts/src/orchestrationV2.ts     |   1 +
- 19 files changed, 1029 insertions(+), 31 deletions(-)
+ 19 files changed, 1348 insertions(+), 30 deletions(-)
 
 diff --git a/apps/server/src/orchestration-v2/Orchestrator.ts b/apps/server/src/orchestration-v2/Orchestrator.ts
-index 41e3251eb04748d84f6cbc282b81e290cf139230..ec5906bdee2419e47e14232a280823f33a16887e 100644
+index e61e23d31ae7ffa7301e97b5e0c54783320179b7..aac07d7aa2dd8a571df5f6098c8ba2f5de76fca4 100644
 --- a/apps/server/src/orchestration-v2/Orchestrator.ts
 +++ b/apps/server/src/orchestration-v2/Orchestrator.ts
-@@ -1424,10 +1424,37 @@ function nextQueuedRun(
+@@ -1424,10 +1424,75 @@ function nextQueuedRun(
  }
  
  function releasedQueuedRun(run: OrchestrationV2Run): OrchestrationV2Run {
@@ -112,10 +114,48 @@ index 41e3251eb04748d84f6cbc282b81e290cf139230..ec5906bdee2419e47e14232a280823f3
 +  }
 +}
 +
++/**
++ * Queued user runs sent after a held one that sorts behind them. Older servers and recovery number
++ * the queue from 1, which sorts before the place of every steer that comes back to it, so for those
++ * runs the send order decides. `queue` is in delivery order.
++ */
++function runsSentAfterHeldRun(
++  queue: ReadonlyArray<OrchestrationV2Run>,
++  held: ReadonlyArray<OrchestrationV2Run>,
++  runs: ReadonlyArray<OrchestrationV2Run>,
++): ReadonlySet<RunId> {
++  const numberedFromOne = (run: OrchestrationV2Run) =>
++    (run.queuePosition ?? run.ordinal) < lastQueuePosition(1);
++  const heldPlace = Math.min(
++    ...held.flatMap((run) =>
++      numberedFromOne(run)
++        ? []
++        : [
++            run.queuePosition ?? run.ordinal,
++            // Older servers cleared the place of a queued message they promoted to a steer.
++            ...runs.flatMap((promoted) =>
++              promoted.userMessageId === run.userMessageId &&
++              promoted.status === "cancelled" &&
++              promoted.queuePosition == null
++                ? [lastQueuePosition(promoted.ordinal)]
++                : [],
++            ),
++          ],
++    ),
++  );
++  // A run moved ahead of one that was sent before the held run stands before it too.
++  const lastAhead = queue.findLastIndex(
++    (run) => numberedFromOne(run) && lastQueuePosition(run.ordinal) < heldPlace,
++  );
++  return new Set(
++    queue.flatMap((run, index) => (index > lastAhead && numberedFromOne(run) ? [run.id] : [])),
++  );
++}
++
  // Delegated completions, monitor notifications and queued messages that name no model never choose a
  // model, so a queued one runs on the thread's current pick rather than the one frozen at queue time.
  function followsCurrentConversation(
-@@ -3456,6 +3483,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -3456,6 +3521,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                  );
                });
          const now = yield* DateTime.now;
@@ -124,7 +164,7 @@ index 41e3251eb04748d84f6cbc282b81e290cf139230..ec5906bdee2419e47e14232a280823f3
          yield* writeSystemEvents(
            projection.runs
              .filter((run) => run.status === "queued" && !unheld.includes(run))
-@@ -3465,7 +3494,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -3465,7 +3532,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                runId: run.id,
                providerInstanceId: run.providerInstanceId,
                occurredAt: now,
@@ -138,7 +178,7 @@ index 41e3251eb04748d84f6cbc282b81e290cf139230..ec5906bdee2419e47e14232a280823f3
              })),
          );
          return unheld.length > 0;
-@@ -3730,7 +3764,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -3730,7 +3802,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                runId: run.id,
                providerInstanceId: run.providerInstanceId,
                occurredAt: now,
@@ -147,8 +187,33 @@ index 41e3251eb04748d84f6cbc282b81e290cf139230..ec5906bdee2419e47e14232a280823f3
              })),
          );
          return;
-@@ -4463,7 +4497,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -4461,9 +4533,32 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+     },
+   );
  
++  const compactionCommandFailed = Effect.fn("Orchestrator.compactionCommandFailed")(function* (
++    threadId: ThreadId,
++    runs: ReadonlyArray<OrchestrationV2Run>,
++  ) {
++    const { messages, turnItems } = yield* projectionStore.getThreadRecords(
++      threadId,
++      ["messages", "turnItems"],
++      {
++        messageIds: runs.map((run) => run.userMessageId),
++        turnItemTypes: ["compaction"],
++        turnItemRunIds: runs.map((run) => run.id),
++      },
++    );
++    const commandIds = new Set(
++      messages.filter(isCompactionCommandMessage).map((message) => message.id),
++    );
++    return runs.some(
++      (run) =>
++        commandIds.has(run.userMessageId) &&
++        turnItems.some((item) => item.runId === run.id && item.status !== "completed"),
++    );
++  });
++
    // A hold waits for a person to review what they queued. Nobody reviews messages from agents,
    // the server or scheduled tasks, so a later completed run releases those unless it was stopped.
 -  // A retried compaction also releases the messages that only its restart held.
@@ -156,7 +221,7 @@ index 41e3251eb04748d84f6cbc282b81e290cf139230..ec5906bdee2419e47e14232a280823f3
    const releaseCompletedRunHolds = Effect.fn("Orchestrator.releaseCompletedRunHolds")(function* (
      threadId: ThreadId,
      completed: OrchestrationV2Run,
-@@ -4482,12 +4516,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -4482,12 +4577,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
      );
      // Only the newest run completing shows the thread moved past the hold; a late or
      // bookkeeping update to an older run, overtaken by a failure or Stop, does not.
@@ -176,12 +241,23 @@ index 41e3251eb04748d84f6cbc282b81e290cf139230..ec5906bdee2419e47e14232a280823f3
 +        turnItemStatuses: ["completed"],
 +        turnItemRunIds: ancestorRunIds,
 +      })).turnItems.length > 0;
-+    const recoveredRunIds =
-+      !ancestorInterrupted && ancestorRunIds.length > 0 ? new Set(ancestorRunIds) : undefined;
++    const recovers =
++      ancestorRunIds.length > 0 &&
++      !ancestorInterrupted &&
++      // An interrupted compaction is retried by the next run; one that ended in failure is not.
++      !(yield* compactionCommandFailed(
++        threadId,
++        projection.runs.filter(
++          (run) =>
++            run.status === "completed" &&
++            (run.id === completed.id || ancestorRunIds.includes(run.id)),
++        ),
++      ));
++    const recoveredRunIds = new Set(recovers ? ancestorRunIds : []);
      const { messages } = projection;
      const unattended = new Set(
        messages
-@@ -4499,11 +4544,45 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -4499,11 +4616,52 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          ? []
          : yield* runsHeldByCompactionRestart(threadId, completed);
      const now = yield* DateTime.now;
@@ -189,7 +265,6 @@ index 41e3251eb04748d84f6cbc282b81e290cf139230..ec5906bdee2419e47e14232a280823f3
 -      (run) =>
 -        (unattended.has(run.userMessageId) || heldByRestart.includes(run.id)) &&
 -        run.heldWhileSnoozedOrSettled !== true,
--    );
 +    const queuedRuns = projection.runs.filter((run) => run.status === "queued");
 +    const extraQueuedMessageIds = queuedRuns
 +      .map((run) => run.userMessageId)
@@ -203,12 +278,23 @@ index 41e3251eb04748d84f6cbc282b81e290cf139230..ec5906bdee2419e47e14232a280823f3
 +              messageIds: extraQueuedMessageIds,
 +            })).messages,
 +          ];
++    const queue = queuedRunsInDeliveryOrder({ runs: queuedRuns, messages: allQueuedMessages });
++    const recovered = (run: OrchestrationV2Run) =>
++      run.heldForRecoveryOfRunId !== undefined && recoveredRunIds.has(run.heldForRecoveryOfRunId);
++    const userQueue = queue.filter((run) => !unattended.has(run.userMessageId));
++    const sentAfterHeldUserRun = runsSentAfterHeldRun(
++      userQueue,
++      userQueue.filter(
++        (run) =>
++          run.queueHeld === true &&
++          (run.heldWhileSnoozedOrSettled === true ||
++            (!heldByRestart.includes(run.id) && !recovered(run))),
++      ),
++      projection.runs,
+     );
 +    let blockedByHeldUserRun = false;
 +    const released: Array<OrchestrationV2Run> = [];
-+    for (const run of queuedRunsInDeliveryOrder({
-+      runs: queuedRuns,
-+      messages: allQueuedMessages,
-+    })) {
++    for (const run of queue) {
 +      if (run.queueHeld !== true) continue;
 +      const isUnattended = unattended.has(run.userMessageId);
 +      if (run.heldWhileSnoozedOrSettled === true) {
@@ -219,11 +305,7 @@ index 41e3251eb04748d84f6cbc282b81e290cf139230..ec5906bdee2419e47e14232a280823f3
 +        released.push(run);
 +        continue;
 +      }
-+      if (
-+        !blockedByHeldUserRun &&
-+        run.heldForRecoveryOfRunId !== undefined &&
-+        recoveredRunIds?.has(run.heldForRecoveryOfRunId) === true
-+      ) {
++      if (!blockedByHeldUserRun && !sentAfterHeldUserRun.has(run.id) && recovered(run)) {
 +        released.push(run);
 +        continue;
 +      }
@@ -232,7 +314,7 @@ index 41e3251eb04748d84f6cbc282b81e290cf139230..ec5906bdee2419e47e14232a280823f3
      if (released.length === 0) return;
      yield* writeSystemEvents(
        released.map((run) => ({
-@@ -4512,7 +4591,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -4512,7 +4670,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          runId: run.id,
          providerInstanceId: run.providerInstanceId,
          occurredAt: now,
@@ -241,7 +323,7 @@ index 41e3251eb04748d84f6cbc282b81e290cf139230..ec5906bdee2419e47e14232a280823f3
        })),
      );
    });
-@@ -15890,6 +15969,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -15890,6 +16048,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
        },
      });
      const now = yield* DateTime.now;
@@ -268,7 +350,7 @@ index 41e3251eb04748d84f6cbc282b81e290cf139230..ec5906bdee2419e47e14232a280823f3
      yield* Effect.forEach(
        absorbed,
        ({ run }) => emitQueuedRunCancellation({ command, events, projection, run, now }),
-@@ -17107,14 +17206,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -17107,14 +17285,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          );
          continue;
        }
@@ -404,10 +486,10 @@ index 1f2763260bd91481fc056d541813b631045ad213..c2396ec1e16e8735fa2f8b2d1d2c5912
        let waitingRuns: ReturnType<typeof restartQueue> = {};
        if (continuationRun && !isSettledRun(continuationRun)) {
 diff --git a/apps/server/src/orchestration-v2/runtimeLayer.test.ts b/apps/server/src/orchestration-v2/runtimeLayer.test.ts
-index 5068165236c836114d6b0fc9a30e3f5948b5c5b4..4a5143f6a9073b495d789fbbc2ca6921d3f7d5b2 100644
+index 5068165236c836114d6b0fc9a30e3f5948b5c5b4..f7f01ea031e304f3788feab5e2ef8076a4871898 100644
 --- a/apps/server/src/orchestration-v2/runtimeLayer.test.ts
 +++ b/apps/server/src/orchestration-v2/runtimeLayer.test.ts
-@@ -4941,6 +4941,435 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
+@@ -4941,6 +4941,648 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
        return { send, runFor, end, startedRunIds, releasedAfter, awaitHeld };
      });
  
@@ -692,6 +774,219 @@ index 5068165236c836114d6b0fc9a30e3f5948b5c5b4..4a5143f6a9073b495d789fbbc2ca6921
 +      }),
 +  );
 +
++  it.effect.each([
++    { positions: "numbered from 1", before: 1, after: 2, promoted: false },
++    { positions: "spread by run ordinal", promoted: false },
++    { positions: "mixed", before: 1, promoted: false },
++    { positions: "numbered from 1, for a promoted message", before: 1, after: 2, promoted: true },
++  ])(
++    "sends no recovery-held message ahead of an unconfirmed steer it was sent after, with positions $positions",
++    ({ before, after, promoted }) =>
++      Effect.gen(function* () {
++        const orchestrator = yield* Orchestrator.OrchestratorV2;
++        const eventSink = yield* EventSink.EventSinkV2;
++        const threadId = ThreadId.make(`recovery-steer-barrier:${before}:${after}:${promoted}`);
++        const { send, runFor, end, startedRunIds, releasedAfter } =
++          yield* queueTestThread(threadId);
++        const now = yield* DateTime.now;
++
++        yield* send("cut", "agent", true);
++        yield* send("before", "user", false);
++        if (promoted) yield* send("steer", "user", false);
++        yield* send("after", "user", false);
++        const cut = yield* runFor("cut");
++        const beforeRun = yield* runFor("before");
++        const afterRun = yield* runFor("after");
++        const promotedRun = promoted ? yield* runFor("steer") : undefined;
++        const steerMessageId = MessageId.make(`${threadId}:message:steer`);
++        const updated = (run: OrchestrationV2Run) => ({
++          id: EventId.make(`${run.id}:restart`),
++          type: "run.updated" as const,
++          threadId,
++          runId: run.id,
++          providerInstanceId: run.providerInstanceId,
++          occurredAt: now,
++          payload: run,
++        });
++        const held = { queueHeld: true, heldForRecoveryOfRunId: cut.id };
++        yield* eventSink.write({
++          commandId: CommandId.make(`command:runtime-reconcile:${threadId}`),
++          events: [
++            {
++              id: EventId.make(`${threadId}:steer`),
++              type: "message.updated",
++              threadId,
++              runId: cut.id,
++              occurredAt: now,
++              payload: {
++                id: steerMessageId,
++                threadId,
++                runId: cut.id,
++                nodeId: cut.rootNodeId,
++                role: "user",
++                createdBy: "user",
++                creationSource: "web",
++                text: "Wait, change direction",
++                attachments: [],
++                streaming: false,
++                createdAt: now,
++                updatedAt: now,
++              },
++            },
++            updated({ ...cut, status: "cancelled", startedAt: now, completedAt: now }),
++            ...(promotedRun === undefined
++              ? []
++              : [
++                  updated({
++                    ...promotedRun,
++                    status: "cancelled",
++                    queuePosition: null,
++                    completedAt: now,
++                  }),
++                ]),
++            updated({
++              ...beforeRun,
++              ...held,
++              ...(before === undefined ? {} : { queuePosition: before }),
++            }),
++            updated({
++              ...afterRun,
++              ...held,
++              ...(after === undefined ? {} : { queuePosition: after }),
++            }),
++          ],
++        });
++        yield* orchestrator.dispatch({
++          type: "message.dispatch",
++          commandId: CommandId.make(`${threadId}:requeue-steer`),
++          threadId,
++          messageId: steerMessageId,
++          steerFollowUpOfRunId: cut.id,
++          steerFollowUpAfterRunOrdinal: promoted ? afterRun.ordinal : beforeRun.ordinal,
++          text: "Wait, change direction",
++          attachments: [],
++          modelSelection: cut.modelSelection,
++          dispatchMode: { type: "queue_after_active" },
++          createdBy: "user",
++          creationSource: "web",
++        });
++
++        yield* send("cont", "agent", true);
++        yield* send("agent-last", "agent", false);
++        yield* end("cont", "completed", "", { restartContinuationOfRunId: cut.id });
++        assert.equal(yield* Queue.take(startedRunIds), beforeRun.id);
++        yield* releasedAfter("before", "cont");
++        yield* end("before", "completed");
++        assert.equal(yield* Queue.take(startedRunIds), (yield* runFor("agent-last")).id);
++        yield* end("agent-last", "completed");
++
++        const waiting = (yield* orchestrator.getThreadProjection(threadId)).runs.filter(
++          (run) => run.status === "queued",
++        );
++        assert.sameMembers(
++          waiting.map((run) => run.userMessageId),
++          [steerMessageId, afterRun.userMessageId],
++        );
++        assert.isTrue(waiting.every((run) => run.queueHeld === true));
++
++        yield* orchestrator.dispatch({
++          type: "queue.resume",
++          commandId: CommandId.make(`${threadId}:confirm`),
++          threadId,
++        });
++        const confirmed = yield* Queue.take(startedRunIds);
++        assert.include(
++          waiting.map((run) => run.id),
++          confirmed,
++        );
++        const other = waiting.find((run) => run.id !== confirmed)!;
++        yield* end(confirmed === afterRun.id ? "after" : "steer", "completed");
++        assert.equal(yield* Queue.take(startedRunIds), other.id);
++      }),
++  );
++
++  it.effect("keeps held user messages when the compaction its continuation retried failed", () =>
++    Effect.gen(function* () {
++      const eventSink = yield* EventSink.EventSinkV2;
++      const threadId = ThreadId.make("runtime-layer-recovery-failed-compaction");
++      const { send, runFor, end, startedRunIds } = yield* queueTestThread(threadId);
++      const now = yield* DateTime.now;
++
++      yield* send("cut", "agent", true);
++      yield* send("queued-user", "user", false);
++      const cut = yield* runFor("cut");
++      const queuedUser = yield* runFor("queued-user");
++      yield* eventSink.write({
++        commandId: CommandId.make("command:runtime-reconcile:failed-compaction"),
++        events: [
++          {
++            id: EventId.make(`${threadId}:cut:cancelled`),
++            type: "run.updated",
++            threadId,
++            runId: cut.id,
++            providerInstanceId: cut.providerInstanceId,
++            occurredAt: now,
++            payload: { ...cut, status: "cancelled", startedAt: now, completedAt: now },
++          },
++          {
++            id: EventId.make(`${threadId}:queued-user:held`),
++            type: "run.updated",
++            threadId,
++            runId: queuedUser.id,
++            providerInstanceId: queuedUser.providerInstanceId,
++            occurredAt: now,
++            payload: { ...queuedUser, queueHeld: true, heldForRecoveryOfRunId: cut.id },
++          },
++        ],
++      });
++
++      yield* send("/compact", "agent", true);
++      yield* send("lost-background-work", "agent", false);
++      yield* send("last", "agent", false);
++      const retry = yield* runFor("/compact");
++      yield* eventSink.write({
++        events: [
++          {
++            id: EventId.make(`${threadId}:compaction-failed`),
++            type: "turn-item.updated",
++            threadId,
++            runId: retry.id,
++            providerInstanceId: retry.providerInstanceId,
++            occurredAt: now,
++            payload: {
++              id: TurnItemId.make(`${threadId}:compaction-failed`),
++              type: "compaction",
++              driver,
++              threadId,
++              runId: retry.id,
++              nodeId: retry.rootNodeId,
++              providerThreadId: retry.providerThreadId,
++              providerTurnId: null,
++              nativeItemRef: null,
++              parentItemId: null,
++              ordinal: 2,
++              status: "failed",
++              title: null,
++              startedAt: now,
++              completedAt: now,
++              updatedAt: now,
++            },
++          },
++        ],
++      });
++      yield* end("/compact", "completed", "", { restartContinuationOfRunId: cut.id });
++      const next = yield* runFor("lost-background-work");
++      assert.equal(yield* Queue.take(startedRunIds), next.id);
++      assert.isTrue((yield* runFor("queued-user")).queueHeld);
++
++      yield* end("lost-background-work", "completed", "", {
++        restartContinuationOfRunId: retry.id,
++      });
++      assert.equal(yield* Queue.take(startedRunIds), (yield* runFor("last")).id);
++      assert.isTrue((yield* runFor("queued-user")).queueHeld);
++    }),
++  );
++
 +  it.effect(
 +    "clears heldForRecoveryOfRunId on thread.stop and keeps earlier Stop holds and stopped-ancestor holds paused",
 +    () =>
@@ -844,7 +1139,7 @@ index 5068165236c836114d6b0fc9a30e3f5948b5c5b4..4a5143f6a9073b495d789fbbc2ca6921
      Effect.gen(function* () {
        const orchestrator = yield* Orchestrator.OrchestratorV2;
 diff --git a/apps/server/stories/RestartAndRecovery.story.ts b/apps/server/stories/RestartAndRecovery.story.ts
-index b7695813858f12651eb221629b2c0adde004e35d..9420c36db193a678e44be9e85945815988a945da 100644
+index b7695813858f12651eb221629b2c0adde004e35d..b823d4454c807a57e0735557ec0c4a1f0f7d4ad6 100644
 --- a/apps/server/stories/RestartAndRecovery.story.ts
 +++ b/apps/server/stories/RestartAndRecovery.story.ts
 @@ -110,7 +110,7 @@ describe("Spec: Server Restart Continuation & Recovery", () => {
@@ -878,6 +1173,41 @@ index b7695813858f12651eb221629b2c0adde004e35d..9420c36db193a678e44be9e859458159
        );
      },
    );
+@@ -164,6 +166,34 @@ describe("Spec: Server Restart Continuation & Recovery", () => {
+     );
+   });
+ 
++  it.effect("keeps the queue held when a restarted /compact ends without compacting", () => {
++    const thread = Thread.ref("restart-compact-failed");
++    const compaction = [
++      Story.call(Provider.compactThread, { threadId: thread, text: "/compact" }),
++      Story.succeed(Provider.compactThread),
++      Story.emit(Provider.turnRunning(thread)),
++    ];
++    return autoContinueStory(
++      Story.runningTurn(thread, "hello"),
++      Story.emit(Provider.turnCompleted(thread)),
++      Story.when(Thread.send(thread, "/compact")),
++      compaction,
++      Story.when(Thread.queue(thread, "needs the room")),
++      Story.reconcile("startup"),
++      compaction,
++      Story.emit(
++        Provider.turnItem(thread, {
++          id: "retried",
++          type: "compaction",
++          status: "failed",
++          driver: null,
++        }),
++      ),
++      Story.emit(Provider.turnCompleted(thread)),
++      Story.runs(thread, ["completed", "cancelled", "queued:held", "completed"]),
++    );
++  });
++
+   it.effect("does not continue a run the user already asked to stop before the restart", () => {
+     const t1 = Thread.ref("restart-after-stop");
+     return autoContinueStory(
 diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
 index 098cbd3e49ee1756c03a613eb930d6cbe69cb94c..827749a5106a9ce21a36af663f88f970db6007fd 100644
 --- a/apps/web/src/components/ChatView.tsx
