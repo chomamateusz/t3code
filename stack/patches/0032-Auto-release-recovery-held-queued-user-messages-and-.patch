@@ -32,12 +32,14 @@ Files:
 - packages/contracts/src/orchestrationV2.ts
 - apps/server/src/orchestration-v2/Orchestrator.ts
 - apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts
+- apps/server/src/orchestration-v2/NumberedQueues.ts
 - apps/web/src/components/ChatView.tsx
 - apps/web/src/components/chat/QueuedRunsControl.tsx
 - apps/web/src/i18n/translations/*.json
 
 Tests:
 - apps/server/src/orchestration-v2/runtimeLayer.test.ts
+- apps/server/src/orchestration-v2/NumberedQueues.test.ts
 - apps/server/stories/RestartAndRecovery.story.ts
 - apps/web/src/components/chat/QueuedRunsControl.browser.test.tsx
 
@@ -51,19 +53,20 @@ Port to 19fcd0ed0b: QueuedRunsControl.browser.test.tsx keeps upstream's model-me
 
 Port to 9148f743da8: Compose delivery-ordered recovery-chain release with upstream compaction-restart release while retaining resting-thread holds.
 
-Port to a1ff8260047: upstream 0cb30c08466 (#66470) spreads queue positions by run ordinal and no longer renumbers the queue around a steer that comes back. Positions numbered from 1, by a server before that change or by restart recovery, then sorted before every steer. packages/shared/src/queuePlaces.ts gives them a place on the new scale: a numbered run stands where the earliest sent run at or behind it was sent. Delivery, moves, steers joined into a prompt and the clients all order by it. Queuing a message stores those places, recovery puts retried runs first without numbering the queue from 1, and a move to the front uses 1,000,000, so no new position looks like an old number. A promoted run whose place an older server cleared comes back where it was sent. A continuation chain in which a /compact ended without compacting no longer releases recovery-held messages, which matches upstream 0aac38f4dc0 (#67005). Tests cover positions numbered from 1, spread and mixed both ways, a queue the owner reordered, moves, a promoted message, recovery, and the failed compaction.
+Port to a1ff8260047: upstream 0cb30c08466 (#66470) spreads queue positions by run ordinal and no longer renumbers the queue around a steer that comes back. Positions numbered from 1, by a server before that change, then sort before every steer. NumberedQueues.ts moves them onto the new scale once: ProviderRuntimeRecoveryService runs it first at server start, before anything reads, releases or changes a queue. Per thread and lane, a numbered run gets the place where the earliest sent run at or behind it was sent, so the owner's order stays and a steer returns behind what was sent before it. A returned steer counts from the run it followed, and a promoted run whose steer may still come back gets a place too. Positions already on the scale stay as they are, a damaged row or thread is skipped, and a start without old numbers writes nothing. Everything after that uses upstream's plain order. Recovery puts retried runs first without numbering the queue from 1, and a move to the front uses 1,000,000, so no new position looks like an old number. A continuation chain in which a /compact ended without compacting no longer releases recovery-held messages, which matches upstream 0aac38f4dc0 (#67005). Tests cover positions numbered from 1, spread and mixed both ways, a queue the owner reordered, returned and promoted steers, lanes, damaged rows, repeated starts, generated queues, recovery, and the failed compaction.
 ---
- .../src/orchestration-v2/Orchestrator.ts      | 188 ++++-
+ .../orchestration-v2/NumberedQueues.test.ts   | 656 +++++++++++++
+ .../src/orchestration-v2/NumberedQueues.ts    | 196 ++++
+ .../src/orchestration-v2/Orchestrator.ts      | 155 +++-
  .../ProjectionRecovery.test.ts                |  63 ++
- .../ProviderRuntimeRecoveryService.ts         |  93 ++-
- .../orchestration-v2/QueuedRunOrder.test.ts   | 158 +++-
- .../src/orchestration-v2/QueuedRunOrder.ts    |  64 +-
- .../orchestration-v2/restartSteerPrompt.ts    |   5 +-
- .../src/orchestration-v2/runtimeLayer.test.ts | 692 ++++++++++++++++++
+ .../ProviderRuntimeRecoveryService.ts         | 103 ++-
+ .../orchestration-v2/QueuedRunOrder.test.ts   |  49 +-
+ .../src/orchestration-v2/QueuedRunOrder.ts    |  18 +-
+ .../src/orchestration-v2/runtimeLayer.test.ts | 869 +++++++++++++++++-
  .../stories/RestartAndRecovery.story.ts       |  38 +-
  apps/web/src/components/ChatView.tsx          |   7 +
- .../chat/QueuedRunsControl.browser.test.tsx   | 126 ++++
- .../src/components/chat/QueuedRunsControl.tsx |  93 ++-
+ .../chat/QueuedRunsControl.browser.test.tsx   | 126 +++
+ .../src/components/chat/QueuedRunsControl.tsx |  93 +-
  apps/web/src/i18n/translations/de.json        |  17 +
  apps/web/src/i18n/translations/en.json        |  17 +
  apps/web/src/i18n/translations/es.json        |  17 +
@@ -75,36 +78,880 @@ Port to a1ff8260047: upstream 0cb30c08466 (#66470) spreads queue positions by ru
  apps/web/src/i18n/translations/ru.json        |  17 +
  apps/web/src/i18n/translations/sv.json        |  17 +
  apps/web/src/i18n/translations/zh.json        |  17 +
- .../src/state/threadWorkflows.test.ts         |  21 +
- .../src/state/threadWorkflows.ts              |  21 +-
  packages/contracts/src/orchestrationV2.ts     |   1 +
- packages/shared/package.json                  |   1 +
- packages/shared/src/queuePlaces.ts            |  44 ++
- 27 files changed, 1728 insertions(+), 74 deletions(-)
- create mode 100644 packages/shared/src/queuePlaces.ts
+ 24 files changed, 2523 insertions(+), 38 deletions(-)
+ create mode 100644 apps/server/src/orchestration-v2/NumberedQueues.test.ts
+ create mode 100644 apps/server/src/orchestration-v2/NumberedQueues.ts
 
+diff --git a/apps/server/src/orchestration-v2/NumberedQueues.test.ts b/apps/server/src/orchestration-v2/NumberedQueues.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..2c2526235b3e8895288e8349fc9b1e23ee11930e
+--- /dev/null
++++ b/apps/server/src/orchestration-v2/NumberedQueues.test.ts
+@@ -0,0 +1,656 @@
++import { assert, describe, it } from "@effect/vitest";
++import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
++import {
++  CommandId,
++  EventId,
++  MessageId,
++  ProjectId,
++  ProviderSessionId,
++  ProviderThreadId,
++  ProviderTurnId,
++  RunId,
++  ThreadId,
++  TurnItemId,
++} from "@t3tools/contracts/baseSchemas";
++import type {
++  OrchestrationV2ConversationMessage,
++  OrchestrationV2Run,
++} from "@t3tools/contracts/orchestrationV2";
++import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
++import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
++import * as DateTime from "effect/DateTime";
++import * as Effect from "effect/Effect";
++import * as Layer from "effect/Layer";
++import * as SqlClient from "effect/sql/SqlClient";
++
++import * as SqlitePersistence from "../persistence/Sqlite.ts";
++import * as ServerSettings from "../serverSettings.ts";
++import * as EffectOutbox from "./EffectOutbox.ts";
++import * as EventSink from "./EventSink.ts";
++import * as EventStore from "./EventStore.ts";
++import {
++  convertNumberedQueues,
++  placeNumberedRuns,
++  type NumberedQueueRun,
++} from "./NumberedQueues.ts";
++import * as ProjectionStore from "./ProjectionStore.ts";
++import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
++import {
++  FIRST_QUEUE_POSITION,
++  lastQueuePosition,
++  moveQueuedRun,
++  queuedRunsInDeliveryOrder,
++  steerQueuePosition,
++} from "./QueuedRunOrder.ts";
++
++const queued = (
++  id: string,
++  ordinal: number,
++  position: number | null,
++  rest: Partial<NumberedQueueRun> = {},
++): NumberedQueueRun => ({
++  id,
++  ordinal,
++  position,
++  status: "queued",
++  lane: "message",
++  firstOrdinal: ordinal,
++  steer: null,
++  ...rest,
++});
++/** A steer the server puts back now, at the place upstream gives it. */
++const back = (id: string, ordinal: number, afterRunOrdinal: number, itemOrdinal = 1_000_002) =>
++  queued(id, ordinal, steerQueuePosition(afterRunOrdinal, itemOrdinal));
++const convert = (runs: ReadonlyArray<NumberedQueueRun>) => {
++  const places = placeNumberedRuns(runs);
++  return runs.map((run) => ({ ...run, position: places.get(run.id) ?? run.position }));
++};
++const order = (runs: ReadonlyArray<NumberedQueueRun>) =>
++  runs
++    .filter((run) => run.status === "queued")
++    .toSorted((a, b) => a.position! - b.position! || a.ordinal - b.ordinal)
++    .map((run) => run.id);
++
++describe("placeNumberedRuns", () => {
++  it.each<[string, ReadonlyArray<NumberedQueueRun>, NumberedQueueRun, ReadonlyArray<string>]>([
++    [
++      "a steer sent between two of them",
++      [queued("q1", 2, 1), queued("q2", 4, 2)],
++      back("steer", 6, 3),
++      ["q1", "steer", "q2"],
++    ],
++    [
++      "an earlier message with its own place",
++      [queued("earlier", 2, lastQueuePosition(2)), queued("later", 4, 2)],
++      back("steer", 6, 3),
++      ["earlier", "steer", "later"],
++    ],
++    [
++      "a later message with its own place",
++      [queued("earlier", 2, 1), queued("later", 4, lastQueuePosition(4))],
++      back("steer", 6, 3),
++      ["earlier", "steer", "later"],
++    ],
++    [
++      "a message the owner moved ahead of one sent before the steer",
++      [queued("moved", 5, 1), queued("q1", 2, 2), queued("q2", 4, 3)],
++      back("steer", 6, 3),
++      ["moved", "q1", "steer", "q2"],
++    ],
++    [
++      "a message the owner moved ahead of one sent after the steer",
++      [queued("q1", 2, 1), queued("moved", 5, 2), queued("q2", 4, 3)],
++      back("steer", 6, 3),
++      ["q1", "steer", "moved", "q2"],
++    ],
++    [
++      "messages without a number",
++      [queued("q1", 2, null), queued("q2", 4, null)],
++      back("steer", 6, 3),
++      ["q1", "steer", "q2"],
++    ],
++    [
++      "a steer the older server already put back",
++      [
++        queued("s1", 2, 1, {
++          steer: { afterRunOrdinal: 1, itemOrdinal: 1_000_005 },
++        }),
++      ],
++      back("s2", 3, 1, 1_000_006),
++      ["s1", "s2"],
++    ],
++    [
++      "a promoted message the older server already put back",
++      [queued("returned", 6, 1, { firstOrdinal: 2 }), queued("q", 4, 2)],
++      back("steer", 7, 3),
++      ["returned", "steer", "q"],
++    ],
++    [
++      "a promoted message that kept its number and comes back later",
++      [
++        queued("moved", 6, 1),
++        queued("promoted", 2, 2, { status: "cancelled" }),
++        queued("q1", 4, 3),
++      ],
++      back("steer", 7, 2),
++      ["moved", "steer", "q1"],
++    ],
++  ])("keeps the order around %s", (_, runs, steer, expected) => {
++    const converted = convert(runs);
++    assert.deepEqual(order([...converted, steer]), expected);
++    assert.isTrue(converted.every((run) => run.position! >= FIRST_QUEUE_POSITION));
++    assert.equal(placeNumberedRuns(converted).size, 0);
++    for (const run of runs) {
++      assert.deepEqual(
++        order([...converted.filter((other) => other.id !== run.id), steer]),
++        expected.filter((id) => id !== run.id),
++        `after ${run.id} left`,
++      );
++    }
++  });
++
++  it("puts a promoted message without a number where it was sent", () => {
++    const converted = convert([
++      queued("q1", 2, 1),
++      queued("promoted", 3, null, { status: "cancelled" }),
++      queued("q3", 4, 2),
++    ]);
++    const place = converted.find((run) => run.id === "promoted")!.position;
++    assert.deepEqual(order([...converted, queued("returned", 9, place)]), ["q1", "returned", "q3"]);
++  });
++
++  it("orders each lane by itself", () => {
++    const converted = convert([
++      queued("before", 3, 1),
++      queued("after", 4, 2),
++      queued("notification", 2, 3, { lane: "notification" }),
++    ]);
++    assert.deepEqual(
++      order([...converted.filter((run) => run.lane === "message"), back("steer", 5, 3, 1_000_000)]),
++      ["before", "steer", "after"],
++    );
++  });
++
++  it("matches a plain list on generated queues", () => {
++    let seed = 92_833;
++    const random = (n: number) => {
++      seed = (Math.imul(1_664_525, seed) + 1_013_904_223) >>> 0;
++      return (seed >>> 8) % n;
++    };
++    interface Sent {
++      readonly id: string;
++      readonly time: number;
++      readonly facts: Omit<NumberedQueueRun, "position" | "status">;
++    }
++    let returnedByNewServer = 0;
++    for (let sample = 0; sample < 4_000; sample++) {
++      let ordinal = 1;
++      let time = 0;
++      let item = 1_000_000;
++      let list: Array<Sent> = [];
++      const out: Array<Sent & { readonly promoted: boolean }> = [];
++      // A steer that comes back goes behind the last message sent before it.
++      const putBack = (sent: Sent) => {
++        list.splice(list.findLastIndex((other) => other.time < sent.time) + 1, 0, sent);
++      };
++      const send = () => {
++        ordinal += 1;
++        const id = `q${ordinal}`;
++        list.push({
++          id,
++          time: time++,
++          facts: { id, ordinal, lane: "message", firstOrdinal: ordinal, steer: null },
++        });
++      };
++      const actions = 4 + random(9);
++      for (let action = 0; action < actions; action++) {
++        const kind = random(6);
++        if (kind <= 1) send();
++        else if (kind === 2) {
++          item += 20;
++          const steer = { afterRunOrdinal: ordinal, itemOrdinal: item };
++          const id = `s${item}`;
++          out.push({
++            id,
++            time: time++,
++            promoted: false,
++            facts: { id, ordinal: 0, lane: "message", firstOrdinal: 0, steer },
++          });
++        } else if (kind === 3 && list.length > 0) {
++          const [sent] = list.splice(random(list.length), 1);
++          if (sent!.facts.steer === null) out.push({ ...sent!, promoted: true });
++          else list.push(sent!);
++        } else if (kind === 4 && list.length > 1) {
++          const [moved] = list.splice(random(list.length), 1);
++          list.splice(random(list.length + 1), 0, moved!);
++        } else if (kind === 5 && out.length > 0) {
++          const [{ promoted, ...sent }] = out.splice(random(out.length), 1) as [
++            (typeof out)[number],
++          ];
++          ordinal += 1;
++          putBack({
++            ...sent,
++            facts: {
++              ...sent.facts,
++              ordinal,
++              firstOrdinal: promoted ? sent.facts.firstOrdinal : ordinal,
++            },
++          });
++        }
++      }
++
++      const runs = convert([
++        ...list.map((sent, index) => ({
++          ...sent.facts,
++          status: "queued" as const,
++          position: index + 1,
++        })),
++        ...out
++          .filter(({ promoted }) => promoted)
++          .map((sent) => ({ ...sent.facts, status: "cancelled" as const, position: null })),
++      ]);
++      assert.equal(placeNumberedRuns(runs).size, 0);
++      const live = runs.filter((run) => run.status === "queued");
++      assert.deepEqual(
++        order(live),
++        list.map(({ id }) => id),
++      );
++      while (out.length > 0) {
++        const [sent] = out.splice(random(out.length), 1) as [(typeof out)[number]];
++        returnedByNewServer += 1;
++        ordinal += 1;
++        putBack(sent);
++        live.push({
++          ...sent.facts,
++          ordinal,
++          status: "queued",
++          position: sent.promoted
++            ? runs.find((run) => run.id === sent.id)!.position
++            : steerQueuePosition(sent.facts.steer!.afterRunOrdinal, sent.facts.steer!.itemOrdinal),
++        });
++        assert.deepEqual(
++          order(live),
++          list.map(({ id }) => id),
++        );
++      }
++      send();
++      live.push({ ...list.at(-1)!.facts, status: "queued", position: lastQueuePosition(ordinal) });
++      const asRuns = live.map(
++        ({ position, ...run }) =>
++          ({ ...run, queuePosition: position }) as unknown as OrchestrationV2Run,
++      );
++      const moving = asRuns[random(asRuns.length)]!;
++      const others = list.filter(({ id }) => id !== moving.id);
++      const index = random(others.length + 1);
++      const next = asRuns.find((run) => run.id === others[index]?.id);
++      const moved = new Map(moveQueuedRun(asRuns, moving, next).map((run) => [run.id, run]));
++      assert.deepEqual(
++        order(
++          live.map((run) => ({
++            ...run,
++            position: moved.get(run.id as RunId)?.queuePosition ?? run.position,
++          })),
++        ),
++        others.map(({ id }) => id).toSpliced(index, 0, moving.id),
++      );
++    }
++    assert.isAbove(returnedByNewServer, 1_000);
++  });
++});
++
++const layerTest = ProviderRuntimeRecovery.layer.pipe(
++  Layer.provideMerge(
++    EventSink.layer.pipe(
++      Layer.provideMerge(
++        Layer.mergeAll(
++          EventStore.layer,
++          ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest)),
++          EffectOutbox.layer,
++          IdAllocator.layer,
++        ).pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
++      ),
++    ),
++  ),
++  Layer.provide(ServerSettings.layerTest()),
++  Layer.provide(NodeCrypto.layerSecureRandom),
++);
++const providerInstanceId = ProviderInstanceId.make("codex");
++const modelSelection = { instanceId: providerInstanceId, model: "gpt-5.4" };
++
++const makeThread = Effect.fn(function* (name: string) {
++  const projections = yield* ProjectionStore.ProjectionStoreV2;
++  const outbox = yield* EffectOutbox.EffectOutboxV2;
++  const ids = yield* IdAllocator.IdAllocatorV2;
++  const now = yield* DateTime.now;
++  const threadId = ThreadId.make(`thread:${name}`);
++  const messageId = (key: string) => MessageId.make(`${threadId}:${key}`);
++  yield* projections.apply({
++    id: EventId.make(`event:${threadId}`),
++    type: "thread.created",
++    threadId,
++    occurredAt: now,
++    payload: {
++      createdBy: "user",
++      creationSource: "web",
++      id: threadId,
++      projectId: ProjectId.make("project:numbered"),
++      title: name,
++      providerInstanceId,
++      modelSelection,
++      runtimeMode: "full-access",
++      interactionMode: "default",
++      branch: null,
++      worktreePath: null,
++      activeProviderThreadId: null,
++      lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
++      forkedFrom: null,
++      createdAt: now,
++      updatedAt: now,
++      archivedAt: null,
++      settledOverride: null,
++      settledAt: null,
++      lastVisitedAt: null,
++      deletedAt: null,
++    },
++  });
++  const run = Effect.fn(function* (
++    key: string,
++    ordinal: number,
++    queuePosition: number | null,
++    overrides: Partial<OrchestrationV2Run> = {},
++    message: Partial<OrchestrationV2ConversationMessage> = {},
++  ) {
++    const runId = RunId.make(`${threadId}:run:${ordinal}`);
++    yield* projections.apply({
++      id: EventId.make(`event:${runId}`),
++      type: "run.created",
++      threadId,
++      runId,
++      occurredAt: now,
++      payload: {
++        id: runId,
++        threadId,
++        ordinal,
++        providerInstanceId,
++        modelSelection,
++        providerThreadId: null,
++        userMessageId: messageId(key),
++        rootNodeId: null,
++        activeAttemptId: null,
++        status: "queued",
++        queueHeld: true,
++        queuePosition,
++        requestedAt: now,
++        startedAt: null,
++        completedAt: null,
++        checkpointId: null,
++        contextHandoffId: null,
++        ...overrides,
++      },
++    });
++    yield* projections.apply({
++      id: EventId.make(`event:${runId}:message`),
++      type: "message.updated",
++      threadId,
++      runId,
++      occurredAt: now,
++      payload: {
++        id: messageId(key),
++        threadId,
++        runId,
++        nodeId: null,
++        role: "user",
++        text: key,
++        attachments: [],
++        streaming: false,
++        createdAt: now,
++        updatedAt: now,
++        createdBy: "user",
++        creationSource: "web",
++        ...message,
++      },
++    });
++    return runId;
++  });
++  /** What the server keeps of a steer: its first effect and its turn item. */
++  const steer = Effect.fn(function* (
++    key: string,
++    afterRunOrdinal: number,
++    itemOrdinal: number,
++    inputIntent: "queued_turn" | "promoted_queued_to_steer",
++  ) {
++    yield* outbox.enqueue([
++      {
++        id: `effect:${messageId(key)}`,
++        commandId: CommandId.make(`command:${messageId(key)}`),
++        threadId,
++        request: {
++          type: "provider-turn.steer",
++          providerSessionId: ProviderSessionId.make("session"),
++          providerThreadId: ProviderThreadId.make("provider-thread"),
++          providerTurnId: ProviderTurnId.make("turn"),
++          messageId: messageId(key),
++          steerFollowUpAfterRunOrdinal: afterRunOrdinal,
++        },
++      },
++    ]);
++    const itemId: TurnItemId = ids.derive.userTurnItem({ messageId: messageId(key) });
++    yield* projections.apply({
++      id: EventId.make(`event:${itemId}`),
++      type: "turn-item.updated",
++      threadId,
++      occurredAt: now,
++      payload: {
++        id: itemId,
++        type: "user_message",
++        threadId,
++        runId: null,
++        nodeId: null,
++        providerThreadId: null,
++        providerTurnId: null,
++        nativeItemRef: null,
++        parentItemId: null,
++        ordinal: itemOrdinal,
++        title: null,
++        createdBy: "user",
++        creationSource: "web",
++        messageId: messageId(key),
++        inputIntent,
++        text: key,
++        attachments: [],
++        status: "pending",
++        startedAt: null,
++        completedAt: null,
++        updatedAt: now,
++      },
++    });
++  });
++  const read = projections.getThreadRecords(threadId, ["runs", "messages"]);
++  const queue = Effect.map(read, (records) =>
++    queuedRunsInDeliveryOrder(records).map((entry) =>
++      entry.userMessageId.slice(threadId.length + 1),
++    ),
++  );
++  return { threadId, run, steer, read, queue };
++});
++
++const convertedEvents = Effect.gen(function* () {
++  const sql = yield* SqlClient.SqlClient;
++  const rows = yield* sql<{ readonly count: number }>`
++    SELECT COUNT(*) AS count FROM orchestration_events WHERE event_type = 'run.updated'`;
++  return rows[0]!.count;
++});
++
++describe("convertNumberedQueues", () => {
++  it.effect("converts a queue once at server start, before recovery orders it", () =>
++    Effect.gen(function* () {
++      const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
++      const { run, read, queue } = yield* makeThread("start");
++      yield* run("cut", 1, null, { status: "starting", queueHeld: false });
++      yield* run("q2", 4, 1);
++      yield* run("q1", 2, 2);
++      yield* run("q3", 5, 3);
++
++      yield* recovery.reconcile("startup");
++      const { runs } = yield* read;
++      assert.isTrue(
++        runs
++          .filter((entry) => entry.status === "queued")
++          .every((entry) => entry.queuePosition! >= FIRST_QUEUE_POSITION),
++      );
++      const converted = yield* queue;
++      assert.deepEqual(converted.slice(-3), ["q2", "q1", "q3"]);
++      yield* run("steer", 6, steerQueuePosition(4, 1_000_002));
++      assert.deepEqual((yield* queue).slice(-4), ["q2", "q1", "steer", "q3"]);
++
++      const events = yield* convertedEvents;
++      yield* recovery.reconcile("shutdown");
++      yield* recovery.reconcile("startup");
++      yield* convertNumberedQueues;
++      assert.equal(yield* convertedEvents, events);
++      assert.deepEqual((yield* queue).slice(-4), ["q2", "q1", "steer", "q3"]);
++    }).pipe(Effect.provide(layerTest)),
++  );
++
++  it.effect("converts at start when there is nothing to recover", () =>
++    Effect.gen(function* () {
++      const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
++      const { run, queue } = yield* makeThread("idle-start");
++      yield* run("q1", 2, 1);
++      yield* run("q2", 4, 2);
++      yield* recovery.reconcile("startup");
++      yield* run("steer", 6, steerQueuePosition(3, 1_000_002));
++      assert.deepEqual(yield* queue, ["q1", "steer", "q2"]);
++    }).pipe(Effect.provide(layerTest)),
++  );
++
++  it.effect("keeps the send order of steers on both sides of the update", () =>
++    Effect.gen(function* () {
++      const { run, steer, queue, threadId } = yield* makeThread("returned-steer");
++      yield* steer("s1", 1, 1_000_005, "queued_turn");
++      yield* run("s1", 2, 1);
++      const threads = yield* ProjectionStore.ProjectionStoreV2;
++      const before = (yield* threads.getThread(threadId)).updatedAt;
++      yield* convertNumberedQueues;
++      yield* run("s2", 3, steerQueuePosition(1, 1_000_006));
++      assert.deepEqual(yield* queue, ["s1", "s2"]);
++      assert.deepEqual((yield* threads.getThread(threadId)).updatedAt, before);
++    }).pipe(Effect.provide(layerTest)),
++  );
++
++  it.effect("stores the place of a promoted message whose steer may come back", () =>
++    Effect.gen(function* () {
++      const { run, steer, read, queue } = yield* makeThread("promoted");
++      const cleared = { status: "cancelled", queueHeld: false } as const;
++      yield* run("q1", 2, 1);
++      yield* run("out", 3, null, cleared);
++      yield* steer("out", 5, 1_000_003, "promoted_queued_to_steer");
++      yield* run("q3", 4, 2);
++      yield* run("delivered", 5, null, cleared);
++      yield* convertNumberedQueues;
++      const placeOf = (ordinal: number) =>
++        Effect.map(
++          read,
++          ({ runs }) => runs.find((entry) => entry.ordinal === ordinal)!.queuePosition ?? null,
++        );
++      assert.isNull(yield* placeOf(5));
++      yield* run("out", 6, yield* placeOf(3));
++      assert.deepEqual(yield* queue, ["q1", "out", "q3"]);
++    }).pipe(Effect.provide(layerTest)),
++  );
++
++  it.effect("stores that place even when nothing else is queued, once", () =>
++    Effect.gen(function* () {
++      const { run, steer, read } = yield* makeThread("promoted-alone");
++      yield* run("out", 3, null, { status: "cancelled", queueHeld: false });
++      yield* steer("out", 5, 1_000_003, "promoted_queued_to_steer");
++      yield* convertNumberedQueues;
++      assert.equal((yield* read).runs[0]!.queuePosition, lastQueuePosition(3));
++      const events = yield* convertedEvents;
++      yield* convertNumberedQueues;
++      assert.equal(yield* convertedEvents, events);
++    }).pipe(Effect.provide(layerTest)),
++  );
++
++  it.effect("converts each lane by itself", () =>
++    Effect.gen(function* () {
++      const { run, queue } = yield* makeThread("lanes");
++      yield* run(
++        "notice",
++        2,
++        3,
++        {},
++        {
++          notification: {
++            source: { kind: "background_task" },
++            outcome: "updated",
++            summary: "Background activity",
++          },
++        },
++      );
++      yield* run("before", 3, 1);
++      yield* run("after", 4, 2);
++      yield* convertNumberedQueues;
++      yield* run("steer", 5, steerQueuePosition(3, 1_000_000));
++      assert.deepEqual(
++        (yield* queue).filter((key) => key !== "notice"),
++        ["before", "steer", "after"],
++      );
++    }).pipe(Effect.provide(layerTest)),
++  );
++
++  it.effect("leaves places on the scale alone and writes nothing without old numbers", () =>
++    Effect.gen(function* () {
++      const { run } = yield* makeThread("current");
++      yield* run("q1", 2, FIRST_QUEUE_POSITION);
++      yield* run("q2", 3, lastQueuePosition(3));
++      yield* convertNumberedQueues;
++      assert.equal(yield* convertedEvents, 0);
++    }).pipe(Effect.provide(layerTest)),
++  );
++
++  it.effect("skips damaged rows and threads and converts the rest", () =>
++    Effect.gen(function* () {
++      const sql = yield* SqlClient.SqlClient;
++      const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
++      const names = ["a-broken-run", "b-wrong-run", "c-broken-message", "d-bad-id", "e-healthy"];
++      const threads = yield* Effect.forEach(names, (name) =>
++        Effect.gen(function* () {
++          const thread = yield* makeThread(name);
++          yield* thread.run("q2", 4, 1);
++          yield* thread.run("q1", 2, 2);
++          yield* thread.run("q3", 5, 3);
++          return thread;
++        }),
++      );
++      const runOf = (index: number, ordinal: number) =>
++        `${threads[index]!.threadId}:run:${ordinal}`;
++      yield* sql`UPDATE orchestration_v2_projection_runs SET payload_json = '{broken'
++        WHERE run_id = ${runOf(0, 4)}`;
++      yield* sql`UPDATE orchestration_v2_projection_runs
++        SET payload_json = json_remove(payload_json, '$.modelSelection') WHERE run_id = ${runOf(1, 4)}`;
++      yield* sql`UPDATE orchestration_v2_projection_messages SET payload_json = '{broken'
++        WHERE thread_id = ${threads[2]!.threadId}`;
++      yield* sql`UPDATE orchestration_v2_projection_runs SET thread_id = ''
++        WHERE thread_id = ${threads[3]!.threadId}`;
++
++      yield* recovery.reconcile("startup");
++
++      const placed = (index: number) =>
++        Effect.map(
++          sql<{ readonly ordinal: number }>`
++            SELECT ordinal FROM orchestration_v2_projection_runs
++            WHERE thread_id = ${threads[index]!.threadId}
++              AND CASE WHEN json_valid(payload_json)
++                THEN json_extract(payload_json, '$.queuePosition') >= ${FIRST_QUEUE_POSITION} END
++            ORDER BY json_extract(payload_json, '$.queuePosition')`,
++          (rows) => rows.map(({ ordinal }) => ordinal),
++        );
++      assert.deepEqual(yield* placed(0), [2, 5]);
++      assert.deepEqual(yield* placed(1), [2, 5]);
++      assert.deepEqual(yield* placed(2), [4, 2, 5]);
++      assert.deepEqual(yield* placed(4), [4, 2, 5]);
++      assert.deepEqual(yield* threads[4]!.queue, ["q2", "q1", "q3"]);
++    }).pipe(Effect.provide(layerTest)),
++  );
++});
+diff --git a/apps/server/src/orchestration-v2/NumberedQueues.ts b/apps/server/src/orchestration-v2/NumberedQueues.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..eaa716b652a71a3c49a9f65874b9bc10da1a8502
+--- /dev/null
++++ b/apps/server/src/orchestration-v2/NumberedQueues.ts
+@@ -0,0 +1,196 @@
++import { CommandId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
++import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
++import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
++import * as DateTime from "effect/DateTime";
++import * as Effect from "effect/Effect";
++import * as SqlClient from "effect/sql/SqlClient";
++
++import * as EventSink from "./EventSink.ts";
++import * as ProjectionStore from "./ProjectionStore.ts";
++import { FIRST_QUEUE_POSITION, lastQueuePosition, steerQueuePosition } from "./QueuedRunOrder.ts";
++
++/** A queued run, or a promoted one whose steer may still come back to the queue. */
++export interface NumberedQueueRun {
++  readonly id: string;
++  readonly ordinal: number;
++  readonly status: "queued" | "cancelled";
++  readonly position: number | null;
++  readonly lane: string;
++  /** The message's first run. A steer that comes back gets a new run, so its own ordinal is late. */
++  readonly firstOrdinal: number;
++  /** Set for a message sent as a steer: the newest run back then, and the steer's turn item. */
++  readonly steer: { readonly afterRunOrdinal: number; readonly itemOrdinal: number } | null;
++}
++
++/**
++ * Places on the scale of `lastQueuePosition` for runs an older server numbered 1, 2, 3 per queue.
++ * The numbers say who goes first, and the send order says where that falls among places on the
++ * scale: like that server did, a steer goes behind the last run sent before it.
++ */
++export function placeNumberedRuns(
++  runs: ReadonlyArray<NumberedQueueRun>,
++): ReadonlyMap<string, number> {
++  const places = new Map<string, number>();
++  const sentAt = ({ steer, firstOrdinal }: NumberedQueueRun) =>
++    steer !== null && steer.afterRunOrdinal < firstOrdinal
++      ? steerQueuePosition(steer.afterRunOrdinal, steer.itemOrdinal)
++      : lastQueuePosition(firstOrdinal);
++  for (const lane of new Set(runs.map((run) => run.lane))) {
++    const numbered: Array<{ readonly run: NumberedQueueRun; readonly number: number }> = [];
++    for (const run of runs) {
++      if (run.lane !== lane) continue;
++      // That server cleared the number of a run it promoted, so only its send order is left.
++      if (run.status === "cancelled" && run.position === null) places.set(run.id, sentAt(run));
++      else if ((run.position ?? run.ordinal) < FIRST_QUEUE_POSITION)
++        numbered.push({ run, number: run.position ?? run.ordinal });
++    }
++    numbered.sort((a, b) => a.number - b.number || a.run.ordinal - b.run.ordinal);
++    let earliest = Infinity;
++    const earliestFrom = numbered
++      .toReversed()
++      .map(({ run }) => (earliest = Math.min(earliest, sentAt(run))))
++      .toReversed();
++    let previous = 0;
++    for (const [index, { run }] of numbered.entries()) {
++      previous = Math.max(earliestFrom[index]!, previous + 1);
++      places.set(run.id, previous);
++    }
++  }
++  return places;
++}
++
++/**
++ * Moves queues an older server numbered from 1 onto the scale of `QueuedRunOrder`. Runs before
++ * anything reads a queue. A damaged row or thread keeps its numbers and holds up nothing else.
++ */
++export const convertNumberedQueues = Effect.gen(function* () {
++  const sql = yield* SqlClient.SqlClient;
++  const projections = yield* ProjectionStore.ProjectionStoreV2;
++  const eventSink = yield* EventSink.EventSinkV2;
++  const ids = yield* IdAllocator.IdAllocatorV2;
++  const field = (alias: string, path: string) => {
++    const payload = sql.literal(`${alias}.payload_json`);
++    return sql`CASE WHEN json_valid(${payload}) THEN json_extract(${payload}, ${sql.literal(`'${path}'`)}) END`;
++  };
++  const steerIsOut = sql`(item.status = 'pending' AND ${field("item", "$.inputIntent")} IS 'promoted_queued_to_steer')`;
++  const threads = yield* sql<{ readonly thread_id: string }>`
++    SELECT run.thread_id FROM orchestration_v2_projection_runs AS run
++      INDEXED BY orchestration_v2_projection_runs_recovery_idx
++    WHERE run.status = 'queued'
++      AND run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
++      AND json_valid(run.payload_json)
++      AND COALESCE(${field("run", "$.queuePosition")}, run.ordinal) < ${FIRST_QUEUE_POSITION}
++    UNION
++    SELECT item.thread_id FROM orchestration_v2_projection_turn_items AS item
++      INDEXED BY orchestration_v2_projection_turn_items_active_run_idx
++    WHERE item.status IN ('pending', 'running', 'waiting')
++      AND item.type = 'user_message' AND ${steerIsOut}
++      AND EXISTS (
++        SELECT 1 FROM orchestration_v2_projection_runs AS run
++        WHERE run.thread_id = item.thread_id AND run.status = 'cancelled'
++          AND ${field("run", "$.userMessageId")} = ${field("item", "$.messageId")}
++          AND COALESCE(${field("run", "$.queuePosition")}, 0) < ${FIRST_QUEUE_POSITION}
++      )
++  `;
++  for (const { thread_id } of threads) {
++    yield* Effect.gen(function* () {
++      const rows = yield* sql<{
++        readonly run_id: string;
++        readonly ordinal: number;
++        readonly status: "queued" | "cancelled";
++        readonly position: number | null;
++        readonly lane: string;
++        readonly first_ordinal: number;
++        readonly item_ordinal: number | null;
++        readonly after_run_ordinal: number | null;
++      }>`
++        WITH run AS MATERIALIZED (
++          SELECT *, MIN(ordinal) OVER same_message AS first_ordinal,
++            MAX(ordinal) OVER same_message AS last_ordinal
++          FROM (
++            SELECT run_id, thread_id, ordinal, status, ${field("stored", "$.queuePosition")} AS position,
++              ${field("stored", "$.userMessageId")} AS message_id
++            FROM orchestration_v2_projection_runs AS stored
++            WHERE thread_id = ${thread_id} AND status IN ('queued', 'cancelled')
++              AND json_valid(payload_json)
++          )
++          WINDOW same_message AS (PARTITION BY message_id)
++        )
++        SELECT run.run_id, run.ordinal, run.status, run.position, run.first_ordinal,
++          CASE WHEN ${field("message", "$.delegatedCompletion")} IS NOT NULL THEN 'completion'
++            WHEN ${field("message", "$.notification")} IS NOT NULL THEN 'notification'
++            ELSE 'message' END AS lane,
++          item.ordinal AS item_ordinal,
++          (
++            SELECT ${field("effect", "$.steerFollowUpAfterRunOrdinal")}
++            FROM orchestration_v2_effect_outbox AS effect
++            WHERE effect.thread_id = run.thread_id AND effect.effect_type = 'provider-turn.steer'
++              AND ${field("effect", "$.messageId")} = run.message_id
++            ORDER BY effect.rowid LIMIT 1
++          ) AS after_run_ordinal
++        FROM run
++        LEFT JOIN orchestration_v2_projection_messages AS message
++          ON message.message_id = run.message_id
++        LEFT JOIN orchestration_v2_projection_turn_items AS item
++          INDEXED BY orchestration_v2_projection_turn_items_message_ordinal_idx
++          ON item.thread_id = run.thread_id
++            AND item.type IN ('user_message', 'assistant_message') AND json_valid(item.payload_json)
++            AND json_extract(item.payload_json, '$.messageId') = run.message_id
++            AND item.type = 'user_message'
++        WHERE run.status = 'queued' OR (run.ordinal = run.last_ordinal AND ${steerIsOut})
++        ORDER BY run.ordinal
++      `;
++      const places = placeNumberedRuns(
++        rows.map((row) => ({
++          id: row.run_id,
++          ordinal: row.ordinal,
++          status: row.status,
++          position: row.position,
++          lane: row.lane,
++          firstOrdinal: row.first_ordinal,
++          steer:
++            row.after_run_ordinal === null || row.item_ordinal === null
++              ? null
++              : { afterRunOrdinal: row.after_run_ordinal, itemOrdinal: row.item_ordinal },
++        })),
++      );
++      const threadId = ThreadId.make(thread_id);
++      const now = yield* DateTime.now;
++      // The orchestrator starts nothing on a run update recovery wrote.
++      const commandId = CommandId.make(
++        `command:runtime-reconcile:queue-positions:${threadId}:${DateTime.formatIso(now)}`,
++      );
++      const events: Array<OrchestrationV2DomainEvent> = [];
++      for (const [id, queuePosition] of places) {
++        const run = yield* Effect.suspend(() => projections.getRun(threadId, RunId.make(id))).pipe(
++          Effect.catchCause((cause) =>
++            Effect.logWarning("Skipped an unreadable run while converting queue positions", {
++              threadId,
++              runId: id,
++              cause,
++            }).pipe(Effect.as(undefined)),
++          ),
++        );
++        if (run === undefined) continue;
++        events.push({
++          id: yield* ids.allocate.event({ threadId, commandId }),
++          type: "run.updated",
++          threadId,
++          runId: run.id,
++          providerInstanceId: run.providerInstanceId,
++          cleanup: true,
++          occurredAt: now,
++          payload: { ...run, queuePosition },
++        });
++      }
++      if (events.length > 0) yield* eventSink.write({ commandId, events });
++    }).pipe(
++      Effect.catchCause((cause) =>
++        Effect.logWarning("Failed to convert a thread's queue positions", {
++          threadId: thread_id,
++          cause,
++        }),
++      ),
++    );
++  }
++}).pipe(Effect.withSpan("NumberedQueues.convertNumberedQueues"));
 diff --git a/apps/server/src/orchestration-v2/Orchestrator.ts b/apps/server/src/orchestration-v2/Orchestrator.ts
-index b6ca23a0a34c8f782b2a198d4e7cc03fb48de102..508553d139d92ba006471420f5bb033e70a862d8 100644
+index 61dc940d9ace4b6331079b3ca1e1150853d9ca97..8c69fda509a62363d3738e0cac39767e0d78ff91 100644
 --- a/apps/server/src/orchestration-v2/Orchestrator.ts
 +++ b/apps/server/src/orchestration-v2/Orchestrator.ts
-@@ -146,6 +146,7 @@ import { ServerActivation, withoutParentSpan } from "../serverActivation.ts";
- import { recordThreadOpen } from "@t3tools/shared/paletteSearch";
- import { isSlashCommand } from "@t3tools/shared/composerTrigger";
- import { mergeQueuedMessages } from "@t3tools/shared/queuedMessageMerge";
-+import { inQueueOrder } from "@t3tools/shared/queuePlaces";
- import {
-   collectComposerContextReferences,
-   isAttachmentOnlyBootstrapPrompt,
-@@ -295,6 +296,8 @@ import {
-   isAutomaticCompletionRun,
-   lastQueuePosition,
-   moveQueuedRun,
-+  placeNumberedRuns,
-+  promotedQueuePosition,
-   queuedRunsInDeliveryOrder,
-   steerQueuePosition,
- } from "./QueuedRunOrder.ts";
-@@ -1432,10 +1435,37 @@ function withoutRestingHold(
+@@ -1432,10 +1432,37 @@ function withoutRestingHold(
  }
  
  function releasedQueuedRun(run: OrchestrationV2Run): OrchestrationV2Run {
@@ -143,7 +990,7 @@ index b6ca23a0a34c8f782b2a198d4e7cc03fb48de102..508553d139d92ba006471420f5bb033e
  // Delegated completions, monitor notifications and queued messages that name no model never choose a
  // model, so a queued one runs on the thread's current pick rather than the one frozen at queue time.
  function followsCurrentConversation(
-@@ -3464,6 +3494,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -3464,6 +3491,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                  );
                });
          const now = yield* DateTime.now;
@@ -152,7 +999,7 @@ index b6ca23a0a34c8f782b2a198d4e7cc03fb48de102..508553d139d92ba006471420f5bb033e
          yield* writeSystemEvents(
            projection.runs
              .filter((run) => run.status === "queued" && !unheld.includes(run))
-@@ -3473,7 +3505,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -3473,7 +3502,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                runId: run.id,
                providerInstanceId: run.providerInstanceId,
                occurredAt: now,
@@ -166,7 +1013,7 @@ index b6ca23a0a34c8f782b2a198d4e7cc03fb48de102..508553d139d92ba006471420f5bb033e
              })),
          );
          return unheld.length > 0;
-@@ -3738,7 +3775,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -3738,7 +3772,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                runId: run.id,
                providerInstanceId: run.providerInstanceId,
                occurredAt: now,
@@ -175,7 +1022,7 @@ index b6ca23a0a34c8f782b2a198d4e7cc03fb48de102..508553d139d92ba006471420f5bb033e
              })),
          );
          return;
-@@ -4469,9 +4506,32 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -4469,9 +4503,32 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
      },
    );
  
@@ -209,7 +1056,7 @@ index b6ca23a0a34c8f782b2a198d4e7cc03fb48de102..508553d139d92ba006471420f5bb033e
    const releaseCompletedRunHolds = Effect.fn("Orchestrator.releaseCompletedRunHolds")(function* (
      threadId: ThreadId,
      completed: OrchestrationV2Run,
-@@ -4490,12 +4550,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -4490,12 +4547,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
      );
      // Only the newest run completing shows the thread moved past the hold; a late or
      // bookkeeping update to an older run, overtaken by a failure or Stop, does not.
@@ -245,7 +1092,7 @@ index b6ca23a0a34c8f782b2a198d4e7cc03fb48de102..508553d139d92ba006471420f5bb033e
      const { messages } = projection;
      const unattended = new Set(
        messages
-@@ -4507,11 +4589,41 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -4507,11 +4586,41 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          ? []
          : yield* runsHeldByCompactionRestart(threadId, completed);
      const now = yield* DateTime.now;
@@ -292,7 +1139,7 @@ index b6ca23a0a34c8f782b2a198d4e7cc03fb48de102..508553d139d92ba006471420f5bb033e
      if (released.length === 0) return;
      yield* writeSystemEvents(
        released.map((run) => ({
-@@ -4520,7 +4632,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -4520,7 +4629,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          runId: run.id,
          providerInstanceId: run.providerInstanceId,
          occurredAt: now,
@@ -301,47 +1148,7 @@ index b6ca23a0a34c8f782b2a198d4e7cc03fb48de102..508553d139d92ba006471420f5bb033e
        })),
      );
    });
-@@ -4782,8 +4894,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
-         steer?.steerFollowUpAfterRunOrdinal ??
-         Math.max(...projection.runs.map((candidate) => candidate.ordinal));
-       const queuePosition =
--        projection.runs.findLast((candidate) => candidate.userMessageId === message.id)
--          ?.queuePosition ?? steerQueuePosition(afterRunOrdinal, item.ordinal);
-+        promotedQueuePosition(projection.runs, message.id) ??
-+        steerQueuePosition(afterRunOrdinal, item.ordinal);
-       placed.push({ run, message, steer, afterRunOrdinal, queuePosition });
-     }
-     // Each requeue starts the queue once it commits, so earlier places go first.
-@@ -10633,7 +10745,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
-             ? { queueHeld: true }
-             : {}),
-         queuePosition:
--          promotedRun?.queuePosition ??
-+          (promotedRun === undefined
-+            ? undefined
-+            : promotedQueuePosition(projection.runs, command.messageId)) ??
-           (command.steerFollowUpAfterRunOrdinal === undefined
-             ? lastQueuePosition(ordinal)
-             : steerQueuePosition(command.steerFollowUpAfterRunOrdinal, existingItem?.ordinal ?? 0)),
-@@ -10724,6 +10838,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
-           payload: queuedProviderThread,
-         });
-       }
-+      const releasedRunIds = new Set(heldRunsToRelease.map((held) => held.id));
-+      for (const placed of placeNumberedRuns(projection.runs)) {
-+        yield* emitEvent({
-+          type: "run.updated",
-+          threadId: command.threadId,
-+          runId: placed.id,
-+          providerInstanceId: placed.providerInstanceId,
-+          occurredAt: now,
-+          payload: releasedRunIds.has(placed.id) ? releasedQueuedRun(placed) : placed,
-+        });
-+      }
-       yield* emitEvent({
-         type: "run.created",
-         threadId: command.threadId,
-@@ -15917,6 +16042,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -15922,6 +16031,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
        },
      });
      const now = yield* DateTime.now;
@@ -368,7 +1175,7 @@ index b6ca23a0a34c8f782b2a198d4e7cc03fb48de102..508553d139d92ba006471420f5bb033e
      yield* Effect.forEach(
        absorbed,
        ({ run }) => emitQueuedRunCancellation({ command, events, projection, run, now }),
-@@ -17134,14 +17279,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -17139,14 +17268,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          );
          continue;
        }
@@ -385,26 +1192,8 @@ index b6ca23a0a34c8f782b2a198d4e7cc03fb48de102..508553d139d92ba006471420f5bb033e
        });
      }
      const pullRequests = thread.pullRequests ?? [];
-@@ -21982,14 +22127,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
-                 candidate.activeAttemptId === turn.runAttemptId && candidate.status === "running",
-             );
-             if (run === undefined) return;
--            const pending = projection.runs
--              .filter(
--                (queued) => queued.status === "queued" && queued.steerWhenReadyRunId === run.id,
--              )
--              .toSorted(
--                (left, right) =>
--                  (left.queuePosition ?? left.ordinal) - (right.queuePosition ?? right.ordinal),
--              );
-+            const pending = inQueueOrder(
-+              projection.runs.filter((queued) => queued.status === "queued"),
-+            ).filter((queued) => queued.steerWhenReadyRunId === run.id);
-             if (pending.length === 0 && turn.runAttemptId !== null)
-               checkedSteers.set(threadId, turn.runAttemptId);
-             for (const queued of pending) {
 diff --git a/apps/server/src/orchestration-v2/ProjectionRecovery.test.ts b/apps/server/src/orchestration-v2/ProjectionRecovery.test.ts
-index 04c8ca2aeabf39712d5d1c78f6697950399cb5db..6f2367f32060a01d6b68df9187735ddfd7177317 100644
+index a89df097d22a711fab2bbdb37620346baff47b1e..1d6564742f44f624ae034eee1d3e14169c62e2d9 100644
 --- a/apps/server/src/orchestration-v2/ProjectionRecovery.test.ts
 +++ b/apps/server/src/orchestration-v2/ProjectionRecovery.test.ts
 @@ -48,6 +48,11 @@ import * as EventSink from "./EventSink.ts";
@@ -419,7 +1208,7 @@ index 04c8ca2aeabf39712d5d1c78f6697950399cb5db..6f2367f32060a01d6b68df9187735ddf
  import { restartContinuationRun } from "./RestartContinuation.ts";
  import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
  
-@@ -2062,3 +2067,61 @@ it.effect("one damaged row keeps only its own thread's rest-held queue waiting",
+@@ -2096,3 +2101,61 @@ it.effect("a queue with an unusable id keeps no other rest-held queue waiting",
      ]);
    }).pipe(Effect.provide(layerTest)),
  );
@@ -482,7 +1271,7 @@ index 04c8ca2aeabf39712d5d1c78f6697950399cb5db..6f2367f32060a01d6b68df9187735ddf
 +  }).pipe(Effect.provide(layerRecoveryTest)),
 +);
 diff --git a/apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts b/apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts
-index 1f2763260bd91481fc056d541813b631045ad213..d804621b49689875f9bc417947e0a512a76ed743 100644
+index 1f2763260bd91481fc056d541813b631045ad213..d9fb04088f234df9e131c22457af6bc51792c464 100644
 --- a/apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts
 +++ b/apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts
 @@ -1,3 +1,4 @@
@@ -490,16 +1279,27 @@ index 1f2763260bd91481fc056d541813b631045ad213..d804621b49689875f9bc417947e0a512
  import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
  import {
    CommandId,
-@@ -43,7 +44,7 @@ import {
+@@ -43,7 +44,8 @@ import {
    isDelegatedResultItem,
    isUnreadSteer,
  } from "./NotificationMailbox.ts";
 -import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
++import { convertNumberedQueues } from "./NumberedQueues.ts";
 +import { moveQueuedRunsFirst, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
  import {
    endOrphanedNativeSubagent,
    endRunlessRootTurns,
-@@ -737,16 +738,92 @@ export const make = Effect.gen(function* () {
+@@ -236,6 +238,9 @@ export const make = Effect.gen(function* () {
+   const ids = yield* IdAllocator.IdAllocatorV2;
+   const outbox = yield* EffectOutbox.EffectOutboxV2;
+   const sql = yield* SqlClient.SqlClient;
++  const convertQueues = convertNumberedQueues.pipe(
++    Effect.provideContext(yield* Effect.context<Effect.Services<typeof convertNumberedQueues>>()),
++  );
+   type RecoverySession = ProjectionStore.ProjectionRuntimeRecoveryState["providerSessions"][number];
+   /** Shared sessions stop on their first recovered thread; later threads still decide wakes from pre-recovery liveness. */
+   const sessionsLiveAtStart = (
+@@ -737,16 +742,92 @@ export const make = Effect.gen(function* () {
          });
        }
        runs = runs.filter((run) => !keptRuns.some((kept) => kept.id === run.id));
@@ -593,7 +1393,7 @@ index 1f2763260bd91481fc056d541813b631045ad213..d804621b49689875f9bc417947e0a512
          events.push({
            id: yield* allocateEventId(),
            type: "run.updated",
-@@ -758,7 +835,10 @@ export const make = Effect.gen(function* () {
+@@ -758,7 +839,10 @@ export const make = Effect.gen(function* () {
              ...run,
              status: "queued",
              queueHeld: true,
@@ -605,7 +1405,7 @@ index 1f2763260bd91481fc056d541813b631045ad213..d804621b49689875f9bc417947e0a512
            },
          });
        }
-@@ -1223,13 +1303,6 @@ export const make = Effect.gen(function* () {
+@@ -1223,13 +1307,6 @@ export const make = Effect.gen(function* () {
            },
          });
        }
@@ -619,268 +1419,108 @@ index 1f2763260bd91481fc056d541813b631045ad213..d804621b49689875f9bc417947e0a512
        let processLossCount = 1;
        let waitingRuns: ReturnType<typeof restartQueue> = {};
        if (continuationRun && !isSettledRun(continuationRun)) {
+@@ -1319,6 +1396,12 @@ export const make = Effect.gen(function* () {
+   const reconcile = Effect.fn("ProviderRuntimeRecoveryService.reconcile")(function* (
+     trigger: "startup" | "shutdown",
+   ) {
++    // Before anything here orders a queue. Shutdown repeats it for a start that failed early.
++    yield* convertQueues.pipe(
++      Effect.mapError(
++        (cause) => new ProviderRuntimeRecoveryError({ operation: "read-projections", cause }),
++      ),
++    );
+     if (trigger === "startup" && Option.isSome(launches)) {
+       // Check the current allowance before resending a parked child on this instance.
+       const now = yield* DateTime.now;
 diff --git a/apps/server/src/orchestration-v2/QueuedRunOrder.test.ts b/apps/server/src/orchestration-v2/QueuedRunOrder.test.ts
-index 1620f1e6fea749139ecb881c1efdba665e84df09..2e62261a61f59c341ef7858bfe275072e41b1770 100644
+index 1620f1e6fea749139ecb881c1efdba665e84df09..adf6df06e33b1545b52d87f05be493bf5f4189e8 100644
 --- a/apps/server/src/orchestration-v2/QueuedRunOrder.test.ts
 +++ b/apps/server/src/orchestration-v2/QueuedRunOrder.test.ts
-@@ -1,7 +1,15 @@
+@@ -1,7 +1,14 @@
  import * as DateTime from "effect/DateTime";
  import { describe, expect, it } from "vite-plus/test";
  
 -import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 +import {
++  FIRST_QUEUE_POSITION,
 +  lastQueuePosition,
 +  moveQueuedRun,
 +  moveQueuedRunsFirst,
-+  placeNumberedRuns,
-+  promotedQueuePosition,
 +  queuedRunsInDeliveryOrder,
 +  steerQueuePosition,
 +} from "./QueuedRunOrder.ts";
  
  const at = (time: string) => DateTime.makeUnsafe(`2026-01-01T${time}Z`);
  const delegatedCompletion = {
-@@ -187,3 +195,151 @@ describe("queued run delivery order", () => {
+@@ -187,3 +194,43 @@ describe("queued run delivery order", () => {
      ]);
    });
  });
 +
-+describe("queues numbered from 1 by an older server", () => {
++describe("the front of the queue", () => {
 +  type Run = Parameters<typeof moveQueuedRun>[1];
-+  const run = (
-+    id: string,
-+    ordinal: number,
-+    queuePosition: number | null = lastQueuePosition(ordinal),
-+    rest: object = {},
-+  ) =>
++  const run = (id: string, ordinal: number, rest: Partial<Run> = {}) =>
 +    ({
 +      id,
 +      ordinal,
-+      queuePosition,
++      queuePosition: lastQueuePosition(ordinal),
 +      status: "queued",
 +      userMessageId: `message:${id}`,
 +      requestedAt: at("10:00:00"),
 +      ...rest,
 +    }) as unknown as Run;
-+  const steer = (id: string, ordinal: number, afterRunOrdinal: number, itemOrdinal = 2) =>
-+    run(id, ordinal, steerQueuePosition(afterRunOrdinal, itemOrdinal));
-+  const promoted = (id: string, ordinal: number, queuePosition: number | null, of = id) =>
-+    run(id, ordinal, queuePosition, { status: "cancelled", userMessageId: `message:${of}` });
 +  const order = (runs: ReadonlyArray<Run>) =>
 +    queuedRunsInDeliveryOrder({ runs, messages: [] }).map(({ id }) => id);
-+  const update = (runs: ReadonlyArray<Run>, changed: ReadonlyArray<Run>) =>
-+    runs.map((entry) => changed.find(({ id }) => id === entry.id) ?? entry);
++  const steer = run("steer", 8, { queuePosition: steerQueuePosition(3, 2) });
 +
-+  it.each<[string, ReadonlyArray<Run>, ReadonlyArray<string>]>([
-+    [
-+      "a steer sent between two of them",
-+      [run("q1", 2, 1), run("q2", 4, 2), steer("steer", 6, 3)],
-+      ["q1", "steer", "q2"],
-+    ],
-+    [
-+      "an earlier message with its own place",
-+      [run("earlier", 2), run("later", 4, 2), steer("steer", 6, 3)],
-+      ["earlier", "steer", "later"],
-+    ],
-+    [
-+      "several steers",
-+      [run("q1", 2, 1), run("q2", 4, 2), steer("s2", 6, 3, 9), steer("s1", 7, 3, 2)],
-+      ["q1", "s1", "s2", "q2"],
-+    ],
-+    [
-+      "a later message the owner moved ahead of one sent before the steer",
-+      [run("moved", 5, 1), run("q1", 2, 2), run("q2", 4, 3), steer("steer", 6, 3)],
-+      ["moved", "q1", "steer", "q2"],
-+    ],
-+    [
-+      "a later message the owner moved ahead of one sent after the steer",
-+      [run("q1", 2, 1), run("moved", 5, 2), run("q2", 4, 3), steer("steer", 6, 3)],
-+      ["q1", "steer", "moved", "q2"],
-+    ],
-+    [
-+      "a message without a stored place",
-+      [run("q1", 2, null), run("q2", 4, null), steer("steer", 6, 3)],
-+      ["q1", "steer", "q2"],
-+    ],
-+    ["a message sent since", [run("q2", 4, 1), run("q1", 2, 2), run("q3", 5)], ["q2", "q1", "q3"]],
-+  ])("delivers %s in order", (_, runs, expected) => {
-+    expect(order(runs)).toEqual(expected);
-+    expect(order(update(runs, placeNumberedRuns(runs)))).toEqual(expected);
-+  });
-+
-+  it("moves a run in a queue that still holds numbered ones and keeps a returning steer's place", () => {
-+    const [q1, q2, q3] = [run("q1", 2, 1), run("q2", 4, 2), run("q3", 5)];
-+    const move = (...args: [Run, Run | "first" | undefined]) =>
-+      update([q1, q2, q3], moveQueuedRun([q1, q2, q3], ...args));
-+    const back = steer("steer", 6, 3);
-+
-+    expect(order([...move(q3, q2), back])).toEqual(["q1", "steer", "q3", "q2"]);
-+    expect(order([...move(q3, q1), back])).toEqual(["q3", "q1", "steer", "q2"]);
-+    expect(order([...move(q3, "first"), back])).toEqual(["q3", "q1", "steer", "q2"]);
-+    expect(order([...move(q1, undefined), back])).toEqual(["steer", "q2", "q3", "q1"]);
-+    // Moving again finds the front it was moved to.
-+    const first = move(q3, "first");
-+    expect(order([...update(first, moveQueuedRun(first, first[1]!, "first")), back])).toEqual([
-+      "q2",
-+      "q3",
-+      "q1",
-+      "steer",
-+    ]);
-+  });
-+
-+  it("keeps the owner's order when the message that anchored it leaves", () => {
-+    const queue = [run("moved", 5, 1), run("q1", 2, 2), run("q2", 4, 3)];
-+    const placed = [...update(queue, placeNumberedRuns(queue)), steer("steer", 6, 3)];
-+    expect(order(placed.filter(({ id }) => id !== "q1"))).toEqual(["moved", "steer", "q2"]);
-+  });
-+
-+  it("puts a promoted run back where it was", () => {
-+    // The requeue stores every place in the same write.
-+    const returned = (runs: ReadonlyArray<Run>, id: string) =>
-+      order([
-+        ...update(runs, placeNumberedRuns(runs)),
-+        run("back", 9, promotedQueuePosition(runs, `message:${id}` as never)),
-+      ]);
-+    const [q1, q3] = [run("q1", 2, 1), run("q3", 4, 3)];
-+    const later = run("later", 5);
-+
-+    expect(returned([q1, promoted("p", 3, 2), q3, later], "p")).toEqual([
-+      "q1",
-+      "back",
-+      "q3",
-+      "later",
-+    ]);
-+    // Moved behind a later message by the owner, then promoted.
-+    expect(returned([q1, promoted("p", 3, 4), q3, later], "p")).toEqual([
-+      "q1",
-+      "q3",
-+      "back",
-+      "later",
-+    ]);
-+    // An older server cleared the place when it promoted the run.
-+    expect(returned([q1, promoted("p", 3, null), q3, later], "p")).toEqual([
-+      "q1",
-+      "back",
-+      "q3",
-+      "later",
-+    ]);
-+    expect(
-+      returned([q1, promoted("p", 3, null), q3, later, promoted("p2", 6, null, "p")], "p"),
-+    ).toEqual(["q1", "back", "q3", "later"]);
-+    expect(promotedQueuePosition([q1, q3], "message:steer" as never)).toBeUndefined();
++  it("never numbers a run from 1 again", () => {
++    let queue: ReadonlyArray<Run> = [run("q1", 2), run("q2", 4), run("q3", 5)];
++    for (const id of ["q3", "q2", "q3", "q1"]) {
++      const moving = queue.find((entry) => entry.id === id)!;
++      const moved = moveQueuedRun(queue, moving, "first");
++      queue = queue.map((entry) => moved.find((next) => next.id === entry.id) ?? entry);
++      expect(order(queue)[0]).toBe(id);
++      expect(queue.every((entry) => entry.queuePosition! >= FIRST_QUEUE_POSITION)).toBe(true);
++    }
++    expect(order([...queue, steer])).toEqual(["q1", "q3", "q2", "steer"]);
 +  });
 +
 +  it("puts retried runs first without disturbing the places behind them", () => {
 +    const retried = [
-+      run("r1", 6, null, { status: "starting" }),
-+      run("r2", 7, null, { status: "starting" }),
++      run("r1", 6, { status: "starting", queuePosition: null }),
++      run("r2", 7, { status: "starting", queuePosition: null }),
 +    ];
-+    for (const queue of [
-+      [run("q1", 2), run("q2", 4)],
-+      [run("q1", 2, 1), run("q2", 4, 2)],
-+    ]) {
-+      const recovered = moveQueuedRunsFirst([...retried, ...queue], retried).map(
-+        (entry) => ({ ...entry, status: "queued" }) as Run,
-+      );
-+      expect(order([...recovered, steer("steer", 8, 3)])).toEqual([
-+        "r1",
-+        "r2",
-+        "q1",
-+        "steer",
-+        "q2",
-+      ]);
-+    }
++    const recovered = moveQueuedRunsFirst([...retried, run("q1", 2), run("q2", 4)], retried).map(
++      (entry) => ({ ...entry, status: "queued" }) as Run,
++    );
++    expect(order([...recovered, steer])).toEqual(["r1", "r2", "q1", "steer", "q2"]);
 +  });
 +});
 diff --git a/apps/server/src/orchestration-v2/QueuedRunOrder.ts b/apps/server/src/orchestration-v2/QueuedRunOrder.ts
-index fac25fbfa5e05ccc8cc0cbc9929eb25b05fc413d..ec59f318f12f65eab86418f79bcf321ceb1e3dc0 100644
+index fac25fbfa5e05ccc8cc0cbc9929eb25b05fc413d..88e97bd6f7642ab2852ae93afa73f834a0e0eeed 100644
 --- a/apps/server/src/orchestration-v2/QueuedRunOrder.ts
 +++ b/apps/server/src/orchestration-v2/QueuedRunOrder.ts
-@@ -4,6 +4,12 @@ import type {
-   OrchestrationV2Run,
-   OrchestrationV2ThreadProjection,
- } from "@t3tools/contracts/orchestrationV2";
-+import {
-+  FIRST_QUEUE_POSITION,
-+  inQueueOrder,
-+  QUEUE_GAP,
-+  queuePlaces,
-+} from "@t3tools/shared/queuePlaces";
- import * as DateTime from "effect/DateTime";
- 
- // Stored queue positions only order runs within one of these lanes; nothing keeps them comparable
-@@ -30,7 +36,6 @@ export function isAutomaticCompletionRun(
- // Positions are sort keys. A promoted run keeps its own in case its steer comes back, so nothing may
- // number the queue from 1 again while a steer is out. Each run ordinal has room for a million moves
+@@ -32,6 +32,9 @@ export function isAutomaticCompletionRun(
  // and then for every steer of a turn, whose items are numbered from `run ordinal * 1_000_000`.
--const QUEUE_GAP = 2_000_000;
+ const QUEUE_GAP = 2_000_000;
  
++/** The front of the queue, above every number of a server that counted its queue from 1. */
++export const FIRST_QUEUE_POSITION = QUEUE_GAP / 2;
++
  /** The place behind everything sent so far. */
  export const lastQueuePosition = (runOrdinal: number): number => runOrdinal * QUEUE_GAP;
-@@ -39,10 +44,35 @@ export const lastQueuePosition = (runOrdinal: number): number => runOrdinal * QU
- export const steerQueuePosition = (afterRunOrdinal: number, itemOrdinal: number): number =>
-   (afterRunOrdinal + 0.5) * QUEUE_GAP + (itemOrdinal % 1_000_000);
  
--const positionOf = (run: OrchestrationV2Run): number => run.queuePosition ?? run.ordinal;
-+const hasPlace = (run: OrchestrationV2Run): boolean =>
-+  run.status === "queued" || run.queuePosition != null;
- 
--const byQueuePosition = (left: OrchestrationV2Run, right: OrchestrationV2Run): number =>
--  positionOf(left) - positionOf(right) || left.ordinal - right.ordinal;
-+/** The place a promoted run gave up, for when its steer comes back. */
-+export function promotedQueuePosition(
-+  runs: ReadonlyArray<OrchestrationV2Run>,
-+  messageId: MessageId,
-+): number | undefined {
-+  const promoted = runs.filter((run) => run.userMessageId === messageId);
-+  const latest = promoted.at(-1);
-+  if (latest === undefined) return undefined;
-+  if (latest.queuePosition != null) return queuePlaces(runs.filter(hasPlace)).get(latest.id);
-+  // Older servers cleared the place of a run they promoted.
-+  return latest.status === "cancelled"
-+    ? lastQueuePosition(Math.min(...promoted.map((run) => run.ordinal)))
-+    : undefined;
-+}
-+
-+/** Runs still numbered from 1, with their place stored, so it no longer shifts as others leave. */
-+export function placeNumberedRuns(
-+  runs: ReadonlyArray<OrchestrationV2Run>,
-+): ReadonlyArray<OrchestrationV2Run> {
-+  const inQueue = runs.filter(hasPlace);
-+  const places = queuePlaces(inQueue);
-+  return inQueue.flatMap((run) => {
-+    const queuePosition = places.get(run.id)!;
-+    return run.queuePosition === queuePosition ? [] : [{ ...run, queuePosition }];
-+  });
-+}
- 
- /** Moves a run in front of `next` (`"first"` for the front, `undefined` for the end). Returns changed runs. */
- export function moveQueuedRun(
-@@ -50,9 +80,9 @@ export function moveQueuedRun(
-   moving: OrchestrationV2Run,
-   next: OrchestrationV2Run | "first" | undefined,
- ): ReadonlyArray<OrchestrationV2Run> {
--  const others = runs
--    .filter((run) => run.id !== moving.id && (run.status === "queued" || run.queuePosition != null))
--    .toSorted(byQueuePosition);
-+  const inQueue = runs.filter(hasPlace);
-+  const places = queuePlaces(inQueue);
-+  const others = inQueueOrder(inQueue).filter((run) => run.id !== moving.id);
-   const index =
-     next === "first"
-       ? 0
-@@ -60,18 +90,29 @@ export function moveQueuedRun(
+@@ -60,14 +63,25 @@ export function moveQueuedRun(
          ? others.length
          : others.findIndex((run) => run.id === next.id);
    // Right before `next`, so a steer that is out between `next` and the run ahead of it stays ahead.
 -  const target = next === "first" || next === undefined ? 0 : positionOf(next) - 1;
 -  let previous = 0;
 +  const target =
-+    next === "first" || next === undefined ? FIRST_QUEUE_POSITION : places.get(next.id)! - 1;
++    next === "first" || next === undefined ? FIRST_QUEUE_POSITION : positionOf(next) - 1;
 +  let previous = FIRST_QUEUE_POSITION - 1;
    return others.toSpliced(index, 0, moving).flatMap((run) => {
--    previous = Math.max(run === moving ? target : positionOf(run), previous + 1);
-+    previous = Math.max(run === moving ? target : places.get(run.id)!, previous + 1);
+     previous = Math.max(run === moving ? target : positionOf(run), previous + 1);
      return run.queuePosition === previous ? [] : [{ ...run, queuePosition: previous }];
    });
  }
@@ -898,47 +1538,59 @@ index fac25fbfa5e05ccc8cc0cbc9929eb25b05fc413d..ec59f318f12f65eab86418f79bcf321c
  export function queuedRunsInDeliveryOrder(
    projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
  ): ReadonlyArray<OrchestrationV2Run> {
--  const queued = projection.runs.filter((run) => run.status === "queued");
-+  const queued = inQueueOrder(projection.runs.filter((run) => run.status === "queued"));
-   if (queued.length < 2) return queued;
- 
-   const queuedIds = new Set(queued.map((run) => run.userMessageId));
-@@ -79,7 +120,6 @@ export function queuedRunsInDeliveryOrder(
-   for (const message of projection.messages) {
-     if (queuedIds.has(message.id)) laneByMessageId.set(message.id, queueLane(message));
-   }
--  queued.sort(byQueuePosition);
-   const laneOf = (run: OrchestrationV2Run) => laneByMessageId.get(run.userMessageId) ?? "message";
-   if (queued.every((run) => laneOf(run) === "message")) return queued;
-   const lanes = LANES.map((lane) => ({
-diff --git a/apps/server/src/orchestration-v2/restartSteerPrompt.ts b/apps/server/src/orchestration-v2/restartSteerPrompt.ts
-index 923a1d2277a37799afea8ee5e0420fee84008f8f..a865b0ab7b72ecf4c77b66f3f7364337f1df0352 100644
---- a/apps/server/src/orchestration-v2/restartSteerPrompt.ts
-+++ b/apps/server/src/orchestration-v2/restartSteerPrompt.ts
-@@ -13,6 +13,7 @@ import type { ProviderAdapterSessionRuntime } from "@t3tools/provider-core/serve
- import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
- import { isSlashCommand } from "@t3tools/shared/composerTrigger";
- import { modelSelectionsEqual } from "@t3tools/shared/model";
-+import { inQueueOrder } from "@t3tools/shared/queuePlaces";
- import * as Effect from "effect/Effect";
- 
- import { hasClaudeSkillMention } from "../provider/Drivers/ClaudeSkillDispatch.ts";
-@@ -66,9 +67,7 @@ export const joinWaitingSteers = Effect.fn("ProviderTurnStartService.joinWaiting
-     const { thread, runs } = yield* store.getThreadRecords(run.threadId, ["runs"], {
-       runStatuses: ["queued"],
-     });
--    const waiting = runs
--      .filter((queued) => queued.steerWhenReadyRunId === run.id)
--      .toSorted((a, b) => (a.queuePosition ?? a.ordinal) - (b.queuePosition ?? b.ordinal));
-+    const waiting = inQueueOrder(runs).filter((queued) => queued.steerWhenReadyRunId === run.id);
-     if (waiting.length === 0) return { steers, promptText, attachments };
-     const messages = yield* store.getMessagesById(
-       run.threadId,
 diff --git a/apps/server/src/orchestration-v2/runtimeLayer.test.ts b/apps/server/src/orchestration-v2/runtimeLayer.test.ts
-index 5068165236c836114d6b0fc9a30e3f5948b5c5b4..407ae79dbdcf54d62c3383902ce7b5caed72f528 100644
+index 5068165236c836114d6b0fc9a30e3f5948b5c5b4..bb4c1bdf926b6ee259e484072d4ba12f2aa06e11 100644
 --- a/apps/server/src/orchestration-v2/runtimeLayer.test.ts
 +++ b/apps/server/src/orchestration-v2/runtimeLayer.test.ts
-@@ -4941,6 +4941,698 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
+@@ -95,6 +95,7 @@ import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
+ import * as VcsProcess from "../vcs/VcsProcess.ts";
+ import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
+ import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
++import { convertNumberedQueues } from "./NumberedQueues.ts";
+ import * as Orchestrator from "./Orchestrator.ts";
+ import { makeQuestionThreadCreate } from "../peer/LinkedQuestions.ts";
+ import * as ThreadForkService from "./ThreadForkService.ts";
+@@ -118,6 +119,11 @@ import { resolveAutoSettlementAt } from "./ThreadSettlementService.ts";
+ import * as ProjectStore from "./ProjectStore.ts";
+ import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+ import { layerNoTaskFolders } from "../../testkit/ProviderTurnStartFixtures.ts";
++import {
++  FIRST_QUEUE_POSITION,
++  queuedRunsInDeliveryOrder,
++  steerQueuePosition,
++} from "./QueuedRunOrder.ts";
+ import * as RuntimeLayer from "./runtimeLayer.ts";
+ import { shellStreamItemFromThreadShell } from "./ShellStream.ts";
+ import * as ThreadManagementService from "./ThreadManagementService.ts";
+@@ -427,7 +433,7 @@ const layerTest = Layer.mergeAll(
+   Layer.provide(layerProjectServiceTest),
+   Layer.provide(McpSessionRegistryTestkit.layer),
+   Layer.provide(McpProviderSessions.layer),
+-  Layer.provide(SqlitePersistence.layerMemory),
++  Layer.provideMerge(SqlitePersistence.layerMemory),
+   Layer.provide(layerCheckpointStoreTest),
+   Layer.provide(layerServerConfig),
+   Layer.provideMerge(ServerSettings.layerTest()),
+@@ -4795,6 +4801,18 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
+     }),
+   );
+ 
++  /** What a server start does to queues an older server numbered from 1. */
++  const convertQueues = convertNumberedQueues.pipe(
++    Effect.provide(IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom))),
++  );
++  const queueOrder = (threadId: ThreadId) =>
++    Effect.gen(function* () {
++      const orchestrator = yield* Orchestrator.OrchestratorV2;
++      return queuedRunsInDeliveryOrder(yield* orchestrator.getThreadProjection(threadId)).map(
++        (run) => run.userMessageId.slice(`${threadId}:message:`.length),
++      );
++    });
++
+   // A thread fed by agent messages, with helpers to end its runs as a provider would.
+   const queueTestThread = (threadId: ThreadId) =>
+     Effect.gen(function* () {
+@@ -4941,6 +4959,855 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
        return { send, runFor, end, startedRunIds, releasedAfter, awaitHeld };
      });
  
@@ -1085,6 +1737,8 @@ index 5068165236c836114d6b0fc9a30e3f5948b5c5b4..407ae79dbdcf54d62c3383902ce7b5ca
 +          ],
 +        });
 +
++        yield* convertQueues;
++
 +        yield* orchestrator.dispatch({
 +          type: "message.dispatch",
 +          commandId: CommandId.make(`${threadId}:requeue-unread-steer`),
@@ -1215,6 +1869,7 @@ index 5068165236c836114d6b0fc9a30e3f5948b5c5b4..407ae79dbdcf54d62c3383902ce7b5ca
 +            },
 +          ],
 +        });
++        yield* convertQueues;
 +        yield* send("limit-resume", "agent", true);
 +        yield* end("limit-resume", "completed", "", { usageLimitContinuationOfRunId: limited.id });
 +        assert.equal(yield* Queue.take(startedRunIds), afterLimit.id);
@@ -1293,6 +1948,36 @@ index 5068165236c836114d6b0fc9a30e3f5948b5c5b4..407ae79dbdcf54d62c3383902ce7b5ca
 +                    queuePosition: null,
 +                    completedAt: now,
 +                  }),
++                  {
++                    id: EventId.make(`${threadId}:steer-item`),
++                    type: "turn-item.updated" as const,
++                    threadId,
++                    runId: cut.id,
++                    occurredAt: now,
++                    payload: {
++                      id: TurnItemId.make(`${threadId}:steer-item`),
++                      type: "user_message" as const,
++                      threadId,
++                      runId: cut.id,
++                      nodeId: cut.rootNodeId,
++                      providerThreadId: cut.providerThreadId,
++                      providerTurnId: null,
++                      nativeItemRef: null,
++                      parentItemId: null,
++                      ordinal: 1_000_002,
++                      title: null,
++                      createdBy: "user" as const,
++                      creationSource: "web" as const,
++                      messageId: steerMessageId,
++                      inputIntent: "promoted_queued_to_steer" as const,
++                      text: "Wait, change direction",
++                      attachments: [],
++                      status: "pending" as const,
++                      startedAt: null,
++                      completedAt: null,
++                      updatedAt: now,
++                    },
++                  },
 +                ]),
 +            updated({
 +              ...beforeRun,
@@ -1306,6 +1991,7 @@ index 5068165236c836114d6b0fc9a30e3f5948b5c5b4..407ae79dbdcf54d62c3383902ce7b5ca
 +            }),
 +          ],
 +        });
++        yield* convertQueues;
 +        yield* orchestrator.dispatch({
 +          type: "message.dispatch",
 +          commandId: CommandId.make(`${threadId}:requeue-steer`),
@@ -1358,49 +2044,172 @@ index 5068165236c836114d6b0fc9a30e3f5948b5c5b4..407ae79dbdcf54d62c3383902ce7b5ca
 +      }),
 +  );
 +
-+  it.effect("stores the places of a queue numbered from 1 once a message joins it", () =>
++  it.effect.each([
++    { change: "a message leaves", steerAfter: "first" },
++    { change: "a message joins", steerAfter: "out" },
++  ] as const)("keeps the order of a converted queue when $change", ({ change, steerAfter }) =>
 +    Effect.gen(function* () {
 +      const orchestrator = yield* Orchestrator.OrchestratorV2;
 +      const eventSink = yield* EventSink.EventSinkV2;
-+      const threadId = ThreadId.make("runtime-layer-numbered-queue");
++      const threadId = ThreadId.make(`runtime-layer-numbered-queue-${steerAfter}`);
 +      const { send, runFor } = yield* queueTestThread(threadId);
 +      const now = yield* DateTime.now;
-+      yield* send("live", "agent", true);
-+      for (const key of ["first", "second", "third"]) yield* send(key, "user", false);
-+      for (const [key, queuePosition] of [
-+        ["third", 1],
-+        ["first", 2],
-+        ["second", 3],
-+      ] as const) {
-+        const run = yield* runFor(key);
-+        yield* eventSink.write({
-+          events: [
-+            {
-+              id: EventId.make(`${run.id}:numbered`),
-+              type: "run.updated",
-+              threadId,
-+              runId: run.id,
-+              providerInstanceId: run.providerInstanceId,
-+              occurredAt: now,
-+              payload: { ...run, queuePosition, queueHeld: true },
-+            },
-+          ],
++      const patch = (key: string, patched: Partial<OrchestrationV2Run>) =>
++        Effect.gen(function* () {
++          const run = yield* runFor(key);
++          yield* eventSink.write({
++            commandId: CommandId.make(`command:runtime-reconcile:${run.id}`),
++            events: [
++              {
++                id: EventId.make(`${run.id}:numbered`),
++                type: "run.updated",
++                threadId,
++                runId: run.id,
++                providerInstanceId: run.providerInstanceId,
++                occurredAt: now,
++                payload: { ...run, ...patched },
++              },
++            ],
++          });
 +        });
++      yield* send("live", "agent", true);
++      const live = yield* runFor("live");
++      for (const key of ["out", "left", "first", "second", "moved", "steer"]) {
++        yield* send(key, "user", false);
 +      }
++      yield* patch("out", { status: "cancelled", completedAt: now, queuePosition: 2 });
++      yield* patch("left", { status: "cancelled", completedAt: now, queuePosition: null });
++      yield* patch("moved", { queueHeld: true, queuePosition: 1 });
++      yield* patch("first", {
++        queueHeld: true,
++        queuePosition: 3,
++        heldForRecoveryOfRunId: live.id,
++      });
++      yield* patch("second", { queueHeld: true, queuePosition: 4 });
++      yield* patch("steer", {
++        queueHeld: true,
++        queuePosition: steerQueuePosition((yield* runFor(steerAfter)).ordinal, 1_000_002),
++      });
++      yield* convertQueues;
++      const expected =
++        steerAfter === "first"
++          ? ["moved", "first", "steer", "second"]
++          : ["steer", "moved", "first", "second"];
++      assert.deepEqual(yield* queueOrder(threadId), expected);
 +
-+      yield* send("fourth", "user", false);
-+
-+      const queued = (yield* orchestrator.getThreadProjection(threadId)).runs
-+        .filter((run) => run.status === "queued")
-+        .toSorted((left, right) => left.queuePosition! - right.queuePosition!);
-+      assert.deepEqual(
-+        queued.map((run) => run.userMessageId),
-+        ["third", "first", "second", "fourth"].map((key) =>
-+          MessageId.make(`${threadId}:message:${key}`),
-+        ),
++      if (change === "a message leaves") {
++        yield* orchestrator.dispatch({
++          type: "queued-run.cancel",
++          commandId: CommandId.make(`${threadId}:cancel-first`),
++          threadId,
++          runId: (yield* runFor("first")).id,
++        });
++        assert.deepEqual(yield* queueOrder(threadId), ["moved", "steer", "second"]);
++        return;
++      }
++      yield* send("last", "user", false);
++      assert.deepEqual(yield* queueOrder(threadId), [...expected, "last"]);
++      const queued = (yield* orchestrator.getThreadProjection(threadId)).runs.filter(
++        (run) => run.status === "queued",
 +      );
-+      assert.isTrue(queued.every((run) => run.queuePosition! >= 1_000_000));
++      assert.isTrue(queued.every((run) => run.queuePosition! >= FIRST_QUEUE_POSITION));
 +      assert.isTrue(queued.every((run) => run.queueHeld !== true));
++      assert.isTrue(queued.every((run) => run.heldForRecoveryOfRunId === undefined));
++    }),
++  );
++
++  it.effect("lets no later message pass an unconfirmed steer because of a notification", () =>
++    Effect.gen(function* () {
++      const orchestrator = yield* Orchestrator.OrchestratorV2;
++      const eventSink = yield* EventSink.EventSinkV2;
++      const threadId = ThreadId.make("runtime-layer-numbered-lanes");
++      const { send, runFor, end, startedRunIds } = yield* queueTestThread(threadId);
++      const now = yield* DateTime.now;
++      yield* send("cut", "agent", true);
++      yield* send("notice", "agent", false);
++      yield* send("before", "user", false);
++      yield* send("after", "user", false);
++      const cut = yield* runFor("cut");
++      const notice = yield* runFor("notice");
++      const before = yield* runFor("before");
++      const updated = (run: OrchestrationV2Run, revision: string) => ({
++        id: EventId.make(`${run.id}:${revision}`),
++        type: "run.updated" as const,
++        threadId,
++        runId: run.id,
++        providerInstanceId: run.providerInstanceId,
++        occurredAt: now,
++        payload: run,
++      });
++      const message = (yield* orchestrator.getThreadProjection(threadId)).messages.find(
++        (entry) => entry.id === notice.userMessageId,
++      )!;
++      const steer = {
++        ...message,
++        id: MessageId.make(`${threadId}:message:steer`),
++        runId: cut.id,
++        nodeId: cut.rootNodeId,
++        createdBy: "user" as const,
++        creationSource: "web" as const,
++        text: "Wait, change direction",
++      };
++      const held = { queueHeld: true, heldForRecoveryOfRunId: cut.id };
++      yield* eventSink.write({
++        commandId: CommandId.make(`command:runtime-reconcile:${threadId}`),
++        events: [
++          updated({ ...cut, status: "cancelled", startedAt: now, completedAt: now }, "restart"),
++          updated({ ...notice, queueHeld: true, queuePosition: 3 }, "restart"),
++          updated({ ...before, ...held, queuePosition: 1 }, "restart"),
++          updated({ ...(yield* runFor("after")), ...held, queuePosition: 2 }, "restart"),
++          {
++            id: EventId.make(`${threadId}:notice`),
++            type: "message.updated",
++            threadId,
++            runId: notice.id,
++            occurredAt: now,
++            payload: {
++              ...message,
++              notification: {
++                source: { kind: "background_task" },
++                outcome: "updated",
++                summary: "Background activity",
++              },
++            },
++          },
++          {
++            id: EventId.make(`${threadId}:steer`),
++            type: "message.updated",
++            threadId,
++            runId: cut.id,
++            occurredAt: now,
++            payload: steer,
++          },
++        ],
++      });
++      yield* convertQueues;
++      yield* orchestrator.dispatch({
++        type: "message.dispatch",
++        commandId: CommandId.make(`${threadId}:requeue-steer`),
++        threadId,
++        messageId: steer.id,
++        steerFollowUpOfRunId: cut.id,
++        steerFollowUpAfterRunOrdinal: before.ordinal,
++        text: steer.text,
++        attachments: [],
++        modelSelection: cut.modelSelection,
++        dispatchMode: { type: "queue_after_active" },
++        createdBy: "user",
++        creationSource: "web",
++      });
++      yield* send("cont", "agent", true);
++      yield* eventSink.write({
++        events: [
++          updated({ ...(yield* runFor("notice")), heldWhileSnoozedOrSettled: true }, "resting"),
++        ],
++      });
++      yield* end("cont", "completed", "", { restartContinuationOfRunId: cut.id });
++      assert.equal(yield* Queue.take(startedRunIds), before.id);
++      assert.isTrue((yield* runFor("after")).queueHeld);
 +    }),
 +  );
 +
@@ -2536,81 +3345,6 @@ index d31fb10139be44f4abe338354ec4824538f7a08b..eb477c36fe61cad88939f89b940f8365
    "d506b798402041ab": "立即发送",
    "0a390286be34ef82": "正在保存",
    "aa48b4d278b7fae5": "正在输入框中编辑",
-diff --git a/packages/client-runtime/src/state/threadWorkflows.test.ts b/packages/client-runtime/src/state/threadWorkflows.test.ts
-index 1c31164dad76a4d6d65a9bca64b16da3edfdb36b..09e9c379758c8379fe34bd8909d1418479ea7019 100644
---- a/packages/client-runtime/src/state/threadWorkflows.test.ts
-+++ b/packages/client-runtime/src/state/threadWorkflows.test.ts
-@@ -325,6 +325,27 @@ describe("thread workflows", () => {
-     }
-   });
- 
-+  it("shows a steer that came back where the server delivers it among older queue numbers", () => {
-+    const queued = (id: string, ordinal: number, queuePosition: number) => ({
-+      id,
-+      status: "queued",
-+      userMessageId: `message-${id}`,
-+      ordinal,
-+      queuePosition,
-+    });
-+    const state = deriveThreadQueueWorkflowState({
-+      thread: { id: "thread", activeProviderThreadId: null },
-+      turnItems: [],
-+      runs: [queued("first", 2, 1), queued("second", 4, 2), queued("steer", 6, 7_000_002)],
-+      messages: [],
-+      providerThreads: [],
-+      providerTurns: [],
-+      providerSessions: [],
-+    } as never);
-+
-+    expect(state.queuedRuns.map(({ run }) => run.id)).toEqual(["first", "steer", "second"]);
-+  });
-+
-   it("hides automatic completion delivery from the visible queue", () => {
-     const state = deriveThreadQueueWorkflowState({
-       thread: { id: "thread", activeProviderThreadId: null },
-diff --git a/packages/client-runtime/src/state/threadWorkflows.ts b/packages/client-runtime/src/state/threadWorkflows.ts
-index 569b67fe16f13507983eb2825bf3e029277d3020..6c75ac975ab5196ebb02586cc7ccfacd8cdb92bc 100644
---- a/packages/client-runtime/src/state/threadWorkflows.ts
-+++ b/packages/client-runtime/src/state/threadWorkflows.ts
-@@ -4,11 +4,11 @@ import {
-   isCompactionCommandMessage,
-   type OrchestrationV2ProviderCapabilities,
- } from "@t3tools/contracts/orchestrationV2";
--import { copySorted } from "@t3tools/shared/Array";
- import { isSlashCommand } from "@t3tools/shared/composerTrigger";
- import { mSource, msg } from "gt-i18n";
- import type { M } from "gt-i18n";
- import { isSlashCommandText, modelSelectionsEqual } from "@t3tools/shared/model";
-+import { inQueueOrder } from "@t3tools/shared/queuePlaces";
- import { mergeQueuedMessages } from "@t3tools/shared/queuedMessageMerge";
- import { queuedMessageMergeReason } from "@t3tools/shared/queuedMessageMergeCopy";
- 
-@@ -274,18 +274,13 @@ export function deriveThreadQueueWorkflowState(
-       (turn) => turn.runAttemptId === activeRun.activeAttemptId && turn.status === "running",
-     );
-   const stopRequested = runStopRequested(projection, activeRun?.id) && !promoteSkipsCompaction;
--  const deliveryQueue = copySorted(
--    projection.runs.filter(
--      (run) =>
--        run.status === "queued" &&
--        !projection.messages.some(
--          (message) =>
--            message.id === run.userMessageId && message.delegatedCompletion !== undefined,
--        ),
--    ),
--    (left, right) =>
--      (left.queuePosition ?? left.ordinal) - (right.queuePosition ?? right.ordinal) ||
--      left.ordinal - right.ordinal,
-+  const deliveryQueue = inQueueOrder(
-+    projection.runs.filter((run) => run.status === "queued"),
-+  ).filter(
-+    (run) =>
-+      !projection.messages.some(
-+        (message) => message.id === run.userMessageId && message.delegatedCompletion !== undefined,
-+      ),
-   );
-   const userQueuedRunIds = new Set(getUserQueuedThreadRuns(projection).map((run) => run.id));
-   const queuedRuns = deliveryQueue
 diff --git a/packages/contracts/src/orchestrationV2.ts b/packages/contracts/src/orchestrationV2.ts
 index 3fe36a404a7896ab4810d0fc38529c02df4e29b4..17a37eccd3f97241af6ad9db146e11348e11a832 100644
 --- a/packages/contracts/src/orchestrationV2.ts
@@ -2623,65 +3357,3 @@ index 3fe36a404a7896ab4810d0fc38529c02df4e29b4..17a37eccd3f97241af6ad9db146e1134
    /** The sender asked for a separate turn; it holds back later auto sends only once it has waited a while. */
    explicitQueue: Schema.optional(Schema.Literal(true)),
    steerWhenReadyRunId: Schema.optional(RunId),
-diff --git a/packages/shared/package.json b/packages/shared/package.json
-index 7aacd857d6c913641997fbf1c22c022d8709f445..e682a65f217134608e8fb632b905091d14732646 100644
---- a/packages/shared/package.json
-+++ b/packages/shared/package.json
-@@ -11,6 +11,7 @@
-     "./png": "./src/png.ts",
-     "./pullRequestAnchor": "./src/pullRequestAnchor.ts",
-     "./pullRequestArtifact": "./src/pullRequestArtifact.ts",
-+    "./queuePlaces": "./src/queuePlaces.ts",
-     "./queuedMessageMerge": "./src/queuedMessageMerge.ts",
-     "./queuedMessageMergeCopy": "./src/queuedMessageMergeCopy.ts",
-     "./changedFileKind": "./src/changedFileKind.ts",
-diff --git a/packages/shared/src/queuePlaces.ts b/packages/shared/src/queuePlaces.ts
-new file mode 100644
-index 0000000000000000000000000000000000000000..9035628fee03c068fffecfb24f295ce168a64131
---- /dev/null
-+++ b/packages/shared/src/queuePlaces.ts
-@@ -0,0 +1,44 @@
-+import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
-+
-+import { copySorted } from "./Array.ts";
-+
-+type QueuedRun = Pick<OrchestrationV2Run, "id" | "ordinal" | "queuePosition">;
-+
-+/** The stretch of queue positions that belongs to one run ordinal. */
-+export const QUEUE_GAP = 2_000_000;
-+
-+/** The front of the queue, above every position a server that numbered the queue from 1 stored. */
-+export const FIRST_QUEUE_POSITION = QUEUE_GAP / 2;
-+
-+const storedPosition = (run: QueuedRun): number => run.queuePosition ?? run.ordinal;
-+
-+/**
-+ * Each run's place on the scale of `QUEUE_GAP`. Positions stored as 1, 2, 3 say only who goes first
-+ * among themselves, so such a run stands where the earliest sent run at or behind it was sent: a
-+ * steer sent later goes behind it, one sent earlier goes ahead, and the owner's own order stays.
-+ */
-+export function queuePlaces<R extends QueuedRun>(
-+  runs: ReadonlyArray<R>,
-+): ReadonlyMap<R["id"], number> {
-+  const places = new Map(runs.map((run) => [run.id, storedPosition(run)]));
-+  const numbered = copySorted(
-+    runs.filter((run) => storedPosition(run) < FIRST_QUEUE_POSITION),
-+    (left, right) => storedPosition(right) - storedPosition(left) || right.ordinal - left.ordinal,
-+  );
-+  let earliestOrdinal = Infinity;
-+  let place = Infinity;
-+  for (const run of numbered) {
-+    earliestOrdinal = Math.min(earliestOrdinal, run.ordinal);
-+    place = Math.min(place - 1, earliestOrdinal * QUEUE_GAP);
-+    places.set(run.id, place);
-+  }
-+  return places;
-+}
-+
-+export function inQueueOrder<R extends QueuedRun>(runs: ReadonlyArray<R>): Array<R> {
-+  const places = queuePlaces(runs);
-+  return copySorted(
-+    runs,
-+    (left, right) => places.get(left.id)! - places.get(right.id)! || left.ordinal - right.ordinal,
-+  );
-+}
