@@ -1,0 +1,1728 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Mateusz Choma <chomamateusz@gmail.com>
+Date: Mon, 28 Dec 2026 21:08:29 +0100
+Subject: =?UTF-8?q?=E2=96=B6=EF=B8=8F=20Run=20chat=20commands=20on=20this?=
+ =?UTF-8?q?=20device=20or=20on=20the=20thread's=20machine?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A shell code block in chat had one play button, which always ran the command on
+the thread's machine. When the thread runs on another machine and both machines
+can take a terminal, the block now has two labelled buttons in the colours of the
+terminal machine badges, each with a tooltip that says where the command runs.
+
+- Local: opens a new terminal on this device in the thread's drawer, focuses it
+  and writes the command once the terminal is open. A failed open or write shows
+  the thread error and runs nothing anywhere. Closing the tab, or archiving or
+  deleting the thread, before the terminal is open cancels the command, which can
+  then run again at once.
+- Local folder: the thread's folder, or the server's own once the thread's is
+  known to be missing. Each command asks the device again, so a folder that an
+  earlier command created is found. A lookup that fails, takes over 5 seconds or loses the
+  device shows an error and runs nothing. Terminals opened by hand keep their
+  fallback.
+- Thread: what the single button did.
+- Every write is bound to the terminal the command opened. Project scripts and
+  thread commands used to follow the open thread, so switching threads while the
+  terminal was opening could send the command to another thread's machine.
+- A double click runs a command once, on all three buttons.
+- One button, as before: the thread runs on this device, there is no this-device
+  environment, or either machine is disconnected or refuses terminals. The laptop
+  button in the drawer and the new buttons share one check for this device.
+- Side chats: both buttons run in the parent thread's drawer and restore a
+  maximized panel first. A workflow step's chat keeps its single button.
+- Narrow columns: under 16rem a laptop and a server icon replace the labels.
+
+Files:
+- apps/web: components/chat/{MarkdownCodeBlock,TimelineAssistantRows,
+  timelineRowContext,MessagesTimeline,useChatTerminalActions}, ChatMarkdown,
+  ChatView, PersistentThreadTerminals, terminal/{commandFolder,
+  deviceCommandRunner,remoteTerminalClose,remoteTerminalCloser,
+  useThreadTerminalActions}, hooks/useFileMetadata, lib/sideChatPane,
+  state/thisDeviceTerminal, test/fakeEnvironment,
+  src/i18n/translations/*.json (translated).
+- docs/user: terminal.md.
+
+Tests:
+- terminal/commandFolder.test.ts: found, missing, failed, unanswered and
+  disconnected folder lookups.
+- terminal/deviceCommandRunner.test.ts: one start per pending command, write only
+  after the open and only on the device, nothing written after an unknown folder,
+  a failed open, a closed tab or a closed thread.
+- terminal/remoteTerminalClose.test.ts: closing a thread's terminals stops what it
+  was still starting.
+- ChatView browser tests: a command stays with its thread when another opens before
+  its terminal starts, and a Local command starts in a folder the one before it
+  created.
+- ChatMarkdown browser test: two run targets, each calling its own handler once per
+  double click, inside a 180 px column.
+---
+ .../components/ChatMarkdown.browser.test.tsx  |  44 ++++++
+ apps/web/src/components/ChatMarkdown.tsx      |   6 +
+ .../src/components/ChatView.browser.test.tsx  | 100 +++++++++++++
+ apps/web/src/components/ChatView.tsx          |  14 +-
+ .../components/PersistentThreadTerminals.tsx  |  19 +--
+ .../src/components/chat/MarkdownCodeBlock.tsx |  72 ++++++++-
+ .../src/components/chat/MessagesTimeline.tsx  |   3 +
+ .../components/chat/TimelineAssistantRows.tsx |   2 +
+ .../src/components/chat/timelineRowContext.ts |   1 +
+ .../components/chat/useChatTerminalActions.ts |  59 ++++++--
+ .../components/terminal/commandFolder.test.ts |  82 +++++++++++
+ .../src/components/terminal/commandFolder.ts  |  52 +++++++
+ .../terminal/deviceCommandRunner.test.ts      | 139 ++++++++++++++++++
+ .../terminal/deviceCommandRunner.ts           |  77 ++++++++++
+ .../terminal/remoteTerminalClose.test.ts      |  36 +++--
+ .../terminal/remoteTerminalClose.ts           |  38 ++---
+ .../terminal/remoteTerminalCloser.ts          |  24 ++-
+ .../terminal/useThreadTerminalActions.ts      |  81 ++++++++--
+ apps/web/src/hooks/useFileMetadata.ts         |  50 ++++---
+ apps/web/src/i18n/translations/de.json        |   3 +
+ apps/web/src/i18n/translations/en.json        |   3 +
+ apps/web/src/i18n/translations/es.json        |   3 +
+ apps/web/src/i18n/translations/fr.json        |   3 +
+ apps/web/src/i18n/translations/ja.json        |   3 +
+ apps/web/src/i18n/translations/ko.json        |   3 +
+ apps/web/src/i18n/translations/pl.json        |   3 +
+ apps/web/src/i18n/translations/pt-BR.json     |   3 +
+ apps/web/src/i18n/translations/ru.json        |   3 +
+ apps/web/src/i18n/translations/sv.json        |   3 +
+ apps/web/src/i18n/translations/zh.json        |   3 +
+ apps/web/src/lib/sideChatPane.ts              |   1 +
+ apps/web/src/state/thisDeviceTerminal.ts      |  44 ++++++
+ apps/web/test/fakeEnvironment.ts              |   4 +-
+ docs/user/terminal.md                         |   3 +-
+ 34 files changed, 886 insertions(+), 98 deletions(-)
+ create mode 100644 apps/web/src/components/terminal/commandFolder.test.ts
+ create mode 100644 apps/web/src/components/terminal/commandFolder.ts
+ create mode 100644 apps/web/src/components/terminal/deviceCommandRunner.test.ts
+ create mode 100644 apps/web/src/components/terminal/deviceCommandRunner.ts
+ create mode 100644 apps/web/src/state/thisDeviceTerminal.ts
+
+diff --git a/apps/web/src/components/ChatMarkdown.browser.test.tsx b/apps/web/src/components/ChatMarkdown.browser.test.tsx
+index 270de7c85f0524b3c71021f1b69ff9adcf3a3361..3d1ea38a8c4d12a0fb6111f967751e67f92fd5d3 100644
+--- a/apps/web/src/components/ChatMarkdown.browser.test.tsx
++++ b/apps/web/src/components/ChatMarkdown.browser.test.tsx
+@@ -856,6 +856,50 @@ describe("ChatMarkdown streaming", () => {
+     }
+   });
+ 
++  it("offers this device and the thread's machine as separate run targets", async () => {
++    setup();
++    const onRunShellCommand = vi.fn();
++    const onRunShellCommandOnThisDevice = vi.fn();
++    const message = (text: string) => (
++      <ChatMarkdown
++        cwd="/tmp/project"
++        text={text}
++        onRunShellCommand={onRunShellCommand}
++        onRunShellCommandOnThisDevice={onRunShellCommandOnThisDevice}
++      />
++    );
++    const container = document.createElement("div");
++    container.style.width = "180px";
++    await using screen = await render(message("```bash\necho hello\n```"), { container });
++    expect(buttonsLabelled(container, "Run in terminal")).toHaveLength(0);
++
++    await userEvent.click(screen.getByRole("button", { name: "Run in terminal on this device" }));
++    expect(onRunShellCommandOnThisDevice).toHaveBeenCalledExactlyOnceWith("echo hello");
++    expect(onRunShellCommand).not.toHaveBeenCalled();
++    await userEvent.click(
++      screen.getByRole("button", { name: "Run in terminal on this thread's machine" }),
++    );
++    expect(onRunShellCommand).toHaveBeenCalledExactlyOnceWith("echo hello");
++    expect(onRunShellCommandOnThisDevice).toHaveBeenCalledOnce();
++
++    const header = container.querySelector<HTMLElement>(".chat-markdown-codeblock-header")!;
++    expect(header.scrollWidth).toBeLessThanOrEqual(header.clientWidth);
++
++    for (const [name, run] of [
++      ["Run in terminal on this device", onRunShellCommandOnThisDevice],
++      ["Run in terminal on this thread's machine", onRunShellCommand],
++    ] as const) {
++      run.mockClear();
++      await userEvent.dblClick(screen.getByRole("button", { name }));
++      expect(run).toHaveBeenCalledOnce();
++      await userEvent.keyboard("{Enter}");
++      expect(run).toHaveBeenCalledTimes(2);
++    }
++
++    await screen.rerender(message("```bash\necho one\necho two\n```"));
++    expect(buttonsLabelled(container, "Run in terminal on this device")).toHaveLength(0);
++  });
++
+   it("edits the current task text and marker after reusing a renderer", async () => {
+     setup();
+     let editedText: string | undefined;
+diff --git a/apps/web/src/components/ChatMarkdown.tsx b/apps/web/src/components/ChatMarkdown.tsx
+index 951ab4107e54b822db320fda8b799acffc2db0a5..a83ad63f4b0e40ae588437e6492d571d3fd3f4c4 100644
+--- a/apps/web/src/components/ChatMarkdown.tsx
++++ b/apps/web/src/components/ChatMarkdown.tsx
+@@ -310,6 +310,8 @@ interface ChatMarkdownProps {
+   parseRawHtml?: boolean;
+   onUseArtifactTemplate?: ((template: CodexArtifactTemplate) => void) | undefined;
+   onRunShellCommand?: ((command: string) => void) | undefined;
++  /** Offers this device beside the thread's machine, which `onRunShellCommand` runs on. */
++  onRunShellCommandOnThisDevice?: ((command: string) => void) | undefined;
+   imageBaseDir?: string | undefined;
+   /** Sizes the server read for this message's local images; placeholders take them before loading. */
+   mediaSizes?: OrchestrationV2MessageMediaSizes | undefined;
+@@ -770,6 +772,7 @@ function useChatMarkdownState(
+     skills = EMPTY_MARKDOWN_SKILLS,
+     onUseArtifactTemplate,
+     onRunShellCommand,
++    onRunShellCommandOnThisDevice,
+     imageBaseDir,
+     mediaSizes,
+     workspaceMutationId,
+@@ -1396,6 +1399,7 @@ function useChatMarkdownState(
+     onTaskListChange,
+     onUseArtifactTemplate,
+     onRunShellCommand,
++    onRunShellCommandOnThisDevice,
+     openChangeRequestLink,
+     startDeferredLinkOpen,
+     openIssueLink,
+@@ -2291,6 +2295,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
+       expandMedia,
+       isStreaming,
+       onRunShellCommand,
++      onRunShellCommandOnThisDevice,
+       previewMarkdownFences,
+     } = use(ChatMarkdownRendererContext);
+     const text = use(ChatMarkdownTextContext);
+@@ -2363,6 +2368,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
+             ? onRunShellCommand
+             : undefined
+         }
++        onRunShellCommandOnThisDevice={onRunShellCommandOnThisDevice}
+         isStreaming={isStreaming}
+       >
+         {highlightedCode}
+diff --git a/apps/web/src/components/ChatView.browser.test.tsx b/apps/web/src/components/ChatView.browser.test.tsx
+index 12f9faf2a1c69819a7591c6a15d5ea9a7cf87581..5660c72613e74c9c05aea140608bd59cb1faa1ae 100644
+--- a/apps/web/src/components/ChatView.browser.test.tsx
++++ b/apps/web/src/components/ChatView.browser.test.tsx
+@@ -29,6 +29,8 @@ import {
+ import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+ import { WS_METHODS } from "@t3tools/contracts/rpc";
+ import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
++import type { FilesystemGetMetadataInput } from "@t3tools/contracts/filesystem";
++import type { TerminalOpenInput, TerminalWriteInput } from "@t3tools/contracts/terminal";
+ import {
+   COMPOSER_CONTEXT_CLIPBOARD_MIME,
+   decodeComposerContextFragment,
+@@ -1430,6 +1432,104 @@ it("recovers a saved voice recording from IndexedDB when reloaded mid-upload", a
+ });
+ 
+ // regression: #57058 clicking the open thread's sidebar row again left focus on the row
++it("a chat command stays with its thread when another opens before its terminal starts", async () => {
++  await page.viewport(1400, 900);
++  const alpha = threadWithHistory("command-alpha", 1);
++  const beta = threadWithHistory("command-beta", 1);
++  const [question, answer] = alpha.items;
++  if (answer?.type !== "assistant_message") throw new Error("Expected an answer");
++  using _environment = installFakeEnvironment([
++    { ...alpha, items: [question!, { ...answer, text: "```bash\necho alpha\n```" }] },
++    beta,
++  ]);
++  const opened = Promise.withResolvers<void>();
++  const open = vi.fn((_input: TerminalOpenInput) => Effect.promise(() => opened.promise));
++  const write = vi.fn((_input: TerminalWriteInput) => Effect.void);
++  using _open = answerRpc(WS_METHODS.terminalOpen, open);
++  using _write = answerRpc(WS_METHODS.terminalWrite, write);
++  await using app = await openApp(`/${ENVIRONMENT_ID}/${alpha.id}`);
++  await userEvent.click(page.getByRole("button", { name: "Run in terminal" }));
++  await vi.waitFor(() => expect(open).toHaveBeenCalled());
++  const { terminalId } = open.mock.calls[0]![0];
++
++  await app.router.navigate({
++    to: "/$environmentId/$threadId",
++    params: { environmentId: ENVIRONMENT_ID, threadId: beta.id },
++  });
++  await expect.element(page.getByText("command-beta: question 0")).toBeVisible();
++  opened.resolve();
++  await vi.waitFor(() => expect(write).toHaveBeenCalledOnce());
++  expect(write.mock.calls[0]![0]).toMatchObject({
++    threadId: alpha.id,
++    terminalId,
++    data: "echo alpha\r",
++  });
++});
++
++it("a Local command starts in the thread's folder once an earlier one created it", async () => {
++  await page.viewport(1400, 900);
++  const other = EnvironmentId.make("environment-render-other");
++  const folder = "/src/branch:42";
++  const thread = threadWithHistory("local-folder", 1);
++  const [question, answer] = thread.items;
++  if (answer?.type !== "assistant_message") throw new Error("Expected an answer");
++  using _environment = installFakeEnvironment([
++    {
++      ...thread,
++      worktreePath: folder,
++      items: [question!, { ...answer, text: "```bash\nnpm install\n```" }],
++    },
++  ]);
++  const existing = new Set<string>();
++  using _metadata = answerRpc(
++    WS_METHODS.filesystemGetMetadata,
++    ({ paths }: FilesystemGetMetadataInput) =>
++      Effect.sync(() => ({
++        entries: paths.map((path) => (existing.has(path) ? { kind: "directory" } : null)),
++      })),
++  );
++  const open = vi.fn((_input: TerminalOpenInput, _environmentId: EnvironmentId) => Effect.void);
++  const write = vi.fn((_input: TerminalWriteInput) => Effect.void);
++  using _open = answerRpc(WS_METHODS.terminalOpen, open);
++  using _write = answerRpc(WS_METHODS.terminalWrite, write);
++  await using cleanup = new AsyncDisposableStack();
++  cleanup.defer(async () => {
++    await runAtomCommand(appAtomRegistry, environmentCatalog.remove, other);
++  });
++  await using app = await openApp("/");
++  const connectionId = "bearer:other";
++  await runAtomCommand(
++    appAtomRegistry,
++    environmentCatalog.register,
++    new BearerConnectionRegistration({
++      target: new BearerConnectionTarget({ environmentId: other, label: "Other", connectionId }),
++      profile: new BearerConnectionProfile({
++        connectionId,
++        environmentId: other,
++        label: "Other",
++        httpBaseUrl: window.location.origin,
++        wsBaseUrl: window.location.origin.replace(/^http/, "ws"),
++      }),
++      credential: new BearerConnectionCredential({ token: "token" }),
++    }),
++  );
++  await app.router.navigate({
++    to: "/$environmentId/$threadId",
++    params: { environmentId: other, threadId: thread.id },
++  });
++  const local = page.getByRole("button", { name: "Run in terminal on this device" });
++
++  await userEvent.click(local);
++  await vi.waitFor(() => expect(write).toHaveBeenCalledTimes(1));
++  existing.add(folder);
++  await userEvent.click(local);
++  await vi.waitFor(() => expect(write).toHaveBeenCalledTimes(2));
++  expect(open.mock.calls.map(([input, environmentId]) => [environmentId, input.cwd])).toEqual([
++    [ENVIRONMENT_ID, "/workspace/render"],
++    [ENVIRONMENT_ID, folder],
++  ]);
++});
++
+ it("clicking the open thread's sidebar row again keeps the composer ready to type", async () => {
+   await page.viewport(1400, 900);
+   const alpha = threadWithHistory("refocus-alpha", 1);
+diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
+index 827749a5106a9ce21a36af663f88f970db6007fd..23ab4a396973f0cd238de7ccfd60d06d6730e7b3 100644
+--- a/apps/web/src/components/ChatView.tsx
++++ b/apps/web/src/components/ChatView.tsx
+@@ -2339,6 +2339,7 @@ export default function ChatView(props: ChatViewProps) {
+     lastInvokedScriptByProjectId,
+     runProjectScriptStable,
+     runShellCommandStable,
++    runShellCommandOnThisDeviceStable,
+     setTerminalOpenStable,
+     splitPanelTerminalStable,
+     splitPanelTerminalVerticalStable,
+@@ -3567,6 +3568,10 @@ export default function ChatView(props: ChatViewProps) {
+     if (activeThreadRef) useRightPanelStore.getState().setMaximized(activeThreadRef, false);
+     runShellCommandStable(command);
+   });
++  const runSideChatShellCommandOnThisDeviceStable = useStableCallback((command: string) => {
++    if (activeThreadRef) useRightPanelStore.getState().setMaximized(activeThreadRef, false);
++    runShellCommandOnThisDeviceStable?.(command);
++  });
+   // Main-thread surfaces show this reason; `/side` sent anyway gets it as a toast.
+   const sideChatDisabledReason =
+     activeThread?.lineage.sideChat === true
+@@ -4116,6 +4121,8 @@ export default function ChatView(props: ChatViewProps) {
+     hostRef: scopeThreadRef(environmentId, threadId),
+     openToolDiff: onOpenToolDiffStable,
+     runShellCommand: runSideChatShellCommandStable,
++    runShellCommandOnThisDevice:
++      runShellCommandOnThisDeviceStable && runSideChatShellCommandOnThisDeviceStable,
+   };
+ 
+   if (!activeThread) {
+@@ -4393,7 +4400,12 @@ export default function ChatView(props: ChatViewProps) {
+                     : {})}
+                   onReplyToResponse={replyToResponseStable}
+                   {...(activeProject && !runsOutsideHostCheckout
+-                    ? { onRunShellCommand: parentPanel?.runShellCommand ?? runShellCommandStable }
++                    ? {
++                        onRunShellCommand: parentPanel?.runShellCommand ?? runShellCommandStable,
++                        onRunShellCommandOnThisDevice: parentPanel
++                          ? parentPanel.runShellCommandOnThisDevice
++                          : runShellCommandOnThisDeviceStable,
++                      }
+                     : {})}
+                   isWorking={isWorking}
+                   runlessWorkActive={runlessWorkStartedAt !== null}
+diff --git a/apps/web/src/components/PersistentThreadTerminals.tsx b/apps/web/src/components/PersistentThreadTerminals.tsx
+index 064570173da7084e7fba5945f374ba5c889dc772..959a9683c5209199a9e72f31b5c490569cfc9947 100644
+--- a/apps/web/src/components/PersistentThreadTerminals.tsx
++++ b/apps/web/src/components/PersistentThreadTerminals.tsx
+@@ -21,6 +21,7 @@ import {
+ import { useProject, useThreadWorkspace } from "../state/entities";
+ import { useEnvironmentScope } from "../state/session";
+ import { useThisDeviceEnvironmentId } from "../state/clientHostEnvironment";
++import { useThisDeviceTerminalEnvironmentId } from "../state/thisDeviceTerminal";
+ import { useEnvironments } from "../state/environments";
+ import { useKnownTerminalSessions, useTerminalDrawerSessions } from "../state/terminalSessions";
+ import {
+@@ -136,19 +137,9 @@ export const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerm
+   );
+   const { environments } = useEnvironments();
+   const thisDeviceEnvironmentId = useThisDeviceEnvironmentId();
+-  const canOperateThisDevice = useEnvironmentScope(
+-    thisDeviceEnvironmentId,
+-    AuthTerminalOperateScope,
++  const thisDeviceTerminalEnvironmentId = useThisDeviceTerminalEnvironmentId(
++    threadRef.environmentId,
+   );
+-  const thisDeviceEnvironment = environments.find(
+-    (environment) => environment.environmentId === thisDeviceEnvironmentId,
+-  );
+-  const canOpenOnThisDevice =
+-    thisDeviceEnvironmentId !== null &&
+-    thisDeviceEnvironmentId !== threadRef.environmentId &&
+-    thisDeviceEnvironment?.connection.phase === "connected" &&
+-    thisDeviceEnvironment.serverConfig !== null &&
+-    canOperateThisDevice;
+   const remoteTerminalsById = new Map<string, RemoteTerminalPresentation>();
+   for (const [terminalId, remote] of Object.entries(remoteTerminals)) {
+     remoteTerminalsById.set(terminalId, { environmentId: remote.environmentId });
+@@ -348,7 +339,9 @@ export const PersistentThreadTerminalDrawer = memo(function PersistentThreadTerm
+             remoteTerminalsById={remoteTerminalsById}
+             machineBadgesById={machineBadgesById}
+             onNewTerminalOnThisDevice={
+-              canOpenOnThisDevice ? () => createRemoteTerminal(thisDeviceEnvironmentId) : undefined
++              thisDeviceTerminalEnvironmentId !== null
++                ? () => createRemoteTerminal(thisDeviceTerminalEnvironmentId)
++                : undefined
+             }
+             newTerminalMachineMenu={
+               hasOtherEnvironment ? (
+diff --git a/apps/web/src/components/chat/MarkdownCodeBlock.tsx b/apps/web/src/components/chat/MarkdownCodeBlock.tsx
+index 1e65dd925d27ea4cb95c465fab82b2ec0bbc90f5..4ab20901f4da9c47938c3423924a6519122fa147 100644
+--- a/apps/web/src/components/chat/MarkdownCodeBlock.tsx
++++ b/apps/web/src/components/chat/MarkdownCodeBlock.tsx
+@@ -1,5 +1,13 @@
+ import { useGT } from "gt-react";
+-import { PlayIcon, WrapTextIcon, CheckIcon, CopyIcon } from "lucide-react";
++import {
++  CheckIcon,
++  CopyIcon,
++  LaptopIcon,
++  type LucideIcon,
++  PlayIcon,
++  ServerIcon,
++  WrapTextIcon,
++} from "lucide-react";
+ import { toHtml } from "hast-util-to-html";
+ import React, { use, useEffect, useState, type ReactNode } from "react";
+ 
+@@ -17,6 +25,7 @@ import {
+   hasSpecificPierreIconForFileName,
+   syntheticFileNameForLanguageId,
+ } from "../../pierre-icons";
++import { Badge } from "../ui/badge";
+ import { Button } from "../ui/button";
+ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+ import { HighlightedCodeLines } from "./HighlightedCodeLines";
+@@ -132,12 +141,49 @@ function MarkdownCodeBlockTitleContent({
+   );
+ }
+ 
++/** The later clicks of a double click run nothing. A keyboard activation has detail 0. */
++const onFirstClick = (run: () => void) => (event: React.MouseEvent) => {
++  if (event.detail <= 1) run();
++};
++
++function RunOnMachineButton({
++  variant,
++  narrowIcon: NarrowIcon,
++  label,
++  tooltip,
++  onClick,
++}: {
++  variant: "info" | "success";
++  narrowIcon: LucideIcon;
++  label: string;
++  tooltip: string;
++  onClick: () => void;
++}) {
++  return (
++    <SharedTooltipTrigger
++      label={tooltip}
++      render={
++        <Badge
++          variant={variant}
++          size="control"
++          render={<button type="button" onClick={onFirstClick(onClick)} aria-label={tooltip} />}
++        />
++      }
++    >
++      <PlayIcon className="@max-3xs/codeblock-header:hidden" />
++      <NarrowIcon className="hidden @max-3xs/codeblock-header:block" />
++      <span className="@max-3xs/codeblock-header:hidden">{label}</span>
++    </SharedTooltipTrigger>
++  );
++}
++
+ export function MarkdownCodeBlock({
+   code,
+   language,
+   fenceTitle,
+   theme,
+   onRunShellCommand,
++  onRunShellCommandOnThisDevice,
+   isStreaming,
+   viewToggle,
+   canWrap = true,
+@@ -149,6 +195,7 @@ export function MarkdownCodeBlock({
+   fenceTitle: string | null;
+   theme: "light" | "dark";
+   onRunShellCommand?: ((command: string) => void) | undefined;
++  onRunShellCommandOnThisDevice?: ((command: string) => void) | undefined;
+   isStreaming: boolean;
+   viewToggle?: ReactNode;
+   canWrap?: boolean;
+@@ -225,7 +272,7 @@ export function MarkdownCodeBlock({
+       headerProps={{
+         ...THREAD_FIND_IGNORE_PROPS,
+         className: canWrap
+-          ? "sticky top-0 z-10 bg-code in-[.messages-timeline-scroll.topbar-scroll-fade]:top-(--workspace-titlebar-scroll-fade-height)"
++          ? "@container/codeblock-header sticky top-0 z-10 bg-code in-[.messages-timeline-scroll.topbar-scroll-fade]:top-(--workspace-titlebar-scroll-fade-height)"
+           : undefined,
+       }}
+       actions={
+@@ -251,7 +298,24 @@ export function MarkdownCodeBlock({
+               <WrapTextIcon className="size-3" />
+             </SharedTooltipTrigger>
+           ) : null}
+-          {canRun ? (
++          {canRun && onRunShellCommandOnThisDevice ? (
++            <span className="mx-0.5 flex items-center gap-1">
++              <RunOnMachineButton
++                variant="info"
++                narrowIcon={LaptopIcon}
++                label={gt({ context: "terminal machine badge" })`Local`}
++                tooltip={gt`Run in terminal on this device`}
++                onClick={() => onRunShellCommandOnThisDevice(command)}
++              />
++              <RunOnMachineButton
++                variant="success"
++                narrowIcon={ServerIcon}
++                label={gt({ context: "terminal machine badge" })`Thread`}
++                tooltip={gt`Run in terminal on this thread's machine`}
++                onClick={() => onRunShellCommand(command)}
++              />
++            </span>
++          ) : canRun ? (
+             <SharedTooltipTrigger
+               label={gt`Run in terminal`}
+               render={
+@@ -259,7 +323,7 @@ export function MarkdownCodeBlock({
+                   type="button"
+                   variant="ghost-muted"
+                   size="icon-xs"
+-                  onClick={() => onRunShellCommand(command)}
++                  onClick={onFirstClick(() => onRunShellCommand(command))}
+                   aria-label={gt`Run in terminal`}
+                 />
+               }
+diff --git a/apps/web/src/components/chat/MessagesTimeline.tsx b/apps/web/src/components/chat/MessagesTimeline.tsx
+index db806dc3352b4a300a1ed945b30d864a4bf42f25..ae3c556d4380d38d2e687f8a0c70d6f2f73d2357 100644
+--- a/apps/web/src/components/chat/MessagesTimeline.tsx
++++ b/apps/web/src/components/chat/MessagesTimeline.tsx
+@@ -361,6 +361,7 @@ interface MessagesTimelineProps {
+   onUseArtifactTemplate?: (template: CodexArtifactTemplate) => void;
+   onSendAppMessage?: (text: string) => Promise<void>;
+   onRunShellCommand?: (command: string) => void;
++  onRunShellCommandOnThisDevice?: ((command: string) => void) | undefined;
+   isRevertingCheckpoint: boolean;
+   onImageExpand: (preview: ExpandedImagePreview) => void;
+   onFileOpen?: (attachment: ChatFileAttachment) => void;
+@@ -484,6 +485,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
+   onUseArtifactTemplate = NOOP_USE_ARTIFACT_TEMPLATE,
+   onSendAppMessage,
+   onRunShellCommand,
++  onRunShellCommandOnThisDevice,
+   isRevertingCheckpoint,
+   onImageExpand,
+   onFileOpen = NOOP_OPEN_ATTACHMENT,
+@@ -1552,6 +1554,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
+     activeThreadEnvironmentId,
+     onRevertToTurnCount,
+     onRunShellCommand,
++    onRunShellCommandOnThisDevice,
+     findActive,
+     onImageExpand,
+     onFileOpen,
+diff --git a/apps/web/src/components/chat/TimelineAssistantRows.tsx b/apps/web/src/components/chat/TimelineAssistantRows.tsx
+index 87205d86e5dae3545e66e03966276a72318a0e18..e40b00a84457cb8db7152b679551c91315aaa1f5 100644
+--- a/apps/web/src/components/chat/TimelineAssistantRows.tsx
++++ b/apps/web/src/components/chat/TimelineAssistantRows.tsx
+@@ -112,6 +112,7 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
+               headingLevelOffset={MESSAGE_HEADING_LEVEL}
+               onUseArtifactTemplate={ctx.onUseArtifactTemplate}
+               onRunShellCommand={ctx.onRunShellCommand}
++              onRunShellCommandOnThisDevice={ctx.onRunShellCommandOnThisDevice}
+               onImageExpand={ctx.onImageExpand}
+               mediaSizes={row.message.mediaSizes}
+             />
+@@ -187,6 +188,7 @@ export function SentMessageTimelineRow({
+           headingLevelOffset={MESSAGE_HEADING_LEVEL}
+           onUseArtifactTemplate={ctx.onUseArtifactTemplate}
+           onRunShellCommand={ctx.onRunShellCommand}
++          onRunShellCommandOnThisDevice={ctx.onRunShellCommandOnThisDevice}
+           onImageExpand={ctx.onImageExpand}
+         />
+       </AssistantCitationSource>
+diff --git a/apps/web/src/components/chat/timelineRowContext.ts b/apps/web/src/components/chat/timelineRowContext.ts
+index ce6ec3602c3c029c084964dc784891aacef1d7d5..75287cf488a7113962badee12411d3bd3370f9f4 100644
+--- a/apps/web/src/components/chat/timelineRowContext.ts
++++ b/apps/web/src/components/chat/timelineRowContext.ts
+@@ -78,6 +78,7 @@ export interface TimelineRowSharedState {
+   onSendAppMessage: ((text: string) => Promise<void>) | undefined;
+   onAppFullscreenChange: (rowId: string, fullscreen: boolean) => void;
+   onRunShellCommand: ((command: string) => void) | undefined;
++  onRunShellCommandOnThisDevice: ((command: string) => void) | undefined;
+   findActive: boolean;
+   onImageExpand: (preview: ExpandedImagePreview) => void;
+   displayThreadKey?: string;
+diff --git a/apps/web/src/components/chat/useChatTerminalActions.ts b/apps/web/src/components/chat/useChatTerminalActions.ts
+index c6cf277781d123321a6381d2554a4cde9b25c7ab..8b60481f00e70763aeaa8b96db023f3d12b2aae5 100644
+--- a/apps/web/src/components/chat/useChatTerminalActions.ts
++++ b/apps/web/src/components/chat/useChatTerminalActions.ts
+@@ -52,6 +52,9 @@ import {
+ import { useLocalStorage } from "~/hooks/useLocalStorage";
+ import { previewEnvironment } from "../../state/preview";
+ import { readThisDeviceEnvironmentId } from "../../state/clientHostEnvironment";
++import { useLocalRunEnvironmentId } from "../../state/thisDeviceTerminal";
++import { runDeviceCommand } from "../terminal/deviceCommandRunner";
++import { runUntilThreadTerminalsClose } from "../terminal/remoteTerminalClose";
+ import { resolveTerminalMachineToggle } from "../terminal/terminalMachine";
+ import { readEnvironmentScope } from "../../state/session";
+ import { useAtomCommand } from "../../state/use-atom-command";
+@@ -125,6 +128,7 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
+   const storeNewTerminal = useTerminalUiStateStore((s) => s.newTerminal);
+   const storeCloseTerminal = useTerminalUiStateStore((s) => s.closeTerminal);
+   const terminalActions = useThreadTerminalActions(activeThreadRef);
++  const localRunEnvironmentId = useLocalRunEnvironmentId(environmentId);
+ 
+   const activeTerminalGroup =
+     terminalUiState.terminalGroups.find(
+@@ -308,8 +312,7 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
+       return;
+     }
+ 
+-    const writeResult = await terminalActions.writeToTerminal(
+-      targetTerminalId,
++    const writeResult = await launched.write(
+       options?.shellHistory === "preserve"
+         ? `${script.command}\r`
+         : projectScriptTerminalInput(script.command),
+@@ -359,6 +362,43 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
+     );
+   };
+   const runShellCommandStable = useStableCallback(runShellCommand);
++  const launchDrawerTerminalOn = async (
++    threadRef: ScopedThreadRef,
++    target: EnvironmentId,
++    commandSignal?: AbortSignal,
++  ) => {
++    const launched = await terminalActions.launchRemoteTerminal({
++      environmentId: target,
++      ...(commandSignal ? { commandSignal } : {}),
++      place: (terminalId, remote) => {
++        storeNewTerminal(threadRef, terminalId, remote);
++        storeSetTerminalOpen(threadRef, true);
++      },
++    });
++    if (launched) focusTerminal(threadRef, launched.terminalId);
++    return launched;
++  };
++  const runShellCommandOnThisDevice = (command: string) => {
++    if (!activeThreadRef || localRunEnvironmentId === null) return;
++    void runUntilThreadTerminalsClose(activeThreadRef, (signal) =>
++      runDeviceCommand({
++        threadRef: activeThreadRef,
++        environmentId: localRunEnvironmentId,
++        command,
++        signal,
++        launch: (target) => launchDrawerTerminalOn(activeThreadRef, target, signal),
++        isTabOpen: (terminalId) =>
++          terminalActions.remoteTerminalFor(terminalId, activeThreadRef) !== null,
++        reportFailure: (error) =>
++          setThreadError(
++            activeThreadRef.threadId,
++            thrownErrorMessage(error, m) ??
++              m(msg`Failed to run script "${{ name: m(msg("Chat code block")) }}".`),
++          ),
++      }),
++    );
++  };
++  const runShellCommandOnThisDeviceStable = useStableCallback(runShellCommandOnThisDevice);
+   const addTerminalSurface = () => {
+     if (!activeThreadRef) return;
+     const launched = terminalActions.launchTerminal({
+@@ -474,18 +514,7 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
+       const pending = pendingMachineLaunchesRef.current;
+       if (pending.has(launchKey)) return true;
+       pending.add(launchKey);
+-      void terminalActions
+-        .launchRemoteTerminal({
+-          environmentId: target,
+-          place: (terminalId, remote) => {
+-            storeNewTerminal(activeThreadRef, terminalId, remote);
+-            storeSetTerminalOpen(activeThreadRef, true);
+-          },
+-        })
+-        .then((launched) => {
+-          if (launched) focusTerminal(activeThreadRef, launched.terminalId);
+-        })
+-        .finally(() => pending.delete(launchKey));
++      void launchDrawerTerminalOn(activeThreadRef, target).finally(() => pending.delete(launchKey));
+     }
+     return true;
+   };
+@@ -561,6 +590,8 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
+     requestCloseTerminalStable,
+     runProjectScriptStable,
+     runShellCommandStable,
++    runShellCommandOnThisDeviceStable:
++      localRunEnvironmentId !== null ? runShellCommandOnThisDeviceStable : undefined,
+     setTerminalOpenStable,
+     splitPanelTerminalStable,
+     splitPanelTerminalVerticalStable,
+diff --git a/apps/web/src/components/terminal/commandFolder.test.ts b/apps/web/src/components/terminal/commandFolder.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..447eeeae45137b07dade86a40b49215ab735ba60
+--- /dev/null
++++ b/apps/web/src/components/terminal/commandFolder.test.ts
+@@ -0,0 +1,82 @@
++import { describe, expect, it } from "@effect/vitest";
++import type { FilesystemGetMetadataResult } from "@t3tools/contracts/filesystem";
++import * as Effect from "effect/Effect";
++import * as Fiber from "effect/Fiber";
++import * as TestClock from "effect/testing/TestClock";
++import * as Atom from "effect/reactivity/Atom";
++import * as AtomRegistry from "effect/reactivity/AtomRegistry";
++
++import { CommandFolderUnknownError, resolveCommandFolder } from "./commandFolder";
++
++const folders = { threadCwd: "/repo/thread", serverCwd: "/home/laptop" };
++type Lookup = Effect.Effect<FilesystemGetMetadataResult, "offline">;
++
++function setup(lookup: Lookup | null) {
++  const registry = AtomRegistry.make();
++  const available = Atom.make(true).pipe(Atom.keepAlive);
++  const metadata = lookup && Atom.make(lookup);
++  return {
++    registry,
++    available,
++    folder: resolveCommandFolder(registry, { ...folders, metadata, available }),
++  };
++}
++
++describe("resolveCommandFolder", () => {
++  it.effect.each<{ readonly name: string; readonly lookup: Lookup; readonly cwd: string }>([
++    {
++      name: "exists",
++      lookup: Effect.succeed({ entries: [{ kind: "directory" }] }),
++      cwd: folders.threadCwd,
++    },
++    { name: "is missing", lookup: Effect.succeed({ entries: [null] }), cwd: folders.serverCwd },
++  ])("starts in $cwd when the thread's folder $name", ({ lookup, cwd }) =>
++    Effect.gen(function* () {
++      expect(yield* setup(lookup).folder).toBe(cwd);
++    }),
++  );
++
++  it.effect.each<{ readonly name: string; readonly lookup: Lookup | null }>([
++    { name: "fails", lookup: Effect.fail("offline" as const) },
++    { name: "cannot be asked for", lookup: null },
++  ])("fails when the lookup $name", ({ lookup }) =>
++    Effect.gen(function* () {
++      expect(yield* Effect.flip(setup(lookup).folder)).toBeInstanceOf(CommandFolderUnknownError);
++    }),
++  );
++
++  it.effect("fails when the machine does not answer in time", () =>
++    Effect.gen(function* () {
++      const fiber = yield* Effect.forkChild(Effect.flip(setup(Effect.never).folder));
++      yield* TestClock.adjust("5 seconds");
++      expect(yield* Fiber.join(fiber)).toBeInstanceOf(CommandFolderUnknownError);
++    }),
++  );
++
++  it.effect("fails once the machine goes away, without waiting for it to return", () =>
++    Effect.gen(function* () {
++      const { registry, available, folder } = setup(Effect.never);
++      const fiber = yield* Effect.forkChild(Effect.flip(folder), { startImmediately: true });
++      registry.set(available, false);
++      expect(yield* Fiber.join(fiber)).toBeInstanceOf(CommandFolderUnknownError);
++    }),
++  );
++
++  it.effect("asks again after a failure", () =>
++    Effect.gen(function* () {
++      let offline = true;
++      const { registry, available } = setup(null);
++      const metadata = Atom.make(
++        Effect.suspend((): Lookup =>
++          offline
++            ? Effect.fail("offline" as const)
++            : Effect.succeed({ entries: [{ kind: "directory" }] }),
++        ),
++      ).pipe(Atom.keepAlive);
++      const folder = resolveCommandFolder(registry, { ...folders, metadata, available });
++      yield* Effect.flip(folder);
++      offline = false;
++      expect(yield* folder).toBe(folders.threadCwd);
++    }),
++  );
++});
+diff --git a/apps/web/src/components/terminal/commandFolder.ts b/apps/web/src/components/terminal/commandFolder.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..29fb1af1d96c1c5874860b1ddc729121f9b0bcc8
+--- /dev/null
++++ b/apps/web/src/components/terminal/commandFolder.ts
+@@ -0,0 +1,52 @@
++import { MarkedText, translatableMessage } from "@t3tools/client-runtime/errors";
++import { awaitAtomResult } from "@t3tools/client-runtime/state/runtime";
++import type { FilesystemGetMetadataResult } from "@t3tools/contracts/filesystem";
++import * as Effect from "effect/Effect";
++import * as Schema from "effect/Schema";
++import * as Stream from "effect/Stream";
++import type * as AsyncResult from "effect/reactivity/AsyncResult";
++import type * as Atom from "effect/reactivity/Atom";
++import * as AtomRegistry from "effect/reactivity/AtomRegistry";
++import { msg } from "gt-react";
++
++export class CommandFolderUnknownError extends Schema.TaggedError<CommandFolderUnknownError>()(
++  "CommandFolderUnknownError",
++  { message: Schema.String, i18nMessage: MarkedText },
++) {}
++
++const folderUnknown = () =>
++  new CommandFolderUnknownError(
++    translatableMessage(
++      msg("The command did not run: could not check this thread's folder on this device."),
++    ),
++  );
++
++/**
++ * Where a command that runs unattended starts: the thread's folder, or the server's own once the
++ * thread's is known to be missing there. Fails when the machine does not say soon or goes away.
++ */
++export const resolveCommandFolder = Effect.fn("Terminal.resolveCommandFolder")(function* <E>(
++  registry: AtomRegistry.AtomRegistry,
++  input: {
++    readonly threadCwd: string | null;
++    readonly serverCwd: string;
++    /** Asks that machine about the thread's folder, or null when it cannot be asked. */
++    readonly metadata: Atom.Atom<AsyncResult.AsyncResult<FilesystemGetMetadataResult, E>> | null;
++    readonly available: Atom.Atom<boolean>;
++  },
++) {
++  const { threadCwd, serverCwd, metadata, available } = input;
++  if (threadCwd === null || metadata === null) return yield* folderUnknown();
++  const unavailable = AtomRegistry.toStream(registry, available).pipe(
++    Stream.filter((isAvailable) => !isAvailable),
++    Stream.runHead,
++    Effect.andThen(Effect.fail(folderUnknown())),
++  );
++  const { entries } = yield* unavailable.pipe(
++    // An answer this query still holds may predate the folder, or be a failure.
++    Effect.raceFirst(awaitAtomResult(registry, metadata, { refresh: true })),
++    Effect.timeout("5 seconds"),
++    Effect.mapError(folderUnknown),
++  );
++  return entries[0]?.kind === "directory" ? threadCwd : serverCwd;
++});
+diff --git a/apps/web/src/components/terminal/deviceCommandRunner.test.ts b/apps/web/src/components/terminal/deviceCommandRunner.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..ed906c3f01baad929affce339b859af697d48077
+--- /dev/null
++++ b/apps/web/src/components/terminal/deviceCommandRunner.test.ts
+@@ -0,0 +1,139 @@
++import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
++import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
++import * as Cause from "effect/Cause";
++import * as AsyncResult from "effect/reactivity/AsyncResult";
++import { describe, expect, it } from "vite-plus/test";
++
++import { createDeviceCommandRunner } from "./deviceCommandRunner";
++
++type CommandResult = AtomCommandResult<unknown, unknown>;
++const laptop = EnvironmentId.make("environment-laptop");
++const threadRef = {
++  environmentId: EnvironmentId.make("environment-server"),
++  threadId: ThreadId.make("thread-1"),
++};
++const succeeded: CommandResult = AsyncResult.success(undefined);
++const failed = (message: string): CommandResult =>
++  AsyncResult.failure(Cause.fail(new Error(message)));
++
++function setup(
++  results: { readonly write?: CommandResult; readonly folder?: Promise<unknown> } = {},
++) {
++  const runCommand = createDeviceCommandRunner();
++  const opening = Promise.withResolvers<CommandResult>();
++  const awaitingOpen = Promise.withResolvers<void>();
++  const launches: string[] = [];
++  const writes: Array<{ readonly environmentId: string; readonly data: string }> = [];
++  const failures: unknown[] = [];
++  const tabs = new Set<string>();
++  const closing = new AbortController();
++  const run = (command: string, signal = closing.signal) =>
++    runCommand({
++      threadRef,
++      environmentId: laptop,
++      command,
++      signal,
++      launch: async (environmentId) => {
++        if (results.folder) await results.folder;
++        if (signal.aborted) return null;
++        const terminalId = `term-${launches.push(environmentId)}`;
++        tabs.add(terminalId);
++        return {
++          terminalId,
++          get result() {
++            awaitingOpen.resolve();
++            return opening.promise;
++          },
++          write: async (data) => {
++            writes.push({ environmentId, data });
++            return results.write ?? succeeded;
++          },
++        };
++      },
++      isTabOpen: (terminalId) => tabs.has(terminalId),
++      reportFailure: (error) => failures.push(error),
++    });
++  return { run, opening, awaitingOpen, launches, writes, failures, tabs, closing };
++}
++
++describe("createDeviceCommandRunner", () => {
++  it("runs a double-clicked command once, on the device, after its terminal opened", async () => {
++    const { run, opening, launches, writes, failures } = setup();
++    const first = run("echo hi");
++    await run("echo hi");
++    expect(launches).toEqual([laptop]);
++    expect(writes).toEqual([]);
++
++    opening.resolve(succeeded);
++    await first;
++    expect(writes).toEqual([{ environmentId: laptop, data: "echo hi\r" }]);
++    expect(failures).toEqual([]);
++
++    await run("echo hi");
++    expect(writes).toHaveLength(2);
++  });
++
++  it("reports a failed open and writes nothing", async () => {
++    const { run, opening, launches, writes, failures } = setup();
++    opening.resolve(failed("No shell"));
++    await run("echo hi");
++    expect(launches).toEqual([laptop]);
++    expect(writes).toEqual([]);
++    expect(failures).toEqual([new Error("No shell")]);
++  });
++
++  it("reports a failed write without trying again", async () => {
++    const { run, opening, launches, writes, failures } = setup({ write: failed("Offline") });
++    opening.resolve(succeeded);
++    await run("echo hi");
++    expect(launches).toHaveLength(1);
++    expect(writes).toHaveLength(1);
++    expect(failures).toEqual([new Error("Offline")]);
++  });
++
++  it("reports an unknown folder, starts nothing and takes the command again", async () => {
++    const unknown = new Error("No answer");
++    const { run, launches, writes, failures } = setup({ folder: Promise.reject(unknown) });
++    await run("echo hi");
++    await run("echo hi");
++    expect(launches).toEqual([]);
++    expect(writes).toEqual([]);
++    expect(failures).toEqual([unknown, unknown]);
++  });
++
++  it("drops a command whose thread closed before its terminal had a tab", async () => {
++    const folder = Promise.withResolvers<void>();
++    const { run, launches, failures, closing } = setup({ folder: folder.promise });
++    const running = run("echo hi");
++    closing.abort();
++    folder.resolve();
++    await running;
++    expect(launches).toEqual([]);
++    expect(failures).toEqual([]);
++  });
++
++  it("takes a command again once its thread closed, and never writes to the old terminal", async () => {
++    const { run, opening, awaitingOpen, launches, writes, failures, closing } = setup();
++    const running = run("echo hi");
++    await awaitingOpen.promise;
++    closing.abort();
++    await running;
++
++    const again = run("echo hi", new AbortController().signal);
++    opening.resolve(succeeded);
++    await again;
++    expect(launches).toHaveLength(2);
++    expect(writes).toHaveLength(1);
++    expect(failures).toEqual([]);
++  });
++
++  it("drops a command whose tab closed while its terminal was opening", async () => {
++    const { run, opening, writes, failures, tabs } = setup();
++    const running = run("echo hi");
++    tabs.clear();
++    opening.resolve(succeeded);
++    await running;
++    expect(writes).toEqual([]);
++    expect(failures).toEqual([]);
++  });
++});
+diff --git a/apps/web/src/components/terminal/deviceCommandRunner.ts b/apps/web/src/components/terminal/deviceCommandRunner.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..62cf94cdb1ba7b340dd245e3c82b2ed669a7f20a
+--- /dev/null
++++ b/apps/web/src/components/terminal/deviceCommandRunner.ts
+@@ -0,0 +1,77 @@
++import {
++  type AtomCommandResult,
++  isAtomCommandInterrupted,
++  settlePromise,
++  squashAtomCommandFailure,
++} from "@t3tools/client-runtime/state/runtime";
++import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
++import type { ScopedThreadRef } from "@t3tools/contracts/environment";
++
++interface LaunchedTerminal {
++  readonly terminalId: string;
++  readonly result: Promise<AtomCommandResult<unknown, unknown>>;
++  readonly write: (
++    data: string,
++    onBlocked: () => void,
++  ) => Promise<AtomCommandResult<unknown, unknown> | null>;
++}
++
++interface DeviceCommand {
++  readonly threadRef: ScopedThreadRef;
++  readonly environmentId: EnvironmentId;
++  readonly command: string;
++  /** Aborts when the thread's terminals close, as archiving or deleting it does. */
++  readonly signal: AbortSignal;
++  /** Rejects when the terminal cannot start where the command should run. */
++  readonly launch: (environmentId: EnvironmentId) => Promise<LaunchedTerminal | null>;
++  readonly isTabOpen: (terminalId: string) => boolean;
++  readonly reportFailure: (error?: unknown) => void;
++}
++
++/** Runs each command in a new terminal on the given machine; a failure never moves it to another. */
++export function createDeviceCommandRunner() {
++  const starting = new Set<string>();
++
++  const start = async ({
++    environmentId,
++    command,
++    signal,
++    launch,
++    isTabOpen,
++    reportFailure,
++  }: DeviceCommand) => {
++    const reportResult = (result: AtomCommandResult<unknown, unknown> | null) => {
++      if (result?._tag === "Failure" && !isAtomCommandInterrupted(result))
++        reportFailure(squashAtomCommandFailure(result));
++    };
++    const launching = await settlePromise(() => launch(environmentId));
++    if (signal.aborted) return;
++    if (launching._tag === "Failure") return reportResult(launching);
++    const launched = launching.value;
++    if (!launched) return reportFailure();
++    const opened = await launched.result;
++    if (signal.aborted) return;
++    if (opened._tag === "Failure") return reportResult(opened);
++    // Closing the tab while its terminal was opening cancels the command.
++    if (!isTabOpen(launched.terminalId)) return;
++    reportResult(await launched.write(`${command}\r`, reportFailure));
++  };
++
++  return async (run: DeviceCommand): Promise<void> => {
++    const key = JSON.stringify([run.threadRef, run.environmentId, run.command]);
++    // A double click must not start the command twice.
++    if (starting.has(key)) return;
++    starting.add(key);
++    // The open of a closed thread may never settle, and must not hold the command until it does.
++    const aborted = new Promise<void>((resolve) =>
++      run.signal.addEventListener("abort", () => resolve(), { once: true }),
++    );
++    try {
++      await Promise.race([start(run), aborted]);
++    } finally {
++      starting.delete(key);
++    }
++  };
++}
++
++export const runDeviceCommand = createDeviceCommandRunner();
+diff --git a/apps/web/src/components/terminal/remoteTerminalClose.test.ts b/apps/web/src/components/terminal/remoteTerminalClose.test.ts
+index 2f35bbbea8d17fa4698db4e5bcd63a80815af8d0..c721a8da7ffdcae28c6c2e08e65253b9d4dadf66 100644
+--- a/apps/web/src/components/terminal/remoteTerminalClose.test.ts
++++ b/apps/web/src/components/terminal/remoteTerminalClose.test.ts
+@@ -10,15 +10,19 @@ import {
+ import { createRemoteTerminalCloser } from "./remoteTerminalCloser";
+ 
+ const state = { canOperate: false, closeFails: false, closes: 0 };
+-const { closeRemoteTerminalSession, closeRemoteTerminalTab, closeThreadRemoteTerminals } =
+-  createRemoteTerminalCloser({
+-    getStore: useTerminalUiStateStore.getState,
+-    canOperate: () => state.canOperate,
+-    close: async () => {
+-      state.closes += 1;
+-      return !state.closeFails;
+-    },
+-  });
++const {
++  closeRemoteTerminalSession,
++  closeRemoteTerminalTab,
++  closeThreadRemoteTerminals,
++  runUntilThreadTerminalsClose,
++} = createRemoteTerminalCloser({
++  getStore: useTerminalUiStateStore.getState,
++  canOperate: () => state.canOperate,
++  close: async () => {
++    state.closes += 1;
++    return !state.closeFails;
++  },
++});
+ 
+ const target = {
+   environmentId: EnvironmentId.make("environment-laptop"),
+@@ -86,6 +90,20 @@ describe("closeRemoteTerminalSession", () => {
+     expect(remoteTerminals(otherThread)).toEqual({ "term-other": remote });
+   });
+ 
++  it("stops what a thread was still starting, and only that thread", async () => {
++    resetStore();
++    const settled = Promise.withResolvers<void>();
++    const aborted = (ref: typeof thread) =>
++      runUntilThreadTerminalsClose(ref, async (signal) => {
++        await settled.promise;
++        return signal.aborted;
++      });
++    const running = Promise.all([aborted(thread), aborted(otherThread)]);
++    closeThreadRemoteTerminals(thread);
++    settled.resolve();
++    expect(await running).toEqual([true, false]);
++  });
++
+   it("closes the session of a tab whose open failed before dropping the tab", () => {
+     resetStore();
+     useTerminalUiStateStore.getState().newTerminal(thread, target.terminalId, remote);
+diff --git a/apps/web/src/components/terminal/remoteTerminalClose.ts b/apps/web/src/components/terminal/remoteTerminalClose.ts
+index f2804261b4cf2dc1d30c244de3c88739d39f1407..ed7fd08225588b4591ce74c02d2dc756cf8f4e90 100644
+--- a/apps/web/src/components/terminal/remoteTerminalClose.ts
++++ b/apps/web/src/components/terminal/remoteTerminalClose.ts
+@@ -7,20 +7,24 @@ import { terminalEnvironment } from "../../state/terminal";
+ import { useTerminalUiStateStore } from "../../terminalUiStateStore";
+ import { createRemoteTerminalCloser } from "./remoteTerminalCloser";
+ 
+-export const { closeRemoteTerminalSession, closeRemoteTerminalTab, closeThreadRemoteTerminals } =
+-  createRemoteTerminalCloser({
+-    getStore: useTerminalUiStateStore.getState,
+-    canOperate: (environmentId) => readEnvironmentScope(environmentId, AuthTerminalOperateScope),
+-    close: async (target) => {
+-      const result = await runAtomCommand(
+-        appAtomRegistry,
+-        terminalEnvironment.close,
+-        {
+-          environmentId: target.environmentId,
+-          input: { threadId: target.threadId, terminalId: target.terminalId, deleteHistory: true },
+-        },
+-        { label: "terminal close", reportFailure: false },
+-      );
+-      return result._tag === "Success";
+-    },
+-  });
++export const {
++  closeRemoteTerminalSession,
++  closeRemoteTerminalTab,
++  closeThreadRemoteTerminals,
++  runUntilThreadTerminalsClose,
++} = createRemoteTerminalCloser({
++  getStore: useTerminalUiStateStore.getState,
++  canOperate: (environmentId) => readEnvironmentScope(environmentId, AuthTerminalOperateScope),
++  close: async (target) => {
++    const result = await runAtomCommand(
++      appAtomRegistry,
++      terminalEnvironment.close,
++      {
++        environmentId: target.environmentId,
++        input: { threadId: target.threadId, terminalId: target.terminalId, deleteHistory: true },
++      },
++      { label: "terminal close", reportFailure: false },
++    );
++    return result._tag === "Success";
++  },
++});
+diff --git a/apps/web/src/components/terminal/remoteTerminalCloser.ts b/apps/web/src/components/terminal/remoteTerminalCloser.ts
+index 59da52847a93d08cc9797e31877fe53e6e7f4dfa..7b21aadc34777c1c6a9e9a538ac372e9e4fb5928 100644
+--- a/apps/web/src/components/terminal/remoteTerminalCloser.ts
++++ b/apps/web/src/components/terminal/remoteTerminalCloser.ts
+@@ -1,3 +1,4 @@
++import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+ import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+ import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+ 
+@@ -13,6 +14,7 @@ export function createRemoteTerminalCloser(dependencies: {
+   readonly close: (target: PendingRemoteClose) => Promise<boolean>;
+ }) {
+   const inFlight = new Set<string>();
++  const running = new Set<{ readonly threadKey: string; readonly controller: AbortController }>();
+   const closeRemoteTerminalSession = async (target: PendingRemoteClose): Promise<void> => {
+     const store = dependencies.getStore();
+     store.queueRemoteClose(target);
+@@ -33,7 +35,22 @@ export function createRemoteTerminalCloser(dependencies: {
+     void closeRemoteTerminalSession({ environmentId, threadId: threadRef.threadId, terminalId });
+     dependencies.getStore().closeTerminal(threadRef, terminalId);
+   };
++  /** Its signal aborts once the thread's terminals close, which finds no tab before one is placed. */
++  const runUntilThreadTerminalsClose = async <A>(
++    threadRef: ScopedThreadRef,
++    run: (signal: AbortSignal) => Promise<A>,
++  ): Promise<A> => {
++    const entry = { threadKey: scopedThreadKey(threadRef), controller: new AbortController() };
++    running.add(entry);
++    try {
++      return await run(entry.controller.signal);
++    } finally {
++      running.delete(entry);
++    }
++  };
+   const closeThreadRemoteTerminals = (threadRef: ScopedThreadRef): void => {
++    const threadKey = scopedThreadKey(threadRef);
++    for (const entry of running) if (entry.threadKey === threadKey) entry.controller.abort();
+     const remoteTerminals = selectThreadRemoteTerminals(
+       dependencies.getStore().remoteTerminalsByThreadKey,
+       threadRef,
+@@ -42,5 +59,10 @@ export function createRemoteTerminalCloser(dependencies: {
+       closeRemoteTerminalTab(threadRef, remote.environmentId, terminalId);
+     }
+   };
+-  return { closeRemoteTerminalSession, closeRemoteTerminalTab, closeThreadRemoteTerminals };
++  return {
++    closeRemoteTerminalSession,
++    closeRemoteTerminalTab,
++    closeThreadRemoteTerminals,
++    runUntilThreadTerminalsClose,
++  };
+ }
+diff --git a/apps/web/src/components/terminal/useThreadTerminalActions.ts b/apps/web/src/components/terminal/useThreadTerminalActions.ts
+index 75e8fe465ecbbcff267c3775332f44111e28f1e6..c7af684ac0bc6e7f401442969e3712607eb3cf9d 100644
+--- a/apps/web/src/components/terminal/useThreadTerminalActions.ts
++++ b/apps/web/src/components/terminal/useThreadTerminalActions.ts
+@@ -3,16 +3,19 @@ import {
+   AuthTerminalOperateScope,
+   AuthTerminalReadScope,
+ } from "@t3tools/contracts/auth";
+-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
++import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+ import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+ import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+ import { executeAtomQuery, isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
+ import { projectScriptCwd, projectScriptRuntimeEnv } from "@t3tools/shared/projectScripts";
+ import { nextTerminalId } from "@t3tools/shared/terminalLabels";
++import * as Effect from "effect/Effect";
+ import { useComposerDraftStore } from "../../composerDraftStore";
+-import { getFileMetadataQueryAtom } from "../../hooks/useFileMetadata";
++import { fileMetadataPath, getFileMetadataQueryAtom } from "../../hooks/useFileMetadata";
++import { resolveCommandFolder } from "./commandFolder";
+ import { closeRemoteTerminalSession, closeRemoteTerminalTab } from "./remoteTerminalClose";
+ import { appAtomRegistry } from "../../rpc/atomRegistry";
++import { filesystemEnvironment } from "../../state/filesystem";
+ import { serverEnvironment } from "../../state/server";
+ import { useStableCallback } from "../../hooks/useStableCallback";
+ import { randomUUID } from "~/lib/utils";
+@@ -20,6 +23,7 @@ import { selectThreadRightPanelState, useRightPanelStore } from "../../rightPane
+ import { useProject, useThreadWorkspace } from "../../state/entities";
+ import { readEnvironmentScope } from "../../state/session";
+ import { terminalEnvironment } from "../../state/terminal";
++import { canOpenTerminalAtom } from "../../state/thisDeviceTerminal";
+ import { useKnownTerminalSessions } from "../../state/terminalSessions";
+ import { useAtomCommand } from "../../state/use-atom-command";
+ import {
+@@ -141,17 +145,42 @@ export function useThreadTerminalActions(threadRef: ScopedThreadRef | null) {
+         ...(input.stopOnSettle !== undefined ? { stopOnSettle: input.stopOnSettle } : {}),
+       },
+     });
+-    return { terminalId, result };
++    const target = { ...threadRef, terminalId };
++    return {
++      terminalId,
++      result,
++      /** Writes to this terminal only, even after the view moves to another thread. */
++      write: async (data: string, onBlocked: () => void) =>
++        readEnvironmentScope(target.environmentId, AuthTerminalOperateScope)
++          ? writeInput(target, data, onBlocked)
++          : null,
++    };
+   };
+ 
+-  const resolveRemoteCwd = async (environmentId: EnvironmentId): Promise<string | null> => {
++  const resolveRemoteCwd = async (
++    environmentId: EnvironmentId,
++    commandSignal?: AbortSignal,
++  ): Promise<string | null> => {
+     const serverCwd = appAtomRegistry.get(serverEnvironment.configValueAtom(environmentId))?.cwd;
+     if (!serverCwd) return null;
+     const threadCwd = defaultLaunchLocation()?.cwd ?? null;
+-    if (threadCwd === null || !readEnvironmentScope(environmentId, AuthFilesystemReadScope)) {
+-      return serverCwd;
++    const canRead = readEnvironmentScope(environmentId, AuthFilesystemReadScope);
++    if (commandSignal) {
++      const path =
++        threadCwd !== null && canRead ? fileMetadataPath(threadCwd, undefined, true) : null;
++      // Uncached: an earlier command may have just created the folder.
++      const metadata =
++        path !== null
++          ? filesystemEnvironment.getMetadata({ environmentId, input: { paths: [path] } })
++          : null;
++      const available = canOpenTerminalAtom(environmentId);
++      return Effect.runPromise(
++        resolveCommandFolder(appAtomRegistry, { threadCwd, serverCwd, metadata, available }),
++        { signal: commandSignal },
++      );
+     }
+-    const query = getFileMetadataQueryAtom(environmentId, threadCwd);
++    if (threadCwd === null || !canRead) return serverCwd;
++    const query = getFileMetadataQueryAtom(environmentId, threadCwd, undefined, null, true);
+     if (!query) return serverCwd;
+     const result = await executeAtomQuery(appAtomRegistry, query, { reportFailure: false });
+     return result._tag === "Success" && result.value?.kind === "directory" ? threadCwd : serverCwd;
+@@ -160,17 +189,24 @@ export function useThreadTerminalActions(threadRef: ScopedThreadRef | null) {
+   /**
+    * Opens a terminal for this thread on another environment, under the thread's own id.
+    * `cwd` skips the directory lookup, for a split that follows its source terminal.
++   * `commandSignal` marks a terminal opened to run a command: an abort places no tab, and a
++   * directory lookup without an answer rejects instead of falling back.
+    */
+   const launchRemoteTerminal = async (input: {
+     readonly environmentId: EnvironmentId;
+     readonly place: (terminalId: string, remote: RemoteTerminal) => void;
+     readonly cwd?: string;
++    readonly commandSignal?: AbortSignal;
+   }) => {
+     if (!threadRef || !readEnvironmentScope(input.environmentId, AuthTerminalOperateScope)) {
+       return null;
+     }
+-    const cwd = input.cwd ?? (await resolveRemoteCwd(input.environmentId));
+-    if (cwd === null || !readEnvironmentScope(input.environmentId, AuthTerminalOperateScope)) {
++    const cwd = input.cwd ?? (await resolveRemoteCwd(input.environmentId, input.commandSignal));
++    if (
++      cwd === null ||
++      input.commandSignal?.aborted ||
++      !readEnvironmentScope(input.environmentId, AuthTerminalOperateScope)
++    ) {
+       return null;
+     }
+     // The suffix keeps the id unique against other browsers and sessions left on the target.
+@@ -200,7 +236,17 @@ export function useThreadTerminalActions(threadRef: ScopedThreadRef | null) {
+         closeRemoteTerminalTab(placedIn, input.environmentId, terminalId);
+       }
+     });
+-    return { terminalId, result };
++    return {
++      terminalId,
++      result,
++      /** Writes to this terminal only, even after its tab closes or the view moves to another thread. */
++      write: (data: string, onBlocked: () => void) =>
++        writeInput(
++          { environmentId: input.environmentId, threadId: placedIn.threadId, terminalId },
++          data,
++          onBlocked,
++        ),
++    };
+   };
+ 
+   /** Ends a session and deletes its history. A failed close falls back to typing `exit`. */
+@@ -233,10 +279,16 @@ export function useThreadTerminalActions(threadRef: ScopedThreadRef | null) {
+   };
+ 
+   /** Splits input longer than one `terminal.write`, queued behind input typed into the drawer. */
+-  const writeToTerminal = async (terminalId: string, data: string, onBlocked: () => void) => {
+-    const environmentId = terminalEnvironmentId(terminalId);
+-    if (!threadRef || !environmentId || !canWriteTerminal(terminalId)) return null;
+-    const { threadId } = threadRef;
++  const writeInput = async (
++    target: {
++      readonly environmentId: EnvironmentId;
++      readonly threadId: ThreadId;
++      readonly terminalId: string;
++    },
++    data: string,
++    onBlocked: () => void,
++  ) => {
++    const { environmentId, threadId, terminalId } = target;
+     const results: Array<Awaited<ReturnType<typeof writeTerminal>>> = [];
+     await terminalInputWriter(JSON.stringify([environmentId, threadId, terminalId]))(
+       data,
+@@ -268,6 +320,5 @@ export function useThreadTerminalActions(threadRef: ScopedThreadRef | null) {
+     launchTerminal: useStableCallback(launchTerminal),
+     launchRemoteTerminal: useStableCallback(launchRemoteTerminal),
+     closeTerminalSession: useStableCallback(closeTerminalSession),
+-    writeToTerminal: useStableCallback(writeToTerminal),
+   };
+ }
+diff --git a/apps/web/src/hooks/useFileMetadata.ts b/apps/web/src/hooks/useFileMetadata.ts
+index 2068a2d6709efe0d4c45bfcfb99fe9aea4c894aa..c21e3aa183d115f448753e4ea8e5245b8c5aa448 100644
+--- a/apps/web/src/hooks/useFileMetadata.ts
++++ b/apps/web/src/hooks/useFileMetadata.ts
+@@ -22,13 +22,8 @@ import { projectEnvironment } from "../state/projects";
+ import { useEnvironmentQueryData } from "../state/query";
+ import { FileMetadataThreadContext } from "./FileMetadataThreadProvider";
+ 
+-export function getFileMetadataQueryAtom(
+-  environmentId: EnvironmentId,
+-  path: string,
+-  cwd?: string,
+-  threadRef?: ScopedThreadRef | null,
+-  literal = false,
+-) {
++/** The host path to stat, or null when a server must not be asked about it. */
++export function fileMetadataPath(path: string, cwd?: string, literal = false): string | null {
+   const uri = /^file:\/\//iu.test(path) ? parseFileUrlHref(path) : null;
+   const hostPath = literal ? path : splitFilePathPosition(path).path;
+   const targetPath = normalizeFileMetadataPath(
+@@ -44,21 +39,32 @@ export function getFileMetadataQueryAtom(
+           : resolvePathLinkTarget(hostPath, cwd),
+   );
+   const absolute = isAbsolutePath(targetPath) || targetPath.startsWith("~/");
+-  return (
+-    // Servers stat what they are asked about, and a network path leaks the
+-    // Windows user's NTLM credentials to its host before any chip is clicked.
+-    absolute &&
+-      !isNetworkPath(targetPath) &&
+-      targetPath.length <= FILESYSTEM_METADATA_PATH_MAX_LENGTH
+-      ? projectEnvironment.fileMetadata({
+-          environmentId,
+-          input: {
+-            path: targetPath,
+-            ...(threadRef?.environmentId === environmentId ? { threadId: threadRef.threadId } : {}),
+-          },
+-        })
+-      : null
+-  );
++  // Servers stat what they are asked about, and a network path leaks the
++  // Windows user's NTLM credentials to its host before any chip is clicked.
++  return absolute &&
++    !isNetworkPath(targetPath) &&
++    targetPath.length <= FILESYSTEM_METADATA_PATH_MAX_LENGTH
++    ? targetPath
++    : null;
++}
++
++export function getFileMetadataQueryAtom(
++  environmentId: EnvironmentId,
++  path: string,
++  cwd?: string,
++  threadRef?: ScopedThreadRef | null,
++  literal = false,
++) {
++  const targetPath = fileMetadataPath(path, cwd, literal);
++  return targetPath !== null
++    ? projectEnvironment.fileMetadata({
++        environmentId,
++        input: {
++          path: targetPath,
++          ...(threadRef?.environmentId === environmentId ? { threadId: threadRef.threadId } : {}),
++        },
++      })
++    : null;
+ }
+ 
+ export function useFileMetadata(
+diff --git a/apps/web/src/i18n/translations/de.json b/apps/web/src/i18n/translations/de.json
+index a355f5c65d7367fe475eb4cf1c2bd6b7eaf6404c..cfa37f534bd8d90cc6b76b7f5d81c96fde38f599 100644
+--- a/apps/web/src/i18n/translations/de.json
++++ b/apps/web/src/i18n/translations/de.json
+@@ -12490,8 +12490,11 @@
+   "21a392236b8f4581": "This thread",
+   "5916070cf859eb06": "Runs on this device",
+   "271f31ed36136691": "Local",
++  "d307afd643cd9431": "Im Terminal auf diesem Gerät ausführen",
+   "fd71d1816a46bf18": "Runs on this thread's machine",
++  "c17ab56302ff03d8": "Der Befehl wurde nicht ausgeführt: Der Ordner dieses Threads konnte auf diesem Gerät nicht geprüft werden.",
+   "68394c9f0dc1fac5": "Thread",
++  "057430846afe244f": "Im Terminal auf dem Rechner dieses Threads ausführen",
+   "9e415f0ae5ad30e1": "Anbieter-Update unterbrochen",
+   "aed147971ae54e39": "Kopieren fehlgeschlagen",
+   "72d1c7bd9f9a10ec": "Vorheriger Monat",
+diff --git a/apps/web/src/i18n/translations/en.json b/apps/web/src/i18n/translations/en.json
+index 7d0098e72deb88e55679a65c97cad5611a8d0e5f..8b629df157c0c9ed711d6a10830cbd16965b137b 100644
+--- a/apps/web/src/i18n/translations/en.json
++++ b/apps/web/src/i18n/translations/en.json
+@@ -11706,8 +11706,11 @@
+   "21a392236b8f4581": "This thread",
+   "5916070cf859eb06": "Runs on this device",
+   "271f31ed36136691": "Local",
++  "d307afd643cd9431": "Run in terminal on this device",
+   "fd71d1816a46bf18": "Runs on this thread's machine",
++  "c17ab56302ff03d8": "The command did not run: could not check this thread's folder on this device.",
+   "68394c9f0dc1fac5": "Thread",
++  "057430846afe244f": "Run in terminal on this thread's machine",
+   "9e415f0ae5ad30e1": "Provider update interrupted",
+   "aed147971ae54e39": "Failed to copy",
+   "72d1c7bd9f9a10ec": "Previous month",
+diff --git a/apps/web/src/i18n/translations/es.json b/apps/web/src/i18n/translations/es.json
+index e7350c534539e54d78c0c3de5c95a8bff9551c36..8c551b33dbb123ca669a98b2340b48cc9faf43e8 100644
+--- a/apps/web/src/i18n/translations/es.json
++++ b/apps/web/src/i18n/translations/es.json
+@@ -12236,8 +12236,11 @@
+   "21a392236b8f4581": "This thread",
+   "5916070cf859eb06": "Runs on this device",
+   "271f31ed36136691": "Local",
++  "d307afd643cd9431": "Ejecutar en la terminal de este dispositivo",
+   "fd71d1816a46bf18": "Runs on this thread's machine",
++  "c17ab56302ff03d8": "El comando no se ejecutó: no se pudo comprobar la carpeta de este hilo en este dispositivo.",
+   "68394c9f0dc1fac5": "Thread",
++  "057430846afe244f": "Ejecutar en la terminal del equipo de este hilo",
+   "9e415f0ae5ad30e1": "Actualización del proveedor interrumpida",
+   "aed147971ae54e39": "No se pudo copiar",
+   "72d1c7bd9f9a10ec": "Mes anterior",
+diff --git a/apps/web/src/i18n/translations/fr.json b/apps/web/src/i18n/translations/fr.json
+index 93b58c311319268df91fd3ae0bc1f57705cffee3..f2cfc40304a866171f1612b3bc9319258e966ea3 100644
+--- a/apps/web/src/i18n/translations/fr.json
++++ b/apps/web/src/i18n/translations/fr.json
+@@ -12299,8 +12299,11 @@
+   "21a392236b8f4581": "This thread",
+   "5916070cf859eb06": "Runs on this device",
+   "271f31ed36136691": "Local",
++  "d307afd643cd9431": "Exécuter dans le terminal sur cet appareil",
+   "fd71d1816a46bf18": "Runs on this thread's machine",
++  "c17ab56302ff03d8": "La commande n’a pas été exécutée : impossible de vérifier le dossier de cette conversation sur cet appareil.",
+   "68394c9f0dc1fac5": "Thread",
++  "057430846afe244f": "Exécuter dans le terminal sur la machine de cette conversation",
+   "9e415f0ae5ad30e1": "Mise à jour du fournisseur interrompue",
+   "aed147971ae54e39": "Échec de la copie",
+   "72d1c7bd9f9a10ec": "Mois précédent",
+diff --git a/apps/web/src/i18n/translations/ja.json b/apps/web/src/i18n/translations/ja.json
+index 2556320cf503a4fb95ded1becdcc2d475b898b87..d6bde6485439e40bccaa6fbd5047276d4a2a1333 100644
+--- a/apps/web/src/i18n/translations/ja.json
++++ b/apps/web/src/i18n/translations/ja.json
+@@ -12316,8 +12316,11 @@
+   "21a392236b8f4581": "This thread",
+   "5916070cf859eb06": "Runs on this device",
+   "271f31ed36136691": "Local",
++  "d307afd643cd9431": "このデバイスのターミナルで実行",
+   "fd71d1816a46bf18": "Runs on this thread's machine",
++  "c17ab56302ff03d8": "コマンドは実行されませんでした。このデバイスでこのスレッドのフォルダーを確認できませんでした。",
+   "68394c9f0dc1fac5": "Thread",
++  "057430846afe244f": "このスレッドのマシンのターミナルで実行",
+   "9e415f0ae5ad30e1": "プロバイダーの更新が中断されました",
+   "aed147971ae54e39": "コピーできませんでした",
+   "72d1c7bd9f9a10ec": "前の月",
+diff --git a/apps/web/src/i18n/translations/ko.json b/apps/web/src/i18n/translations/ko.json
+index de3617213d9d4d6e1f0c2a9ea88b5898d79b7f79..54854c8bfb46106f8090c0446a15ed1228c76de6 100644
+--- a/apps/web/src/i18n/translations/ko.json
++++ b/apps/web/src/i18n/translations/ko.json
+@@ -11480,8 +11480,11 @@
+   "21a392236b8f4581": "This thread",
+   "5916070cf859eb06": "Runs on this device",
+   "271f31ed36136691": "Local",
++  "d307afd643cd9431": "이 기기의 터미널에서 실행",
+   "fd71d1816a46bf18": "Runs on this thread's machine",
++  "c17ab56302ff03d8": "명령을 실행하지 않았습니다. 이 기기에서 이 스레드의 폴더를 확인할 수 없습니다.",
+   "68394c9f0dc1fac5": "Thread",
++  "057430846afe244f": "이 스레드가 실행되는 컴퓨터의 터미널에서 실행",
+   "9e415f0ae5ad30e1": "제공자 업데이트가 중단되었습니다",
+   "aed147971ae54e39": "복사하지 못했습니다",
+   "72d1c7bd9f9a10ec": "이전 달",
+diff --git a/apps/web/src/i18n/translations/pl.json b/apps/web/src/i18n/translations/pl.json
+index 336073292dc9f41983e4239bd9e4247b8e470321..aa677777b37ad1a3fd104614e361b2f5097672e3 100644
+--- a/apps/web/src/i18n/translations/pl.json
++++ b/apps/web/src/i18n/translations/pl.json
+@@ -12977,8 +12977,11 @@
+   "21a392236b8f4581": "This thread",
+   "5916070cf859eb06": "Runs on this device",
+   "271f31ed36136691": "Local",
++  "d307afd643cd9431": "Uruchom w terminalu na tym urządzeniu",
+   "fd71d1816a46bf18": "Runs on this thread's machine",
++  "c17ab56302ff03d8": "Polecenie nie zostało uruchomione: nie udało się sprawdzić folderu tego wątku na tym urządzeniu.",
+   "68394c9f0dc1fac5": "Thread",
++  "057430846afe244f": "Uruchom w terminalu na maszynie tego wątku",
+   "9e415f0ae5ad30e1": "Aktualizacja dostawcy przerwana",
+   "aed147971ae54e39": "Nie udało się skopiować",
+   "72d1c7bd9f9a10ec": "Poprzedni miesiąc",
+diff --git a/apps/web/src/i18n/translations/pt-BR.json b/apps/web/src/i18n/translations/pt-BR.json
+index 3b6eabb446b1a2ea004d24050555372af11d3162..9170d768c2a8e599ea577d4c8d15177561e3ec92 100644
+--- a/apps/web/src/i18n/translations/pt-BR.json
++++ b/apps/web/src/i18n/translations/pt-BR.json
+@@ -12198,8 +12198,11 @@
+   "21a392236b8f4581": "This thread",
+   "5916070cf859eb06": "Runs on this device",
+   "271f31ed36136691": "Local",
++  "d307afd643cd9431": "Executar no terminal deste dispositivo",
+   "fd71d1816a46bf18": "Runs on this thread's machine",
++  "c17ab56302ff03d8": "O comando não foi executado: não foi possível verificar a pasta desta conversa neste dispositivo.",
+   "68394c9f0dc1fac5": "Thread",
++  "057430846afe244f": "Executar no terminal da máquina desta conversa",
+   "9e415f0ae5ad30e1": "Atualização do provedor interrompida",
+   "aed147971ae54e39": "Falha ao copiar",
+   "72d1c7bd9f9a10ec": "Mês anterior",
+diff --git a/apps/web/src/i18n/translations/ru.json b/apps/web/src/i18n/translations/ru.json
+index 8757756a2026c6cfdee7fcab22a50d3bfb5d166e..06ac6f06784093fb10920359e96048616640ed3e 100644
+--- a/apps/web/src/i18n/translations/ru.json
++++ b/apps/web/src/i18n/translations/ru.json
+@@ -12935,8 +12935,11 @@
+   "21a392236b8f4581": "This thread",
+   "5916070cf859eb06": "Runs on this device",
+   "271f31ed36136691": "Local",
++  "d307afd643cd9431": "Выполнить в терминале на этом устройстве",
+   "fd71d1816a46bf18": "Runs on this thread's machine",
++  "c17ab56302ff03d8": "Команда не выполнена: не удалось проверить папку этой ветки на этом устройстве.",
+   "68394c9f0dc1fac5": "Thread",
++  "057430846afe244f": "Выполнить в терминале на машине этой ветки",
+   "9e415f0ae5ad30e1": "Обновление провайдера прервано",
+   "aed147971ae54e39": "Не удалось скопировать",
+   "72d1c7bd9f9a10ec": "Предыдущий месяц",
+diff --git a/apps/web/src/i18n/translations/sv.json b/apps/web/src/i18n/translations/sv.json
+index f1d6fa4c135dd85d214eaacc1a8dfdf233185989..0721a39e258ab7a8c28da89fdb7f46aacf956aa4 100644
+--- a/apps/web/src/i18n/translations/sv.json
++++ b/apps/web/src/i18n/translations/sv.json
+@@ -11980,8 +11980,11 @@
+   "21a392236b8f4581": "This thread",
+   "5916070cf859eb06": "Runs on this device",
+   "271f31ed36136691": "Local",
++  "d307afd643cd9431": "Kör i terminalen på den här enheten",
+   "fd71d1816a46bf18": "Runs on this thread's machine",
++  "c17ab56302ff03d8": "Kommandot kördes inte: det gick inte att kontrollera trådens mapp på den här enheten.",
+   "68394c9f0dc1fac5": "Thread",
++  "057430846afe244f": "Kör i terminalen på trådens dator",
+   "9e415f0ae5ad30e1": "Leverantörsuppdateringen avbröts",
+   "aed147971ae54e39": "Kunde inte kopiera",
+   "72d1c7bd9f9a10ec": "Föregående månad",
+diff --git a/apps/web/src/i18n/translations/zh.json b/apps/web/src/i18n/translations/zh.json
+index bd42c927d6011ceb23dfe7e513273cda16489cc1..a91a74b9d419d3065059c8d37db4d244222c7010 100644
+--- a/apps/web/src/i18n/translations/zh.json
++++ b/apps/web/src/i18n/translations/zh.json
+@@ -11264,8 +11264,11 @@
+   "21a392236b8f4581": "This thread",
+   "5916070cf859eb06": "Runs on this device",
+   "271f31ed36136691": "Local",
++  "d307afd643cd9431": "在此设备的终端中运行",
+   "fd71d1816a46bf18": "Runs on this thread's machine",
++  "c17ab56302ff03d8": "命令未运行：无法在此设备上检查此对话的文件夹。",
+   "68394c9f0dc1fac5": "Thread",
++  "057430846afe244f": "在此对话所在机器的终端中运行",
+   "9e415f0ae5ad30e1": "提供方更新已中断",
+   "aed147971ae54e39": "复制失败",
+   "72d1c7bd9f9a10ec": "上个月",
+diff --git a/apps/web/src/lib/sideChatPane.ts b/apps/web/src/lib/sideChatPane.ts
+index 9700044fcaf0e645b4de208b0f29c49f1f1e32b3..2c778fba96c1d92d5e96e0f3be5056c06414189d 100644
+--- a/apps/web/src/lib/sideChatPane.ts
++++ b/apps/web/src/lib/sideChatPane.ts
+@@ -32,6 +32,7 @@ export interface SideChatParentPanel {
+   readonly hostRef: ScopedThreadRef;
+   readonly openToolDiff: (target: ToolCallDiffTarget) => void;
+   readonly runShellCommand: (command: string) => void;
++  readonly runShellCommandOnThisDevice?: ((command: string) => void) | undefined;
+ }
+ 
+ /**
+diff --git a/apps/web/src/state/thisDeviceTerminal.ts b/apps/web/src/state/thisDeviceTerminal.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b42c7ceac300c0fe7bba799ceb4e86950bdf61b6
+--- /dev/null
++++ b/apps/web/src/state/thisDeviceTerminal.ts
+@@ -0,0 +1,44 @@
++import { useAtomValue } from "@effect/atom-react";
++import { AuthTerminalOperateScope } from "@t3tools/contracts/auth";
++import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
++import * as Atom from "effect/reactivity/Atom";
++
++import { useThisDeviceEnvironmentId } from "./clientHostEnvironment";
++import { environmentPresentations } from "./presentation";
++import { environmentSession, sessionHasScope } from "./session";
++
++/** Whether this client is connected to the environment and may use its terminals. */
++export const canOpenTerminalAtom = Atom.family((environmentId: EnvironmentId | null) =>
++  Atom.make((get) => {
++    if (environmentId === null) return false;
++    const presentation = get(environmentPresentations.presentationAtom(environmentId));
++    return (
++      presentation?.connection.phase === "connected" &&
++      presentation.serverConfig !== null &&
++      sessionHasScope(
++        get(environmentSession.sessionStateAtom(environmentId)),
++        AuthTerminalOperateScope,
++      )
++    );
++  }),
++);
++
++function useCanOpenTerminal(environmentId: EnvironmentId | null): boolean {
++  return useAtomValue(canOpenTerminalAtom(environmentId));
++}
++
++/** This device's environment when it is not the thread's machine and can take a terminal. */
++export function useThisDeviceTerminalEnvironmentId(
++  threadEnvironmentId: EnvironmentId,
++): EnvironmentId | null {
++  const environmentId = useThisDeviceEnvironmentId();
++  const canOpen = useCanOpenTerminal(environmentId);
++  return canOpen && environmentId !== threadEnvironmentId ? environmentId : null;
++}
++
++/** This device's environment when a chat command can run there or on the thread's machine. */
++export function useLocalRunEnvironmentId(threadEnvironmentId: EnvironmentId): EnvironmentId | null {
++  const environmentId = useThisDeviceTerminalEnvironmentId(threadEnvironmentId);
++  const canOpenOnThread = useCanOpenTerminal(threadEnvironmentId);
++  return canOpenOnThread ? environmentId : null;
++}
+diff --git a/apps/web/test/fakeEnvironment.ts b/apps/web/test/fakeEnvironment.ts
+index 2a6f0161308b009083eb2da780a639bb84a1024d..53ad65665dc03ec4f10236ba75caa83dcf9ccda7 100644
+--- a/apps/web/test/fakeEnvironment.ts
++++ b/apps/web/test/fakeEnvironment.ts
+@@ -249,6 +249,8 @@ export interface FakeThread {
+   readonly deleted?: true;
+   readonly id: ThreadId;
+   readonly title: string;
++  /** Defaults to none: the thread runs in the project's folder. */
++  readonly worktreePath?: string;
+   /** Defaults to GPT-5.4 on Codex. */
+   readonly modelSelection?: ModelSelection;
+   /** The first is the thread's active provider thread. */
+@@ -304,7 +306,7 @@ function shellOf(thread: FakeThread): OrchestrationV2ThreadShell {
+     runtimeMode: "full-access",
+     interactionMode: "default",
+     branch: "main",
+-    worktreePath: null,
++    worktreePath: thread.worktreePath ?? null,
+     activeProviderThreadId: thread.providerThreads?.[0]?.id ?? null,
+     ...(thread.issues === undefined ? {} : { issues: thread.issues }),
+     ...(thread.pullRequests === undefined ? {} : { pullRequests: thread.pullRequests }),
+diff --git a/docs/user/terminal.md b/docs/user/terminal.md
+index b1783d7c7fb6cde3803eb9ba4c5bf249ee51756a..92fc23a58dd8514db4886c99f2df1679e5952137 100644
+--- a/docs/user/terminal.md
++++ b/docs/user/terminal.md
+@@ -46,7 +46,8 @@ A thread's terminal drawer can also open terminals on your other connected envir
+ - **This device**: When the thread runs on another machine, the laptop button beside **New Terminal** opens a terminal on the device you are using.
+ - **Tabs**: Each tab is marked **Local** (this device), **Thread** (the thread's machine), both, or with the machine's name. A split opens on the same machine.
+ - **Shortcuts**: Bind `terminal.toggleThisDevice` and `terminal.toggleThreadMachine` in [keybindings](keybindings.md). Each shows that machine's newest terminal, opens one if there is none, and hides the drawer when that machine's terminal is already in front.
+-- **Folder**: The terminal starts in the thread's folder when that path exists on the other machine, and in that server's own folder otherwise.
++- **Commands in chat**: When the thread runs on another machine, a shell code block in chat has two run buttons: **Local** runs the command in a new terminal on the device you are using, **Thread** on the thread's machine.
++- **Folder**: The terminal starts in the thread's folder when that path exists on the other machine, and in that server's own folder otherwise. If T3 Code can't check the path, a **Local** command doesn't run and the thread shows an error.
+ - **Lifetime**: The tab stays until you close it or its shell exits, even while that machine is offline. Closing the tab, or archiving or deleting the thread from this client, ends the terminal on the other machine, as soon as that machine is reachable again if it is offline.
+ 
+ ## fish shell
