@@ -48,8 +48,10 @@ Port to 3419a689e7: heldForRecoveryOfRunId sits beside upstream's reworded expli
 Port to bdca8190c7: context only. The recovery release follows upstream's unheld list in Orchestrator.ts, and ChatView.tsx and QueuedRunsControl.tsx keep upstream's isSavingEdit prop beside onResumeQueue. No behaviour change.
 
 Port to 19fcd0ed0b: QueuedRunsControl.browser.test.tsx keeps upstream's model-mention chip test and this commit's paused-queue banner tests side by side. The web catalogs under src/i18n/translations are regenerated with gt generate for this commit's strings; new keys carry their English text in every locale.
+
+Port to 9148f743da8: Compose delivery-ordered recovery-chain release with upstream compaction-restart release while retaining resting-thread holds.
 ---
- .../src/orchestration-v2/Orchestrator.ts      | 122 ++++-
+ .../src/orchestration-v2/Orchestrator.ts      | 125 ++++-
  .../ProviderRuntimeRecoveryService.ts         |  82 +++-
  .../src/orchestration-v2/runtimeLayer.test.ts | 429 ++++++++++++++++++
  .../stories/RestartAndRecovery.story.ts       |  10 +-
@@ -68,13 +70,13 @@ Port to 19fcd0ed0b: QueuedRunsControl.browser.test.tsx keeps upstream's model-me
  apps/web/src/i18n/translations/sv.json        |  17 +
  apps/web/src/i18n/translations/zh.json        |  17 +
  packages/contracts/src/orchestrationV2.ts     |   1 +
- 19 files changed, 1029 insertions(+), 28 deletions(-)
+ 19 files changed, 1029 insertions(+), 31 deletions(-)
 
 diff --git a/apps/server/src/orchestration-v2/Orchestrator.ts b/apps/server/src/orchestration-v2/Orchestrator.ts
-index 4fdd2d8ab706ade0fc3e72661a653e20c73d8f30..6742c9b48abde8d9d6f8ff0d1ca1dfb5bca6ad9b 100644
+index 41e3251eb04748d84f6cbc282b81e290cf139230..ec5906bdee2419e47e14232a280823f33a16887e 100644
 --- a/apps/server/src/orchestration-v2/Orchestrator.ts
 +++ b/apps/server/src/orchestration-v2/Orchestrator.ts
-@@ -1358,10 +1358,37 @@ function nextQueuedRun(
+@@ -1424,10 +1424,37 @@ function nextQueuedRun(
  }
  
  function releasedQueuedRun(run: OrchestrationV2Run): OrchestrationV2Run {
@@ -113,7 +115,7 @@ index 4fdd2d8ab706ade0fc3e72661a653e20c73d8f30..6742c9b48abde8d9d6f8ff0d1ca1dfb5
  // Delegated completions, monitor notifications and queued messages that name no model never choose a
  // model, so a queued one runs on the thread's current pick rather than the one frozen at queue time.
  function followsCurrentConversation(
-@@ -3389,6 +3416,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -3456,6 +3483,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                  );
                });
          const now = yield* DateTime.now;
@@ -122,7 +124,7 @@ index 4fdd2d8ab706ade0fc3e72661a653e20c73d8f30..6742c9b48abde8d9d6f8ff0d1ca1dfb5
          yield* writeSystemEvents(
            projection.runs
              .filter((run) => run.status === "queued" && !unheld.includes(run))
-@@ -3398,7 +3427,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -3465,7 +3494,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                runId: run.id,
                providerInstanceId: run.providerInstanceId,
                occurredAt: now,
@@ -136,7 +138,7 @@ index 4fdd2d8ab706ade0fc3e72661a653e20c73d8f30..6742c9b48abde8d9d6f8ff0d1ca1dfb5
              })),
          );
          return unheld.length > 0;
-@@ -3663,7 +3697,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -3730,7 +3764,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                runId: run.id,
                providerInstanceId: run.providerInstanceId,
                occurredAt: now,
@@ -145,22 +147,23 @@ index 4fdd2d8ab706ade0fc3e72661a653e20c73d8f30..6742c9b48abde8d9d6f8ff0d1ca1dfb5
              })),
          );
          return;
-@@ -4368,6 +4402,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -4463,7 +4497,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
  
    // A hold waits for a person to review what they queued. Nobody reviews messages from agents,
    // the server or scheduled tasks, so a later completed run releases those unless it was stopped.
-+  // A clean recovery continuation also releases runs held for a run in its continuation chain.
-   const releaseUnattendedHolds = Effect.fn("Orchestrator.releaseUnattendedHolds")(function* (
+-  // A retried compaction also releases the messages that only its restart held.
++  // A clean recovery or compaction continuation also releases the runs its restart held.
+   const releaseCompletedRunHolds = Effect.fn("Orchestrator.releaseCompletedRunHolds")(function* (
      threadId: ThreadId,
-     completedRunId: RunId,
-@@ -4386,12 +4421,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+     completed: OrchestrationV2Run,
+@@ -4482,12 +4516,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
      );
      // Only the newest run completing shows the thread moved past the hold; a late or
      // bookkeeping update to an older run, overtaken by a failure or Stop, does not.
 +    const latest = latestExecutedRun(projection.runs);
      if (
--      latestExecutedRun(projection.runs)?.id !== completedRunId ||
-+      latest?.id !== completedRunId ||
+-      latestExecutedRun(projection.runs)?.id !== completed.id ||
++      latest?.id !== completed.id ||
        projection.turnItems.length > 0 ||
        worktreeSetupPending(projection)
      )
@@ -178,12 +181,14 @@ index 4fdd2d8ab706ade0fc3e72661a653e20c73d8f30..6742c9b48abde8d9d6f8ff0d1ca1dfb5
      const { messages } = projection;
      const unattended = new Set(
        messages
-@@ -4399,9 +4445,45 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
-         .map((message) => message.id),
-     );
+@@ -4499,11 +4544,45 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+         ? []
+         : yield* runsHeldByCompactionRestart(threadId, completed);
      const now = yield* DateTime.now;
 -    const released = held.filter(
--      (run) => unattended.has(run.userMessageId) && run.heldWhileSnoozedOrSettled !== true,
+-      (run) =>
+-        (unattended.has(run.userMessageId) || heldByRestart.includes(run.id)) &&
+-        run.heldWhileSnoozedOrSettled !== true,
 -    );
 +    const queuedRuns = projection.runs.filter((run) => run.status === "queued");
 +    const extraQueuedMessageIds = queuedRuns
@@ -210,7 +215,7 @@ index 4fdd2d8ab706ade0fc3e72661a653e20c73d8f30..6742c9b48abde8d9d6f8ff0d1ca1dfb5
 +        if (!isUnattended) blockedByHeldUserRun = true;
 +        continue;
 +      }
-+      if (isUnattended) {
++      if (isUnattended || heldByRestart.includes(run.id)) {
 +        released.push(run);
 +        continue;
 +      }
@@ -227,7 +232,7 @@ index 4fdd2d8ab706ade0fc3e72661a653e20c73d8f30..6742c9b48abde8d9d6f8ff0d1ca1dfb5
      if (released.length === 0) return;
      yield* writeSystemEvents(
        released.map((run) => ({
-@@ -4410,7 +4492,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -4512,7 +4591,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          runId: run.id,
          providerInstanceId: run.providerInstanceId,
          occurredAt: now,
@@ -236,7 +241,7 @@ index 4fdd2d8ab706ade0fc3e72661a653e20c73d8f30..6742c9b48abde8d9d6f8ff0d1ca1dfb5
        })),
      );
    });
-@@ -15659,6 +15741,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -15890,6 +15969,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
        },
      });
      const now = yield* DateTime.now;
@@ -263,7 +268,7 @@ index 4fdd2d8ab706ade0fc3e72661a653e20c73d8f30..6742c9b48abde8d9d6f8ff0d1ca1dfb5
      yield* Effect.forEach(
        absorbed,
        ({ run }) => emitQueuedRunCancellation({ command, events, projection, run, now }),
-@@ -16853,14 +16955,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
+@@ -17107,14 +17206,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
          );
          continue;
        }
@@ -281,7 +286,7 @@ index 4fdd2d8ab706ade0fc3e72661a653e20c73d8f30..6742c9b48abde8d9d6f8ff0d1ca1dfb5
      }
      const pullRequests = thread.pullRequests ?? [];
 diff --git a/apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts b/apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts
-index 053478cc2839a7e7aa7b3e3fe6ec6c822579f8f4..718b61a0da81e2291d3a78113b7da066ed6ca81b 100644
+index 1f2763260bd91481fc056d541813b631045ad213..c2396ec1e16e8735fa2f8b2d1d2c59124e289dac 100644
 --- a/apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts
 +++ b/apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts
 @@ -1,3 +1,4 @@
@@ -289,7 +294,7 @@ index 053478cc2839a7e7aa7b3e3fe6ec6c822579f8f4..718b61a0da81e2291d3a78113b7da066
  import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
  import {
    CommandId,
-@@ -694,6 +695,75 @@ export const make = Effect.gen(function* () {
+@@ -737,6 +738,75 @@ export const make = Effect.gen(function* () {
          });
        }
        runs = runs.filter((run) => !keptRuns.some((kept) => kept.id === run.id));
@@ -365,7 +370,7 @@ index 053478cc2839a7e7aa7b3e3fe6ec6c822579f8f4..718b61a0da81e2291d3a78113b7da066
        const heldRuns = [
          ...retryableRuns,
          ...queuedRunsInDeliveryOrder({ runs: queuedRuns, messages: queuedMessages }),
-@@ -704,6 +774,10 @@ export const make = Effect.gen(function* () {
+@@ -747,6 +817,10 @@ export const make = Effect.gen(function* () {
            continue;
          }
          if (run.queueHeld === true && retryableRuns.length === 0) continue;
@@ -376,7 +381,7 @@ index 053478cc2839a7e7aa7b3e3fe6ec6c822579f8f4..718b61a0da81e2291d3a78113b7da066
          events.push({
            id: yield* allocateEventId(),
            type: "run.updated",
-@@ -715,6 +789,7 @@ export const make = Effect.gen(function* () {
+@@ -758,6 +832,7 @@ export const make = Effect.gen(function* () {
              ...run,
              status: "queued",
              queueHeld: true,
@@ -384,7 +389,7 @@ index 053478cc2839a7e7aa7b3e3fe6ec6c822579f8f4..718b61a0da81e2291d3a78113b7da066
              ...(retryableRuns.length === 0 ? {} : { queuePosition: index + 1 }),
            },
          });
-@@ -1179,13 +1254,6 @@ export const make = Effect.gen(function* () {
+@@ -1223,13 +1298,6 @@ export const make = Effect.gen(function* () {
            },
          });
        }
@@ -396,10 +401,10 @@ index 053478cc2839a7e7aa7b3e3fe6ec6c822579f8f4..718b61a0da81e2291d3a78113b7da066
 -            )
 -          : undefined;
        let processLossCount = 1;
-       // Normal upgrades must not exhaust an unfinished turn's crash allowance.
-       if (
+       let waitingRuns: ReturnType<typeof restartQueue> = {};
+       if (continuationRun && !isSettledRun(continuationRun)) {
 diff --git a/apps/server/src/orchestration-v2/runtimeLayer.test.ts b/apps/server/src/orchestration-v2/runtimeLayer.test.ts
-index 43021744edde6de90b43f18f95b8c6956bef7745..f6a88c9fb4d4f99b92bef428a819af0f711b745f 100644
+index 5068165236c836114d6b0fc9a30e3f5948b5c5b4..4a5143f6a9073b495d789fbbc2ca6921d3f7d5b2 100644
 --- a/apps/server/src/orchestration-v2/runtimeLayer.test.ts
 +++ b/apps/server/src/orchestration-v2/runtimeLayer.test.ts
 @@ -4941,6 +4941,435 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
@@ -839,7 +844,7 @@ index 43021744edde6de90b43f18f95b8c6956bef7745..f6a88c9fb4d4f99b92bef428a819af0f
      Effect.gen(function* () {
        const orchestrator = yield* Orchestrator.OrchestratorV2;
 diff --git a/apps/server/stories/RestartAndRecovery.story.ts b/apps/server/stories/RestartAndRecovery.story.ts
-index 7045d80dfe6b99e40697e936b2c66d5741a3dbbc..6e694b8004bdc63d48abd3da298da8695987ff8c 100644
+index b7695813858f12651eb221629b2c0adde004e35d..9420c36db193a678e44be9e85945815988a945da 100644
 --- a/apps/server/stories/RestartAndRecovery.story.ts
 +++ b/apps/server/stories/RestartAndRecovery.story.ts
 @@ -110,7 +110,7 @@ describe("Spec: Server Restart Continuation & Recovery", () => {
@@ -874,10 +879,10 @@ index 7045d80dfe6b99e40697e936b2c66d5741a3dbbc..6e694b8004bdc63d48abd3da298da869
      },
    );
 diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
-index ae20810b1b45818fc246fc97520118eb01221d14..1d64fac4918dedc2b070f8e088289cb751e7e251 100644
+index 098cbd3e49ee1756c03a613eb930d6cbe69cb94c..827749a5106a9ce21a36af663f88f970db6007fd 100644
 --- a/apps/web/src/components/ChatView.tsx
 +++ b/apps/web/src/components/ChatView.tsx
-@@ -3915,6 +3915,13 @@ export default function ChatView(props: ChatViewProps) {
+@@ -3927,6 +3927,13 @@ export default function ChatView(props: ChatViewProps) {
            editingRunId={queuedRunEdit.editingRunId}
            isSavingEdit={queuedRunEdit.isSaving}
            workspaceMissing={missingWorkspace !== null}
@@ -1153,10 +1158,10 @@ index 7cf833d88d79d18a9bad22a02dbe4b19b77e5a47..d3ccedcfa41c73fd99afb36c4a4ee431
          {visibleItems.map((item, position) => {
            const previewText = isAttachmentOnlyBootstrapPrompt(item.text)
 diff --git a/apps/web/src/i18n/translations/de.json b/apps/web/src/i18n/translations/de.json
-index 1699583fac5aded9e77ce33592328efd5c246f01..1d954ef0c8f3d46e1702a65701410ce113de8bfa 100644
+index 684dd6e9f8dff490a4e08567155fe94f5704085e..99a7428acbe829513aebddb542026656a6e59548 100644
 --- a/apps/web/src/i18n/translations/de.json
 +++ b/apps/web/src/i18n/translations/de.json
-@@ -3141,6 +3141,7 @@
+@@ -3142,6 +3142,7 @@
    "48b6684ebd5e0190": "Verfügbar, sobald der Worktree des Threads eingerichtet ist.",
    "f8abce94738017ae": "Kontext konnte nicht komprimiert werden.",
    "b5c3bd0f05b3cde3": "Der Chat kann gerade keine Eingaben annehmen.",
@@ -1203,10 +1208,10 @@ index 1699583fac5aded9e77ce33592328efd5c246f01..1d954ef0c8f3d46e1702a65701410ce1
    "0a390286be34ef82": "Wird gespeichert",
    "aa48b4d278b7fae5": "Wird im Eingabefeld bearbeitet",
 diff --git a/apps/web/src/i18n/translations/en.json b/apps/web/src/i18n/translations/en.json
-index 7cb00c3855159e9fbbd80892e2a37005b7d5d4a7..26ea18cc0ff308f5081b806bdf13efb0e55679af 100644
+index 633397d5d8c3fdad10f16eb7b2813297a2c7cab2..8f1fabb3c966535a59b309063881554d34894b0f 100644
 --- a/apps/web/src/i18n/translations/en.json
 +++ b/apps/web/src/i18n/translations/en.json
-@@ -2545,6 +2545,7 @@
+@@ -2546,6 +2546,7 @@
    "48b6684ebd5e0190": "Available once the thread's worktree is set up.",
    "f8abce94738017ae": "Failed to compact context.",
    "b5c3bd0f05b3cde3": "The chat isn't ready to accept input right now.",
@@ -1253,10 +1258,10 @@ index 7cb00c3855159e9fbbd80892e2a37005b7d5d4a7..26ea18cc0ff308f5081b806bdf13efb0
    "0a390286be34ef82": "Saving",
    "aa48b4d278b7fae5": "Editing in the composer",
 diff --git a/apps/web/src/i18n/translations/es.json b/apps/web/src/i18n/translations/es.json
-index d52203fe722025555cc7802b4456fa26866be0a5..060a96fc6c347e3837422201fe7f993577ad9425 100644
+index 5157e04ca06cc9740fcfa0df3388278682ff8e60..ac8b9b1bbe3dac7cf045c0c66ea11ff8cb74bc3d 100644
 --- a/apps/web/src/i18n/translations/es.json
 +++ b/apps/web/src/i18n/translations/es.json
-@@ -3027,6 +3027,7 @@
+@@ -3028,6 +3028,7 @@
    "48b6684ebd5e0190": "Disponible cuando el worktree del hilo esté configurado.",
    "f8abce94738017ae": "No se pudo compactar el contexto.",
    "b5c3bd0f05b3cde3": "El chat no está listo para aceptar entradas ahora mismo.",
@@ -1303,10 +1308,10 @@ index d52203fe722025555cc7802b4456fa26866be0a5..060a96fc6c347e3837422201fe7f9935
    "0a390286be34ef82": "Guardando",
    "aa48b4d278b7fae5": "Editando en el cuadro de mensaje",
 diff --git a/apps/web/src/i18n/translations/fr.json b/apps/web/src/i18n/translations/fr.json
-index 258cd6975ef5d301c68c15a3133d40debcac1b59..da12c711d87a98f92906dae0fadc61497e6000b4 100644
+index 57a969f177bec315cce22fc94c13473f6bbb8430..532d2351f8abc16e387cd38e0a982c40f7b4b453 100644
 --- a/apps/web/src/i18n/translations/fr.json
 +++ b/apps/web/src/i18n/translations/fr.json
-@@ -3053,6 +3053,7 @@
+@@ -3054,6 +3054,7 @@
    "48b6684ebd5e0190": "Disponible une fois le worktree du fil configuré.",
    "f8abce94738017ae": "Échec du compactage du contexte.",
    "b5c3bd0f05b3cde3": "La discussion n’est pas prête à recevoir une saisie pour le moment.",
@@ -1353,10 +1358,10 @@ index 258cd6975ef5d301c68c15a3133d40debcac1b59..da12c711d87a98f92906dae0fadc6149
    "0a390286be34ef82": "Enregistrement",
    "aa48b4d278b7fae5": "Modification dans la zone de saisie",
 diff --git a/apps/web/src/i18n/translations/ja.json b/apps/web/src/i18n/translations/ja.json
-index f80a3dde8892f31d12e61d896ed464ea080ccac2..ec7ee0445b559ca6034a5bb89c751a436aca5140 100644
+index 9049a2389e462705e7aa7ee15cbe6915a23c0864..297f9632c4dc79453089fe358f0c4da6a1d227bf 100644
 --- a/apps/web/src/i18n/translations/ja.json
 +++ b/apps/web/src/i18n/translations/ja.json
-@@ -3067,6 +3067,7 @@
+@@ -3068,6 +3068,7 @@
    "48b6684ebd5e0190": "スレッドのワークツリーの準備ができると利用できます。",
    "f8abce94738017ae": "コンテキストを圧縮できませんでした。",
    "b5c3bd0f05b3cde3": "チャットは現在入力を受け付けられません。",
@@ -1403,10 +1408,10 @@ index f80a3dde8892f31d12e61d896ed464ea080ccac2..ec7ee0445b559ca6034a5bb89c751a43
    "0a390286be34ef82": "保存中",
    "aa48b4d278b7fae5": "入力欄で編集中",
 diff --git a/apps/web/src/i18n/translations/ko.json b/apps/web/src/i18n/translations/ko.json
-index c3768c232036d9af77bf62c60c5c9ad3ab7d3d58..118fe496d8e81897e9b916d00846b187e439a100 100644
+index 4b3a1e29d6c9c116f16535eb59f794fdd382c2d8..9ba854c1b762662f39efa8f224382315d78be4f3 100644
 --- a/apps/web/src/i18n/translations/ko.json
 +++ b/apps/web/src/i18n/translations/ko.json
-@@ -2375,6 +2375,7 @@
+@@ -2376,6 +2376,7 @@
    "48b6684ebd5e0190": "스레드의 워크트리가 설정되면 사용할 수 있습니다.",
    "f8abce94738017ae": "컨텍스트를 압축하지 못했습니다.",
    "b5c3bd0f05b3cde3": "지금은 채팅에서 입력을 받을 수 없습니다.",
@@ -1453,10 +1458,10 @@ index c3768c232036d9af77bf62c60c5c9ad3ab7d3d58..118fe496d8e81897e9b916d00846b187
    "0a390286be34ef82": "저장하는 중",
    "aa48b4d278b7fae5": "입력창에서 편집하는 중",
 diff --git a/apps/web/src/i18n/translations/pl.json b/apps/web/src/i18n/translations/pl.json
-index 04ac3702334bb60ae0e58ad5da137e5ec999b1ef..83659b186c2ebe2141d2ba45c39a2fa17a93f6dd 100644
+index c1d96a81272f0a9204c790a8b32cc4b88defa4cb..fa942987cd1e0f2b79ec7cdc79264c96d5475ea3 100644
 --- a/apps/web/src/i18n/translations/pl.json
 +++ b/apps/web/src/i18n/translations/pl.json
-@@ -3493,6 +3493,7 @@
+@@ -3494,6 +3494,7 @@
    "48b6684ebd5e0190": "Dostępne po skonfigurowaniu worktree wątku.",
    "f8abce94738017ae": "Nie udało się skompaktować kontekstu.",
    "b5c3bd0f05b3cde3": "Czat nie jest teraz gotowy do przyjmowania danych wejściowych.",
@@ -1503,10 +1508,10 @@ index 04ac3702334bb60ae0e58ad5da137e5ec999b1ef..83659b186c2ebe2141d2ba45c39a2fa1
    "0a390286be34ef82": "Zapisywanie",
    "aa48b4d278b7fae5": "Edytowanie w kompozytorze",
 diff --git a/apps/web/src/i18n/translations/pt-BR.json b/apps/web/src/i18n/translations/pt-BR.json
-index b668378c46eef59a1922e358414fee4cd3186067..459eb874e7a8c74296fbdf5c3d924444180d9df0 100644
+index 2f34f27a7a39470c2071db9c430ababaa2f30be9..6aa61034760d7b239ba36e7cbbdc408976cad264 100644
 --- a/apps/web/src/i18n/translations/pt-BR.json
 +++ b/apps/web/src/i18n/translations/pt-BR.json
-@@ -2991,6 +2991,7 @@
+@@ -2992,6 +2992,7 @@
    "48b6684ebd5e0190": "Disponível quando o worktree da thread estiver configurado.",
    "f8abce94738017ae": "Falha ao compactar o contexto.",
    "b5c3bd0f05b3cde3": "O chat não está pronto para receber entrada agora.",
@@ -1553,10 +1558,10 @@ index b668378c46eef59a1922e358414fee4cd3186067..459eb874e7a8c74296fbdf5c3d924444
    "0a390286be34ef82": "Salvando",
    "aa48b4d278b7fae5": "Editando no editor de mensagens",
 diff --git a/apps/web/src/i18n/translations/ru.json b/apps/web/src/i18n/translations/ru.json
-index 35a5cbc2fc224f90ea2753bff6194cf3e1a07651..8b414dce99e53ce9f13cfccbcab9c1cde5e722f3 100644
+index d64b088b4cfd1a399d1eaf9906e60e6e1c7be618..c8e8828d818fbc87baf7fa42879d0c0c199a08cf 100644
 --- a/apps/web/src/i18n/translations/ru.json
 +++ b/apps/web/src/i18n/translations/ru.json
-@@ -3279,6 +3279,7 @@
+@@ -3280,6 +3280,7 @@
    "48b6684ebd5e0190": "Доступно после настройки рабочего дерева треда.",
    "f8abce94738017ae": "Не удалось сжать контекст.",
    "b5c3bd0f05b3cde3": "Чат сейчас не готов принимать ввод.",
@@ -1603,10 +1608,10 @@ index 35a5cbc2fc224f90ea2753bff6194cf3e1a07651..8b414dce99e53ce9f13cfccbcab9c1cd
    "0a390286be34ef82": "Сохранение",
    "aa48b4d278b7fae5": "Редактируется в поле ввода",
 diff --git a/apps/web/src/i18n/translations/sv.json b/apps/web/src/i18n/translations/sv.json
-index 8583c3e2e9748eb59748fba85a5a3c61d2f01ea0..75726b36300fe8931ffb58a69bdab7e9a34af36c 100644
+index d56b0db4609ad41657a524e76d78aa2e8e6ac67e..d32beb693056d16807254292fc97067427b47e06 100644
 --- a/apps/web/src/i18n/translations/sv.json
 +++ b/apps/web/src/i18n/translations/sv.json
-@@ -2797,6 +2797,7 @@
+@@ -2798,6 +2798,7 @@
    "48b6684ebd5e0190": "Tillgängligt när trådens worktree har konfigurerats.",
    "f8abce94738017ae": "Det gick inte att komprimera kontexten.",
    "b5c3bd0f05b3cde3": "Chatten kan inte ta emot inmatning just nu.",
@@ -1653,10 +1658,10 @@ index 8583c3e2e9748eb59748fba85a5a3c61d2f01ea0..75726b36300fe8931ffb58a69bdab7e9
    "0a390286be34ef82": "Sparar",
    "aa48b4d278b7fae5": "Redigeras i inmatningsfältet",
 diff --git a/apps/web/src/i18n/translations/zh.json b/apps/web/src/i18n/translations/zh.json
-index 180d8a925e19b5d13fb6600d4e0ebfe8963a2cd0..dc6e24cb87b0b6362b667f7a47f7cb59d6ba7b6e 100644
+index d31fb10139be44f4abe338354ec4824538f7a08b..eb477c36fe61cad88939f89b940f836589222adf 100644
 --- a/apps/web/src/i18n/translations/zh.json
 +++ b/apps/web/src/i18n/translations/zh.json
-@@ -2172,6 +2172,7 @@
+@@ -2173,6 +2173,7 @@
    "48b6684ebd5e0190": "会话的工作树设置完成后可用。",
    "f8abce94738017ae": "无法压缩上下文。",
    "b5c3bd0f05b3cde3": "聊天当前无法接收输入。",
@@ -1703,10 +1708,10 @@ index 180d8a925e19b5d13fb6600d4e0ebfe8963a2cd0..dc6e24cb87b0b6362b667f7a47f7cb59
    "0a390286be34ef82": "正在保存",
    "aa48b4d278b7fae5": "正在输入框中编辑",
 diff --git a/packages/contracts/src/orchestrationV2.ts b/packages/contracts/src/orchestrationV2.ts
-index 8e29a3887dcffd7352c011785032f075f51adb83..faa0c9bc01c0a1fe0550a6a6c9b06bef993fa7ae 100644
+index d28a220a7a226d1b81890b861d0f103bf1d933e4..8337b29e53bb04bf64651c30ddf7fac2a5e4b2bc 100644
 --- a/packages/contracts/src/orchestrationV2.ts
 +++ b/packages/contracts/src/orchestrationV2.ts
-@@ -1001,6 +1001,7 @@ export const OrchestrationV2Run = Schema.Struct({
+@@ -1005,6 +1005,7 @@ export const OrchestrationV2Run = Schema.Struct({
    queuePosition: Schema.optional(Schema.NullOr(PositiveInt)),
    queueHeld: Schema.optional(Schema.Boolean),
    heldWhileSnoozedOrSettled: Schema.optional(Schema.Literal(true)),

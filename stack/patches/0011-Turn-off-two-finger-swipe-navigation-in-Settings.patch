@@ -107,14 +107,16 @@ Port to 3419a689e7: DesktopWindow.test.ts conflicted because this commit's copy 
 Port to 19fcd0ed0b: DesktopWindow.test.ts conflicted only in context: upstream's new window case and this commit's swipe cases both stay. The change itself is unchanged. The web catalogs under src/i18n/translations are regenerated with gt generate for this commit's strings; new keys carry their English text in every locale.
 
 Port to bd4434deca: historySwipeNavigation sits beside upstream's keepRunningInTray; AppSidebarLayout.tsx follows upstream's smaller props.
+
+Port to 9148f743da8: Gate renderer Back/Forward menu actions instead of Electron history, update swipe assertions and register the Navigation settings subsection.
 ---
  apps/desktop/src/window/DesktopWindow.test.ts | 86 ++++++++++++++++++-
- apps/desktop/src/window/DesktopWindow.ts      | 24 +++++-
+ apps/desktop/src/window/DesktopWindow.ts      | 25 +++++-
  .../AppSidebarLayout.browser.test.tsx         | 64 +++++++++++++-
  apps/web/src/components/AppSidebarLayout.tsx  |  3 +-
  .../components/settings/SettingsPanels.tsx    | 33 +++++++
  .../settings/settingsSearch.test.ts           | 16 ++++
- .../src/components/settings/settingsSearch.ts |  9 ++
+ .../src/components/settings/settingsSearch.ts | 10 +++
  apps/web/src/i18n/translations/de.json        |  4 +
  apps/web/src/i18n/translations/en.json        |  4 +
  apps/web/src/i18n/translations/es.json        |  4 +
@@ -128,10 +130,10 @@ Port to bd4434deca: historySwipeNavigation sits beside upstream's keepRunningInT
  apps/web/src/i18n/translations/zh.json        |  4 +
  packages/contracts/src/settings.test.ts       | 15 ++++
  packages/contracts/src/settings.ts            |  1 +
- 20 files changed, 288 insertions(+), 7 deletions(-)
+ 20 files changed, 288 insertions(+), 9 deletions(-)
 
 diff --git a/apps/desktop/src/window/DesktopWindow.test.ts b/apps/desktop/src/window/DesktopWindow.test.ts
-index 42d7800cc380f7f13f9dc079f6c0e47f1922eff6..41651e0dbce63df899a8dfdc1e86e6d224f1f553 100644
+index 107d747be3f45edffba0cf6988e7230558f4bda2..7ff2832fc328541c7125a09b9c4db29c4606cb03 100644
 --- a/apps/desktop/src/window/DesktopWindow.test.ts
 +++ b/apps/desktop/src/window/DesktopWindow.test.ts
 @@ -1,8 +1,11 @@
@@ -146,6 +148,15 @@ index 42d7800cc380f7f13f9dc079f6c0e47f1922eff6..41651e0dbce63df899a8dfdc1e86e6d2
  import * as Layer from "effect/Layer";
  import * as Option from "effect/Option";
  import * as Ref from "effect/Ref";
+@@ -52,7 +55,7 @@ import * as ElectronPowerMonitor from "../electron/ElectronPowerMonitor.ts";
+ import * as ElectronShell from "../electron/ElectronShell.ts";
+ import * as ElectronTheme from "../electron/ElectronTheme.ts";
+ import * as ElectronWindow from "../electron/ElectronWindow.ts";
+-import { QUIT_SHORTCUT_CHANNEL, SNAP_SHOT_EVENT_CHANNEL } from "../ipc/channels.ts";
++import { QUIT_SHORTCUT_CHANNEL, SNAP_SHOT_EVENT_CHANNEL, MENU_ACTION_CHANNEL } from "../ipc/channels.ts";
+ import * as DesktopServerExposure from "../backend/DesktopServerExposure.ts";
+ import * as DesktopWindow from "./DesktopWindow.ts";
+ import { QUIT_HOLD_DURATION_MS } from "./QuitHold.ts";
 @@ -76,7 +79,7 @@ const environmentInput = {
  } satisfies DesktopEnvironment.MakeDesktopEnvironmentInput;
  
@@ -155,7 +166,7 @@ index 42d7800cc380f7f13f9dc079f6c0e47f1922eff6..41651e0dbce63df899a8dfdc1e86e6d2
    const webContentsListeners = new Map<string, (...args: readonly unknown[]) => void>();
    let zoomLevel = 0;
    const webContents = {
-@@ -256,6 +259,7 @@ function layerTest(input: {
+@@ -250,6 +253,7 @@ function layerTest(input: {
    readonly mainWindow: Ref.Ref<Option.Option<Electron.BrowserWindow>>;
    readonly createdWindowOptions?: Electron.BrowserWindowConstructorOptions[];
    readonly desktopSettings?: DesktopAppSettings.DesktopSettings;
@@ -163,7 +174,7 @@ index 42d7800cc380f7f13f9dc079f6c0e47f1922eff6..41651e0dbce63df899a8dfdc1e86e6d2
    readonly mainWindowBoundsUpdates?: DesktopAppSettings.DesktopWindowBounds[];
    readonly mainWindowMaximizedUpdates?: boolean[];
    readonly beforeMainWindowBoundsUpdate?: (
-@@ -365,7 +369,9 @@ function layerTest(input: {
+@@ -359,7 +363,9 @@ function layerTest(input: {
            ? layerDesktopEnvironment
            : layerDesktopEnvironmentFor(input.platform),
          layerDesktopAppSettings,
@@ -174,12 +185,12 @@ index 42d7800cc380f7f13f9dc079f6c0e47f1922eff6..41651e0dbce63df899a8dfdc1e86e6d2
          layerDesktopServerExposure,
          DesktopState.layer,
          layerElectronApp,
-@@ -1433,4 +1439,80 @@ describe("DesktopWindow", () => {
+@@ -1426,4 +1432,78 @@ describe("DesktopWindow", () => {
          );
        }),
    );
 +
-+  it.effect("maps macOS horizontal swipes to available history navigation", () =>
++  it.effect("maps enabled macOS horizontal swipes to renderer navigation", () =>
 +    Effect.gen(function* () {
 +      const fakeWindow = makeFakeBrowserWindow();
 +      const createCount = yield* Ref.make(0);
@@ -204,13 +215,16 @@ index 42d7800cc380f7f13f9dc079f6c0e47f1922eff6..41651e0dbce63df899a8dfdc1e86e6d2
 +        if (!swipe) return;
 +        const sendSwipe = (direction: string) =>
 +          Effect.promise(() => Promise.resolve(swipe({}, direction)));
-+        const history = fakeWindow.navigationHistory;
++        const sentActions = (action: string) =>
++          fakeWindow.send.mock.calls.filter(
++            ([channel, sent]) => channel === MENU_ACTION_CHANNEL && sent === action,
++          );
 +
 +        yield* sendSwipe("left");
-+        assert.equal(history.goBack.mock.calls.length, 1);
-+        assert.equal(history.goForward.mock.calls.length, 0);
++        assert.equal(sentActions("navigation.back").length, 1);
++        assert.equal(sentActions("navigation.forward").length, 0);
 +        yield* sendSwipe("right");
-+        assert.equal(history.goForward.mock.calls.length, 1);
++        assert.equal(sentActions("navigation.forward").length, 1);
 +
 +        yield* Ref.set(
 +          settings,
@@ -218,8 +232,8 @@ index 42d7800cc380f7f13f9dc079f6c0e47f1922eff6..41651e0dbce63df899a8dfdc1e86e6d2
 +        );
 +        yield* sendSwipe("left");
 +        yield* sendSwipe("right");
-+        assert.equal(history.goBack.mock.calls.length, 1);
-+        assert.equal(history.goForward.mock.calls.length, 1);
++        assert.equal(sentActions("navigation.back").length, 1);
++        assert.equal(sentActions("navigation.forward").length, 1);
 +
 +        yield* Ref.set(
 +          settings,
@@ -227,45 +241,41 @@ index 42d7800cc380f7f13f9dc079f6c0e47f1922eff6..41651e0dbce63df899a8dfdc1e86e6d2
 +        );
 +        yield* sendSwipe("left");
 +        yield* sendSwipe("right");
-+        assert.equal(history.goBack.mock.calls.length, 2);
-+        assert.equal(history.goForward.mock.calls.length, 2);
++        assert.equal(sentActions("navigation.back").length, 2);
++        assert.equal(sentActions("navigation.forward").length, 2);
 +
 +        yield* sendSwipe("up");
 +        yield* sendSwipe("down");
-+        history.canGoBack.mockReturnValue(false);
-+        history.canGoForward.mockReturnValue(false);
-+        yield* sendSwipe("left");
-+        yield* sendSwipe("right");
-+        assert.equal(history.goBack.mock.calls.length, 2);
-+        assert.equal(history.goForward.mock.calls.length, 2);
++        assert.equal(sentActions("navigation.back").length, 2);
++        assert.equal(sentActions("navigation.forward").length, 2);
 +
 +        const readStarted = yield* Deferred.make<void>();
 +        const finishRead = yield* Deferred.make<void>();
 +        beforeRead = Deferred.succeed(readStarted, undefined).pipe(
 +          Effect.andThen(Deferred.await(finishRead)),
 +        );
-+        history.canGoBack.mockReturnValue(true);
 +        const pendingSwipe = yield* sendSwipe("left").pipe(Effect.forkChild);
 +        yield* Deferred.await(readStarted);
 +        fakeWindow.isDestroyed.mockReturnValue(true);
 +        yield* Deferred.succeed(finishRead, undefined);
 +        yield* Fiber.join(pendingSwipe);
-+        assert.equal(history.goBack.mock.calls.length, 2);
++        assert.equal(sentActions("navigation.back").length, 2);
 +      }).pipe(Effect.provide(layer));
 +    }),
 +  );
  });
 diff --git a/apps/desktop/src/window/DesktopWindow.ts b/apps/desktop/src/window/DesktopWindow.ts
-index ce8d510049771019091f53bee39dc868f47943f8..e9b4631b22e40f55666c827b7a8f2ccfd2774397 100644
+index 7b106bd8b54fbc9f8b1038635525d35bfd590130..89fc59ba51ff7599ae2004f9353f77a6c4b32e7c 100644
 --- a/apps/desktop/src/window/DesktopWindow.ts
 +++ b/apps/desktop/src/window/DesktopWindow.ts
-@@ -1218,9 +1218,27 @@ export const make = Effect.gen(function* () {
+@@ -1219,10 +1219,27 @@ export const make = Effect.gen(function* () {
        fitUnmaximizedWindowAfterDisplayRemoval(window, () => lastDisplayId);
        // Mouse drivers can deliver Back/Forward as macOS swipe gestures instead of buttons.
        window.on("swipe", (_event, direction) => {
--        const history = window.webContents.navigationHistory;
--        if (direction === "left" && history.canGoBack()) history.goBack();
--        else if (direction === "right" && history.canGoForward()) history.goForward();
+-        // The page moves itself: webContents history also counts pages visited inside HTML files.
+-        if (direction === "left") window.webContents.send(MENU_ACTION_CHANNEL, "navigation.back");
+-        else if (direction === "right")
+-          window.webContents.send(MENU_ACTION_CHANNEL, "navigation.forward");
 +        if (direction !== "left" && direction !== "right") return;
 +        return runPromise(
 +          Effect.gen(function* () {
@@ -278,9 +288,9 @@ index ce8d510049771019091f53bee39dc868f47943f8..e9b4631b22e40f55666c827b7a8f2ccf
 +                : DEFAULT_CLIENT_SETTINGS.historySwipeNavigation)
 +            )
 +              return;
-+            const history = window.webContents.navigationHistory;
-+            if (direction === "left" && history.canGoBack()) history.goBack();
-+            else if (direction === "right" && history.canGoForward()) history.goForward();
++            if (direction === "left")
++              window.webContents.send(MENU_ACTION_CHANNEL, "navigation.back");
++            else window.webContents.send(MENU_ACTION_CHANNEL, "navigation.forward");
 +          }).pipe(
 +            Effect.catch((error) =>
 +              logWindowWarning("failed to read swipe navigation preference", { error }),
@@ -389,10 +399,10 @@ index aaa425bb741f0b222cba19a53129fd1910945035..85d482682ac0a3fc6f2c3691945505b7
 +  );
 +});
 diff --git a/apps/web/src/components/AppSidebarLayout.tsx b/apps/web/src/components/AppSidebarLayout.tsx
-index 68b227382ddda1822642dbdecb7e53260b06c77c..76602ab8671fa11331ad4dd1c651c87c118343f5 100644
+index c610de97b635b5756ed37d18f76d92022e10973f..74bd93e3bb3c0e7ddbae213cd0407a954c6519fb 100644
 --- a/apps/web/src/components/AppSidebarLayout.tsx
 +++ b/apps/web/src/components/AppSidebarLayout.tsx
-@@ -434,6 +434,7 @@ export function AppSidebarLayout({
+@@ -435,6 +435,7 @@ export function AppSidebarLayout({
    showSidebar?: boolean;
  }) {
    const gt = useGT();
@@ -400,7 +410,7 @@ index 68b227382ddda1822642dbdecb7e53260b06c77c..76602ab8671fa11331ad4dd1c651c87c
    const [sidebarRouteReveal] = useState<SidebarRouteReveal>(() => ({
      observedKey: null,
      pendingKey: null,
-@@ -522,7 +523,7 @@ export function AppSidebarLayout({
+@@ -523,7 +524,7 @@ export function AppSidebarLayout({
          <BackgroundThreadAnnouncer />
          <RecentThreadSwitcher />
          <SidebarControl showSidebar={showSidebar} />
@@ -410,7 +420,7 @@ index 68b227382ddda1822642dbdecb7e53260b06c77c..76602ab8671fa11331ad4dd1c651c87c
      </PanelAnimationSuppressionProvider>
    );
 diff --git a/apps/web/src/components/settings/SettingsPanels.tsx b/apps/web/src/components/settings/SettingsPanels.tsx
-index cc417922ae6c93ac7a36f31094b0a2e91450b634..0a9d7af0119db8ab0b55aa4f58e38e6f0e337195 100644
+index d56d0e18dfd2703a47f4a95431232ea253aab57f..266b7c2c1548bca450988807e943ce51a85fa460 100644
 --- a/apps/web/src/components/settings/SettingsPanels.tsx
 +++ b/apps/web/src/components/settings/SettingsPanels.tsx
 @@ -662,6 +662,9 @@ export function useSettingsRestore(onRestored?: () => void) {
@@ -431,12 +441,12 @@ index cc417922ae6c93ac7a36f31094b0a2e91450b634..0a9d7af0119db8ab0b55aa4f58e38e6f
        textGenerationModelSelection: DEFAULT_UNIFIED_SETTINGS.textGenerationModelSelection,
        threadTitleInstructions: DEFAULT_UNIFIED_SETTINGS.threadTitleInstructions,
        sidebarRowLayout: DEFAULT_UNIFIED_SETTINGS.sidebarRowLayout,
-@@ -1058,6 +1062,35 @@ export function GeneralSettingsPanel() {
+@@ -1059,6 +1063,35 @@ export function GeneralSettingsPanel() {
          />
        </SettingsSection>
  
 +      {isElectron ? (
-+        <SettingsSection id="navigation" title={gt`Navigation`}>
++        <SettingsSection {...subsection("navigation")}>
 +          <SettingsRow
 +            {...setting("history-swipe-navigation")}
 +            description={gt`Two-finger horizontal swipes move through your thread history. Turn off if a mouse with a horizontal wheel switches threads by accident.`}
@@ -464,14 +474,14 @@ index cc417922ae6c93ac7a36f31094b0a2e91450b634..0a9d7af0119db8ab0b55aa4f58e38e6f
 +        </SettingsSection>
 +      ) : null}
 +
-       <SettingsSection id="confirmations" title={gt`Confirmations`}>
+       <SettingsSection {...subsection("confirmations")}>
          <SettingsRow
            {...setting("unpin-confirmation")}
 diff --git a/apps/web/src/components/settings/settingsSearch.test.ts b/apps/web/src/components/settings/settingsSearch.test.ts
-index bd0ef4474d933efa42fd883c1ba6e9125f0ded7b..930b3c35176075d065c1b9a8b6e9ef7ddf096675 100644
+index 9c71d7838aa02b83f26b37d1583c7d327b8e0d17..6f394d959f704ea7583a3094316308d523bc97e8 100644
 --- a/apps/web/src/components/settings/settingsSearch.test.ts
 +++ b/apps/web/src/components/settings/settingsSearch.test.ts
-@@ -108,6 +108,22 @@ describe("searchSettings", () => {
+@@ -135,6 +135,22 @@ describe("searchSettings", () => {
      ).toEqual(["network-access", "connections-environment"]);
    });
  
@@ -495,11 +505,11 @@ index bd0ef4474d933efa42fd883c1ba6e9125f0ded7b..930b3c35176075d065c1b9a8b6e9ef7d
      const available = filterAvailableSettingsSearchItems({
        hasCloudPublicConfig: false,
 diff --git a/apps/web/src/components/settings/settingsSearch.ts b/apps/web/src/components/settings/settingsSearch.ts
-index 937a1392581e970648c4fb183a8d493bd87479d0..fa61a054ce5348631d19b54573f32f1f54a7478a 100644
+index 0fd198c2aa553519da0d96d53c76e175458f3798..920dd6b095568eda01bf55b55ce0e23310d8a74b 100644
 --- a/apps/web/src/components/settings/settingsSearch.ts
 +++ b/apps/web/src/components/settings/settingsSearch.ts
-@@ -1167,6 +1167,15 @@ const SETTINGS_SEARCH_ITEMS = [
-     ],
+@@ -1175,6 +1175,15 @@ const SETTINGS_ROWS = [
+     searchTerms: [msg("confirmation desktop app exit direct hold double click press twice")],
      desktopOnly: true,
    },
 +  {
@@ -514,11 +524,19 @@ index 937a1392581e970648c4fb183a8d493bd87479d0..fa61a054ce5348631d19b54573f32f1f
    {
      id: "text-generation-model",
      title: msg("Text generation model"),
+@@ -1836,6 +1845,7 @@ export type SettingsSearchItemId = (typeof SETTINGS_ROWS)[number]["id"];
+ 
+ // Panels take their section headings from here, so search finds each row by the heading shown above it.
+ const SETTINGS_SUBSECTIONS = {
++  navigation: { title: msg("Navigation"), rows: ["history-swipe-navigation"] },
+   notifications: {
+     title: msg("Notifications"),
+     rows: [
 diff --git a/apps/web/src/i18n/translations/de.json b/apps/web/src/i18n/translations/de.json
-index 547796f28d1ff72b5a6aa755c932a43558a6b18e..00210245372c1adf1c5be3cac676f7cb7c41a7f3 100644
+index c45d7b67820581a7f9275c18096d3e92445f4df1..cbb7d625e13532dd5a816098f690f08ce5330a64 100644
 --- a/apps/web/src/i18n/translations/de.json
 +++ b/apps/web/src/i18n/translations/de.json
-@@ -10532,6 +10532,7 @@
+@@ -10536,6 +10536,7 @@
    "ce96b983f10b7034": "Bestätigung beim Schließen von Terminals",
    "e339939e626a458a": "Löschen bestätigen",
    "37332cedde655a07": "Tastenkürzel zum Beenden",
@@ -526,7 +544,7 @@ index 547796f28d1ff72b5a6aa755c932a43558a6b18e..00210245372c1adf1c5be3cac676f7cb
    "80689a0dc7d82e6c": "Anweisungen für Thread-Titel",
    "3536e53c8aeccfaa": "Standardeinstellungen wiederherstellen?",
    "921adb918d97c345": ["Dadurch wird zurückgesetzt: ", ["settings"], "."],
-@@ -10542,6 +10543,8 @@
+@@ -10546,6 +10547,8 @@
    "dc07aa37cbf0c321": "Projektgruppierung",
    "2d56fec612cd7754": "Projektreihenfolge auf Standard zurücksetzen",
    "a5169b903d6a9126": "Bereich „In Arbeit“ auf Standard zurücksetzen",
@@ -535,7 +553,7 @@ index 547796f28d1ff72b5a6aa755c932a43558a6b18e..00210245372c1adf1c5be3cac676f7cb
    "3ab816eed991790d": "Bestätigungen",
    "4eb6ec087020ac5a": "Bestätigung beim Loslösen auf Standard zurücksetzen",
    "9bbc5272ef9e9c14": "Loslösen von Threads bestätigen",
-@@ -11991,6 +11994,7 @@
+@@ -11998,6 +12001,7 @@
    "0c4d2d7a98d21e38": "vorher fragen thread zweiter klick inline aktion",
    "897996e9c77ad677": "vorher fragen thread chatverlauf",
    "d5a157cc8a5c372f": "bestätigung desktop app beenden direkt halten doppelklick zweimal drücken",
@@ -544,10 +562,10 @@ index 547796f28d1ff72b5a6aa755c932a43558a6b18e..00210245372c1adf1c5be3cac676f7cb
    "d503b7b5c884e329": "generierte thread-titel prompt benutzerdefiniert stil benennung umbenennen neu generieren",
    "4a586e2689f2d497": "info nach updates suchen herunterladen installieren upgrade version",
 diff --git a/apps/web/src/i18n/translations/en.json b/apps/web/src/i18n/translations/en.json
-index dec6a36161878a8496e30f913baa1c45c5f4dd98..3213e04b96c72e032eaccf9a8ea5dcc39bea8564 100644
+index 7969a85749db241d8e4ef52c33683251cd7dc959..43040b47fdbc37a77b3b998d60bc524cf83040f4 100644
 --- a/apps/web/src/i18n/translations/en.json
 +++ b/apps/web/src/i18n/translations/en.json
-@@ -9754,6 +9754,7 @@
+@@ -9758,6 +9758,7 @@
    "ce96b983f10b7034": "Terminal close confirmation",
    "e339939e626a458a": "Delete confirmation",
    "37332cedde655a07": "Quit shortcut",
@@ -555,7 +573,7 @@ index dec6a36161878a8496e30f913baa1c45c5f4dd98..3213e04b96c72e032eaccf9a8ea5dcc3
    "80689a0dc7d82e6c": "Thread title instructions",
    "3536e53c8aeccfaa": "Restore default settings?",
    "921adb918d97c345": ["This will reset: ", ["settings"], "."],
-@@ -9764,6 +9765,8 @@
+@@ -9768,6 +9769,8 @@
    "dc07aa37cbf0c321": "Project grouping",
    "2d56fec612cd7754": "Reset project order to default",
    "a5169b903d6a9126": "Reset working section to default",
@@ -564,7 +582,7 @@ index dec6a36161878a8496e30f913baa1c45c5f4dd98..3213e04b96c72e032eaccf9a8ea5dcc3
    "3ab816eed991790d": "Confirmations",
    "4eb6ec087020ac5a": "Reset unpin confirmation to default",
    "9bbc5272ef9e9c14": "Confirm thread unpinning",
-@@ -11207,6 +11210,7 @@
+@@ -11214,6 +11217,7 @@
    "0c4d2d7a98d21e38": "ask before thread second click inline action",
    "897996e9c77ad677": "ask before thread chat history",
    "d5a157cc8a5c372f": "confirmation desktop app exit direct hold double click press twice",
@@ -573,10 +591,10 @@ index dec6a36161878a8496e30f913baa1c45c5f4dd98..3213e04b96c72e032eaccf9a8ea5dcc3
    "d503b7b5c884e329": "generated thread titles prompt custom style naming rename regenerate",
    "4a586e2689f2d497": "about check for updates download install upgrade release",
 diff --git a/apps/web/src/i18n/translations/es.json b/apps/web/src/i18n/translations/es.json
-index 03f194035b4cc2c19e9aa617fb38ce88868ebde8..93b773a3bdb865a5215d2299022d53f262b692d0 100644
+index 031b1322a401a0b5dc116a72540f2cd9291af9d7..d2631180e7164de5ccbd696ae5c539c634b6af56 100644
 --- a/apps/web/src/i18n/translations/es.json
 +++ b/apps/web/src/i18n/translations/es.json
-@@ -10285,6 +10285,7 @@
+@@ -10289,6 +10289,7 @@
    "ce96b983f10b7034": "Confirmación al cerrar terminales",
    "e339939e626a458a": "Confirmación al eliminar",
    "37332cedde655a07": "Atajo para salir",
@@ -584,7 +602,7 @@ index 03f194035b4cc2c19e9aa617fb38ce88868ebde8..93b773a3bdb865a5215d2299022d53f2
    "80689a0dc7d82e6c": "Instrucciones para los títulos de hilos",
    "3536e53c8aeccfaa": "¿Restaurar los ajustes predeterminados?",
    "921adb918d97c345": ["Se restablecerá: ", ["settings"], "."],
-@@ -10295,6 +10296,8 @@
+@@ -10299,6 +10300,8 @@
    "dc07aa37cbf0c321": "Agrupación de proyectos",
    "2d56fec612cd7754": "Restablecer el orden de proyectos al valor predeterminado",
    "a5169b903d6a9126": "Restablecer la sección En curso al valor predeterminado",
@@ -593,7 +611,7 @@ index 03f194035b4cc2c19e9aa617fb38ce88868ebde8..93b773a3bdb865a5215d2299022d53f2
    "3ab816eed991790d": "Confirmaciones",
    "4eb6ec087020ac5a": "Restablecer la confirmación al desfijar al valor predeterminado",
    "9bbc5272ef9e9c14": "Confirmar al desfijar hilos",
-@@ -11737,6 +11740,7 @@
+@@ -11744,6 +11747,7 @@
    "0c4d2d7a98d21e38": "preguntar antes hilo segundo clic acción en línea",
    "897996e9c77ad677": "preguntar antes hilo historial de chat",
    "d5a157cc8a5c372f": "confirmación app de escritorio salir directo mantener doble clic pulsar dos veces",
@@ -602,10 +620,10 @@ index 03f194035b4cc2c19e9aa617fb38ce88868ebde8..93b773a3bdb865a5215d2299022d53f2
    "d503b7b5c884e329": "títulos de hilos generados prompt estilo personalizado nombres renombrar regenerar",
    "4a586e2689f2d497": "acerca de buscar actualizaciones descargar instalar actualizar versión",
 diff --git a/apps/web/src/i18n/translations/fr.json b/apps/web/src/i18n/translations/fr.json
-index 2b28626b586293b9543ea34248111214ae9d0428..e4aedd3895344f9c6c6581fca92d71065b63d3f9 100644
+index 486c5ac8d9dabba1635f3be1e3fd2977bf7cf5a0..e617721f245641a58390e5d507ce1b2a6b2fe76f 100644
 --- a/apps/web/src/i18n/translations/fr.json
 +++ b/apps/web/src/i18n/translations/fr.json
-@@ -10341,6 +10341,7 @@
+@@ -10345,6 +10345,7 @@
    "ce96b983f10b7034": "Confirmation de fermeture des terminaux",
    "e339939e626a458a": "Confirmation de la suppression",
    "37332cedde655a07": "Raccourci Quitter",
@@ -613,7 +631,7 @@ index 2b28626b586293b9543ea34248111214ae9d0428..e4aedd3895344f9c6c6581fca92d7106
    "80689a0dc7d82e6c": "Instructions pour le titre des fils",
    "3536e53c8aeccfaa": "Restaurer les paramètres par défaut ?",
    "921adb918d97c345": ["Seront réinitialisés : ", ["settings"], "."],
-@@ -10351,6 +10352,8 @@
+@@ -10355,6 +10356,8 @@
    "dc07aa37cbf0c321": "Regroupement des projets",
    "2d56fec612cd7754": "Réinitialiser l’ordre des projets à la valeur par défaut",
    "a5169b903d6a9126": "Réinitialiser la section En cours à la valeur par défaut",
@@ -622,7 +640,7 @@ index 2b28626b586293b9543ea34248111214ae9d0428..e4aedd3895344f9c6c6581fca92d7106
    "3ab816eed991790d": "Confirmations",
    "4eb6ec087020ac5a": "Réinitialiser la confirmation avant de désépingler à la valeur par défaut",
    "9bbc5272ef9e9c14": "Confirmer avant de désépingler un fil",
-@@ -11800,6 +11803,7 @@
+@@ -11807,6 +11810,7 @@
    "0c4d2d7a98d21e38": "demander avant fil second clic action en ligne",
    "897996e9c77ad677": "demander avant fil historique de discussion",
    "d5a157cc8a5c372f": "confirmation app de bureau quitter direct maintenir double clic appuyer deux fois",
@@ -631,10 +649,10 @@ index 2b28626b586293b9543ea34248111214ae9d0428..e4aedd3895344f9c6c6581fca92d7106
    "d503b7b5c884e329": "titres de fils générés prompt style personnalisé nommage renommer régénérer",
    "4a586e2689f2d497": "à propos rechercher des mises à jour télécharger installer mettre à niveau version",
 diff --git a/apps/web/src/i18n/translations/ja.json b/apps/web/src/i18n/translations/ja.json
-index afa4684d81fd0b2e83154e73cdf6c1e19829de11..7557f8697cb3ea4467e7b5f5daaa286e11b711e7 100644
+index 908ec66a3edccc414e7eff74837e27ad72b5aded..9f55ac3a09fd829ef66bfb6589c7f3e1920d9882 100644
 --- a/apps/web/src/i18n/translations/ja.json
 +++ b/apps/web/src/i18n/translations/ja.json
-@@ -10364,6 +10364,7 @@
+@@ -10368,6 +10368,7 @@
    "ce96b983f10b7034": "ターミナルを閉じる際の確認",
    "e339939e626a458a": "削除の確認",
    "37332cedde655a07": "終了ショートカット",
@@ -642,7 +660,7 @@ index afa4684d81fd0b2e83154e73cdf6c1e19829de11..7557f8697cb3ea4467e7b5f5daaa286e
    "80689a0dc7d82e6c": "スレッドタイトルの指示",
    "3536e53c8aeccfaa": "デフォルトの設定に戻しますか？",
    "921adb918d97c345": ["リセットされる項目: ", ["settings"], "。"],
-@@ -10374,6 +10375,8 @@
+@@ -10378,6 +10379,8 @@
    "dc07aa37cbf0c321": "プロジェクトのグループ化",
    "2d56fec612cd7754": "プロジェクトの並び順をデフォルトにリセット",
    "a5169b903d6a9126": "「作業中」セクションをデフォルトにリセット",
@@ -651,7 +669,7 @@ index afa4684d81fd0b2e83154e73cdf6c1e19829de11..7557f8697cb3ea4467e7b5f5daaa286e
    "3ab816eed991790d": "確認ダイアログ",
    "4eb6ec087020ac5a": "ピン留め解除の確認をデフォルトにリセット",
    "9bbc5272ef9e9c14": "スレッドのピン留め解除を確認",
-@@ -11817,6 +11820,7 @@
+@@ -11824,6 +11827,7 @@
    "0c4d2d7a98d21e38": "確認 スレッド 2 回目のクリック インライン 操作 archive",
    "897996e9c77ad677": "確認 スレッド チャット履歴 delete",
    "d5a157cc8a5c372f": "確認 デスクトップアプリ 終了 即時 長押し ダブルクリック 2 回押し quit",
@@ -660,10 +678,10 @@ index afa4684d81fd0b2e83154e73cdf6c1e19829de11..7557f8697cb3ea4467e7b5f5daaa286e
    "d503b7b5c884e329": "生成 スレッドタイトル プロンプト カスタム スタイル 命名 名前の変更 再生成 titles",
    "4a586e2689f2d497": "情報 更新を確認 アップデート ダウンロード インストール アップグレード リリース update",
 diff --git a/apps/web/src/i18n/translations/ko.json b/apps/web/src/i18n/translations/ko.json
-index 1131fd05a7c14d9f9595d5d929200498b8367154..259d339c71a5b91ade705f633785fe0f39fd7d77 100644
+index 1b25ce5b409ea1423bed11802da5f5f194935141..2bbdc96377b6b3e5247a45dde6da739d346ae7dd 100644
 --- a/apps/web/src/i18n/translations/ko.json
 +++ b/apps/web/src/i18n/translations/ko.json
-@@ -9528,6 +9528,7 @@
+@@ -9532,6 +9532,7 @@
    "ce96b983f10b7034": "터미널 닫기 확인",
    "e339939e626a458a": "삭제 확인",
    "37332cedde655a07": "종료 단축키",
@@ -671,7 +689,7 @@ index 1131fd05a7c14d9f9595d5d929200498b8367154..259d339c71a5b91ade705f633785fe0f
    "80689a0dc7d82e6c": "스레드 제목 지침",
    "3536e53c8aeccfaa": "기본 설정을 복원할까요?",
    "921adb918d97c345": ["다음 항목이 재설정됩니다: ", ["settings"], "."],
-@@ -9538,6 +9539,8 @@
+@@ -9542,6 +9543,8 @@
    "dc07aa37cbf0c321": "프로젝트 그룹화",
    "2d56fec612cd7754": "프로젝트 순서 기본값으로 재설정",
    "a5169b903d6a9126": "작업 중 섹션 기본값으로 재설정",
@@ -680,7 +698,7 @@ index 1131fd05a7c14d9f9595d5d929200498b8367154..259d339c71a5b91ade705f633785fe0f
    "3ab816eed991790d": "확인 요청",
    "4eb6ec087020ac5a": "고정 해제 확인 기본값으로 재설정",
    "9bbc5272ef9e9c14": "스레드 고정 해제 확인",
-@@ -10981,6 +10984,7 @@
+@@ -10988,6 +10991,7 @@
    "0c4d2d7a98d21e38": "스레드 확인 요청 두 번 클릭 인라인 작업",
    "897996e9c77ad677": "스레드 확인 요청 채팅 기록",
    "d5a157cc8a5c372f": "확인 데스크톱 앱 종료 바로 길게 누르기 두 번 클릭 두 번 누르기",
@@ -689,10 +707,10 @@ index 1131fd05a7c14d9f9595d5d929200498b8367154..259d339c71a5b91ade705f633785fe0f
    "d503b7b5c884e329": "생성된 스레드 제목 프롬프트 사용자 지정 스타일 이름 지정 이름 바꾸기 다시 생성",
    "4a586e2689f2d497": "정보 업데이트 확인 다운로드 설치 업그레이드 릴리스",
 diff --git a/apps/web/src/i18n/translations/pl.json b/apps/web/src/i18n/translations/pl.json
-index 04dc39059dceeac6bcd3be82bc24b50a88d263ff..6f26344a9b42ab38c514777753e997c0e2135f7f 100644
+index 64464d1384ae80980c26af952688d55ed1746350..1967a294a4877793394b92e2a910906284cfbb5f 100644
 --- a/apps/web/src/i18n/translations/pl.json
 +++ b/apps/web/src/i18n/translations/pl.json
-@@ -10962,6 +10962,7 @@
+@@ -10966,6 +10966,7 @@
    "ce96b983f10b7034": "Potwierdzenie zamknięcia terminala",
    "e339939e626a458a": "Potwierdzenie usunięcia",
    "37332cedde655a07": "Skrót wyjścia",
@@ -700,7 +718,7 @@ index 04dc39059dceeac6bcd3be82bc24b50a88d263ff..6f26344a9b42ab38c514777753e997c0
    "80689a0dc7d82e6c": "Instrukcje tytułów wątków",
    "3536e53c8aeccfaa": "Przywrócić ustawienia domyślne?",
    "921adb918d97c345": ["To zresetuje: ", ["settings"], "."],
-@@ -10972,6 +10973,8 @@
+@@ -10976,6 +10977,8 @@
    "dc07aa37cbf0c321": "Grupowanie projektów",
    "2d56fec612cd7754": "Zresetuj kolejność projektów do domyślnej",
    "a5169b903d6a9126": "Zresetuj sekcję roboczą do domyślnej",
@@ -709,7 +727,7 @@ index 04dc39059dceeac6bcd3be82bc24b50a88d263ff..6f26344a9b42ab38c514777753e997c0
    "3ab816eed991790d": "Potwierdzenia",
    "4eb6ec087020ac5a": "Zresetuj potwierdzenie odpięcia do domyślnego",
    "9bbc5272ef9e9c14": "Potwierdzaj odpinanie wątków",
-@@ -12431,6 +12434,7 @@
+@@ -12438,6 +12441,7 @@
    "0c4d2d7a98d21e38": "pytaj przed wątkiem drugie kliknięcie akcja w wierszu",
    "897996e9c77ad677": "pytaj przed wątkiem historia czatu",
    "d5a157cc8a5c372f": "potwierdzenie aplikacja desktopowa wyjście bezpośrednie przytrzymaj podwójne kliknięcie naciśnij dwukrotnie",
@@ -718,10 +736,10 @@ index 04dc39059dceeac6bcd3be82bc24b50a88d263ff..6f26344a9b42ab38c514777753e997c0
    "d503b7b5c884e329": "generowane tytuły wątków prompt własny styl nazewnictwo zmień nazwę wygeneruj ponownie",
    "4a586e2689f2d497": "o programie sprawdź aktualizacje pobierz zainstaluj uaktualnij wydanie",
 diff --git a/apps/web/src/i18n/translations/pt-BR.json b/apps/web/src/i18n/translations/pt-BR.json
-index 9a0d84d903548cb5e23ab13212e0303ff29d18be..de89b28fe0a2b0d2d6898a12a2593306b2efe11c 100644
+index fb198fb7f40679852046e1b39bf9768c5500e6aa..209dac5645e2925bbe37486f5de4e91a12e56e02 100644
 --- a/apps/web/src/i18n/translations/pt-BR.json
 +++ b/apps/web/src/i18n/translations/pt-BR.json
-@@ -10246,6 +10246,7 @@
+@@ -10250,6 +10250,7 @@
    "ce96b983f10b7034": "Confirmação ao fechar terminais",
    "e339939e626a458a": "Confirmação ao excluir",
    "37332cedde655a07": "Atalho de saída",
@@ -729,7 +747,7 @@ index 9a0d84d903548cb5e23ab13212e0303ff29d18be..de89b28fe0a2b0d2d6898a12a2593306
    "80689a0dc7d82e6c": "Instruções para o título das threads",
    "3536e53c8aeccfaa": "Restaurar as configurações padrão?",
    "921adb918d97c345": ["Isto vai redefinir: ", ["settings"], "."],
-@@ -10256,6 +10257,8 @@
+@@ -10260,6 +10261,8 @@
    "dc07aa37cbf0c321": "Agrupamento de projetos",
    "2d56fec612cd7754": "Redefinir a ordem dos projetos para o padrão",
    "a5169b903d6a9126": "Redefinir a seção Trabalhando para o padrão",
@@ -738,7 +756,7 @@ index 9a0d84d903548cb5e23ab13212e0303ff29d18be..de89b28fe0a2b0d2d6898a12a2593306
    "3ab816eed991790d": "Confirmações",
    "4eb6ec087020ac5a": "Redefinir a confirmação ao desafixar para o padrão",
    "9bbc5272ef9e9c14": "Confirmar ao desafixar threads",
-@@ -11699,6 +11702,7 @@
+@@ -11706,6 +11709,7 @@
    "0c4d2d7a98d21e38": "perguntar antes thread segundo clique ação inline",
    "897996e9c77ad677": "perguntar antes thread histórico do chat",
    "d5a157cc8a5c372f": "confirmação app desktop sair imediato manter pressionado clique duplo pressionar duas vezes",
@@ -747,10 +765,10 @@ index 9a0d84d903548cb5e23ab13212e0303ff29d18be..de89b28fe0a2b0d2d6898a12a2593306
    "d503b7b5c884e329": "títulos gerados de threads prompt estilo personalizado nomenclatura renomear gerar novamente",
    "4a586e2689f2d497": "sobre verificar atualizações baixar instalar atualizar versão",
 diff --git a/apps/web/src/i18n/translations/ru.json b/apps/web/src/i18n/translations/ru.json
-index 8a441f6482567ec370ac3db63461c549a7773323..bd15fd22d1915fbdd87b057b4344179e30cc04aa 100644
+index 2d3a21259fb16055dc900ec210411bab49a1a788..66ad15ac6e47bfb086dc945a7c6933c16f4df1e7 100644
 --- a/apps/web/src/i18n/translations/ru.json
 +++ b/apps/web/src/i18n/translations/ru.json
-@@ -10903,6 +10903,7 @@
+@@ -10907,6 +10907,7 @@
    "ce96b983f10b7034": "Подтверждение закрытия терминала",
    "e339939e626a458a": "Подтверждение удаления",
    "37332cedde655a07": "Сочетание клавиш для выхода",
@@ -758,7 +776,7 @@ index 8a441f6482567ec370ac3db63461c549a7773323..bd15fd22d1915fbdd87b057b4344179e
    "80689a0dc7d82e6c": "Инструкции для заголовков тредов",
    "3536e53c8aeccfaa": "Восстановить настройки по умолчанию?",
    "921adb918d97c345": ["Будет сброшено: ", ["settings"], "."],
-@@ -10913,6 +10914,8 @@
+@@ -10917,6 +10918,8 @@
    "dc07aa37cbf0c321": "Группировка проектов",
    "2d56fec612cd7754": "Сбросить порядок проектов к значению по умолчанию",
    "a5169b903d6a9126": "Сбросить раздел «В работе» к значению по умолчанию",
@@ -767,7 +785,7 @@ index 8a441f6482567ec370ac3db63461c549a7773323..bd15fd22d1915fbdd87b057b4344179e
    "3ab816eed991790d": "Подтверждения",
    "4eb6ec087020ac5a": "Сбросить подтверждение открепления к значению по умолчанию",
    "9bbc5272ef9e9c14": "Подтверждать открепление тредов",
-@@ -12389,6 +12392,7 @@
+@@ -12396,6 +12399,7 @@
    "0c4d2d7a98d21e38": "спрашивать перед тред повторное нажатие кнопка в строке",
    "897996e9c77ad677": "спрашивать перед тред история чата",
    "d5a157cc8a5c372f": "подтверждение десктоп приложение выход одно нажатие удержание двойное нажатие нажать дважды",
@@ -776,10 +794,10 @@ index 8a441f6482567ec370ac3db63461c549a7773323..bd15fd22d1915fbdd87b057b4344179e
    "d503b7b5c884e329": "генерируемые заголовки тредов промпт свой стиль именование переименовать сгенерировать заново",
    "4a586e2689f2d497": "о приложении проверить обновления скачать установить обновить релиз",
 diff --git a/apps/web/src/i18n/translations/sv.json b/apps/web/src/i18n/translations/sv.json
-index 314eef82078d8605195e05b3d70917a427cdcfb6..da29db7c627e0877871d93c8206b5b89c293325a 100644
+index ec5588c102f9f3359ccffc9c56f8b969956576c4..83c80e60752958f9a6f08583cdca37c90f03380b 100644
 --- a/apps/web/src/i18n/translations/sv.json
 +++ b/apps/web/src/i18n/translations/sv.json
-@@ -10026,6 +10026,7 @@
+@@ -10030,6 +10030,7 @@
    "ce96b983f10b7034": "Bekräftelse när terminaler stängs",
    "e339939e626a458a": "Bekräftelse vid borttagning",
    "37332cedde655a07": "Kortkommando för att avsluta",
@@ -787,7 +805,7 @@ index 314eef82078d8605195e05b3d70917a427cdcfb6..da29db7c627e0877871d93c8206b5b89
    "80689a0dc7d82e6c": "Instruktioner för trådtitlar",
    "3536e53c8aeccfaa": "Återställa standardinställningarna?",
    "921adb918d97c345": ["Följande återställs: ", ["settings"], "."],
-@@ -10036,6 +10037,8 @@
+@@ -10040,6 +10041,8 @@
    "dc07aa37cbf0c321": "Projektgruppering",
    "2d56fec612cd7754": "Återställ projektordning till standard",
    "a5169b903d6a9126": "Återställ avsnittet Arbetar till standard",
@@ -796,7 +814,7 @@ index 314eef82078d8605195e05b3d70917a427cdcfb6..da29db7c627e0877871d93c8206b5b89
    "3ab816eed991790d": "Bekräftelser",
    "4eb6ec087020ac5a": "Återställ bekräftelse vid lossning till standard",
    "9bbc5272ef9e9c14": "Bekräfta lossning av trådar",
-@@ -11481,6 +11484,7 @@
+@@ -11488,6 +11491,7 @@
    "0c4d2d7a98d21e38": "fråga före tråd andra klick inline-åtgärd",
    "897996e9c77ad677": "fråga före tråd chatthistorik",
    "d5a157cc8a5c372f": "bekräftelse skrivbordsapp avsluta direkt håll dubbelklicka tryck två gånger",
@@ -805,10 +823,10 @@ index 314eef82078d8605195e05b3d70917a427cdcfb6..da29db7c627e0877871d93c8206b5b89
    "d503b7b5c884e329": "genererade trådtitlar prompt anpassad stil namngivning byt namn generera om",
    "4a586e2689f2d497": "om sök efter uppdateringar ladda ner installera uppgradera version",
 diff --git a/apps/web/src/i18n/translations/zh.json b/apps/web/src/i18n/translations/zh.json
-index 35c100b5d4a3069dceef5939e26fc855562c230d..57dab7114b80db0412534cef42ff3331de90a43c 100644
+index 0ebb31d0ac62c34d4884977ceed546e01910dfc9..af566b65bce773e106c3fb79b234526136811e29 100644
 --- a/apps/web/src/i18n/translations/zh.json
 +++ b/apps/web/src/i18n/translations/zh.json
-@@ -9325,6 +9325,7 @@
+@@ -9329,6 +9329,7 @@
    "ce96b983f10b7034": "终端关闭确认",
    "e339939e626a458a": "删除确认",
    "37332cedde655a07": "退出快捷键",
@@ -816,7 +834,7 @@ index 35c100b5d4a3069dceef5939e26fc855562c230d..57dab7114b80db0412534cef42ff3331
    "80689a0dc7d82e6c": "会话标题生成说明",
    "3536e53c8aeccfaa": "恢复默认设置？",
    "921adb918d97c345": ["将重置：", ["settings"], "。"],
-@@ -9335,6 +9336,8 @@
+@@ -9339,6 +9340,8 @@
    "dc07aa37cbf0c321": "跨环境仓库分组",
    "2d56fec612cd7754": "重置项目排序为默认值",
    "a5169b903d6a9126": "重置“工作中”分组为默认值",
@@ -825,7 +843,7 @@ index 35c100b5d4a3069dceef5939e26fc855562c230d..57dab7114b80db0412534cef42ff3331
    "3ab816eed991790d": "确认操作",
    "4eb6ec087020ac5a": "重置取消置顶确认为默认值",
    "9bbc5272ef9e9c14": "确认取消置顶会话",
-@@ -10765,6 +10768,7 @@
+@@ -10772,6 +10775,7 @@
    "0c4d2d7a98d21e38": "询问 之前 会话 再次点击 行内 操作",
    "897996e9c77ad677": "询问 之前 会话 聊天记录",
    "d5a157cc8a5c372f": "确认 桌面应用 退出 直接 长按 双击 按两次",
@@ -867,7 +885,7 @@ index d5b7f29962b613471c682cb683671819bd08e0f8..fbd2b592345f5575cc46f80fc2b6d3d9
    it("resolves instance enabled state with explicit false winning", () => {
      const cursor = ProviderDriverKind.make("cursor");
 diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
-index 7904b14451f0e038d353a68542652a7a1f13a948..2d68358cffe133c22e503486c5f2663980a8e127 100644
+index fa89b6d2f9cef4fd7aaa5655e128bc7eab2963b9..67e8e5930cef3d69074b34524b35dcc31161f4fb 100644
 --- a/packages/contracts/src/settings.ts
 +++ b/packages/contracts/src/settings.ts
 @@ -538,6 +538,7 @@ export const ClientSettingsSchema = Schema.Struct({

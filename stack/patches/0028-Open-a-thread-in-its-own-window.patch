@@ -144,6 +144,8 @@ Port to bd4434deca: DesktopWindow.ts is built on upstream's reworked file (closi
 Port to feb433be1e: ElectronWindow.ts: upstream b52ad2b6d8 (#65801) closes the main window before destroyAll destroys the rest; its closeMain becomes closeAppWindow and runs for every registered app window in turn. While quitting on Windows and Linux, main's closed event leaves the thread windows to destroyAll. Upstream's test for it covers two windows, their order, a failing close and two pages that do not answer. DesktopWindow.test.ts covers main's closed event with and without a quit.
 
 Port to dec8daca0e: DesktopWindow.ts: upstream 7fa1e81ed5 (#66450) fits a window that macOS un-maximizes onto a display that is gone. The main window tracks its display through the bounds persistence listener and pop-outs read it when maximized, both as upstream does. A thread window gets the same protection and tracks its own display. Upstream's test now runs for the main window and for a thread window.
+
+Port to 9148f743da8: Carry Linux tray-icon restoration into the shared window lifecycle, keep renderer navigation setup and route window-icon enrichment through upstream in-app context menus.
 ---
  apps/desktop/src/app/DesktopApp.test.ts       |    2 +-
  apps/desktop/src/app/DesktopLifecycle.test.ts |   10 +-
@@ -172,8 +174,8 @@ Port to dec8daca0e: DesktopWindow.ts: upstream 7fa1e81ed5 (#66450) fits a window
  apps/desktop/src/window/AppWindowRole.ts      |    1 +
  .../src/window/DesktopApplicationMenu.test.ts |    8 +-
  .../src/window/DesktopApplicationMenu.ts      |   35 +-
- apps/desktop/src/window/DesktopWindow.test.ts |  211 +++-
- apps/desktop/src/window/DesktopWindow.ts      | 1036 ++++++++++-------
+ apps/desktop/src/window/DesktopWindow.test.ts |  212 +++-
+ apps/desktop/src/window/DesktopWindow.ts      | 1038 ++++++++++-------
  .../src/window/RemoteRequestHeaders.test.ts   |   54 +-
  .../src/window/RemoteRequestHeaders.ts        |   28 +-
  apps/desktop/src/window/ThreadWindows.test.ts |   76 ++
@@ -213,7 +215,7 @@ Port to dec8daca0e: DesktopWindow.ts: upstream 7fa1e81ed5 (#66450) fits a window
  apps/web/src/i18n/translations/ru.json        |    6 +
  apps/web/src/i18n/translations/sv.json        |    6 +
  apps/web/src/i18n/translations/zh.json        |    6 +
- apps/web/src/localApi.ts                      |   20 +-
+ apps/web/src/localApi.ts                      |   21 +-
  apps/web/src/reopenClosedView.test.ts         |   42 +-
  apps/web/src/reopenClosedView.ts              |    4 +
  apps/web/src/rightPanelStore.test.ts          |   58 +
@@ -223,7 +225,7 @@ Port to dec8daca0e: DesktopWindow.ts: upstream 7fa1e81ed5 (#66450) fits a window
  packages/contracts/src/ipc.ts                 |    9 +-
  packages/contracts/src/keybindings.ts         |    1 +
  packages/shared/src/keybindings.ts            |    1 +
- 78 files changed, 2303 insertions(+), 750 deletions(-)
+ 78 files changed, 2308 insertions(+), 749 deletions(-)
  create mode 100644 apps/desktop/src/ipc/methods/threadWindow.ts
  create mode 100644 apps/desktop/src/window/AppWindowRole.ts
  create mode 100644 apps/desktop/src/window/ThreadWindows.test.ts
@@ -715,10 +717,10 @@ index e603109677c6e1886276b20b14ab3ed29ed028c8..0386abbe5cb53d2d3a87fce13871a36e
          ? Effect.withSpan(encoded, "desktop.ipc.method", {
              attributes: { channel: method.channel },
 diff --git a/apps/desktop/src/ipc/DesktopIpcHandlers.ts b/apps/desktop/src/ipc/DesktopIpcHandlers.ts
-index dc80c7f95a8ec90ec67d5a1f3d5984281ea138bc..af89000d74242e94df066595047af46dc09b8a2c 100644
+index 8f8789897a634548bc04b5b49101b9253644e992..ab344d077b9569c7be0bcb5b84b76acb31a7157a 100644
 --- a/apps/desktop/src/ipc/DesktopIpcHandlers.ts
 +++ b/apps/desktop/src/ipc/DesktopIpcHandlers.ts
-@@ -89,6 +89,7 @@ import {
+@@ -88,6 +88,7 @@ import {
    setSnapShotAnimationDestination,
    setSnapShotShortcutSuppressed,
  } from "./methods/snapShot.ts";
@@ -726,7 +728,7 @@ index dc80c7f95a8ec90ec67d5a1f3d5984281ea138bc..af89000d74242e94df066595047af46d
  import * as PreviewIpc from "./methods/preview.ts";
  import * as AppActivationIpc from "./methods/appActivation.ts";
  import * as WebLinksIpc from "./methods/webLinks.ts";
-@@ -194,6 +195,7 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
+@@ -192,6 +193,7 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
    yield* ipc.handle(revealWindow);
    yield* ipc.handle(allowThreadPopout);
    yield* ipc.handle(revealThreadPopout);
@@ -735,10 +737,10 @@ index dc80c7f95a8ec90ec67d5a1f3d5984281ea138bc..af89000d74242e94df066595047af46d
    yield* ipc.handle(probeRemoteEditors);
    yield* ipc.handle(getUpdateState);
 diff --git a/apps/desktop/src/ipc/channels.ts b/apps/desktop/src/ipc/channels.ts
-index c8efd61641056e30534c7896c613faea895bc0a6..2265304784407be49b342e1f0f960dfea6d8eb1f 100644
+index f7e2bf446eec9efb2fe12c24719b72fdea8f5543..27c4c8bb80b6ecb1cf878d982f1c28a203980353 100644
 --- a/apps/desktop/src/ipc/channels.ts
 +++ b/apps/desktop/src/ipc/channels.ts
-@@ -14,6 +14,7 @@ export const OPEN_SYSTEM_SETTINGS_CHANNEL = "desktop:open-system-settings";
+@@ -13,6 +13,7 @@ export const OPEN_SYSTEM_SETTINGS_CHANNEL = "desktop:open-system-settings";
  export const PROBE_REMOTE_EDITORS_CHANNEL = "desktop:probe-remote-editors";
  export const MENU_ACTION_CHANNEL = "desktop:menu-action";
  export const PASTE_AS_TEXT_CHANNEL = "desktop:paste-as-text";
@@ -1064,10 +1066,10 @@ index 3a6e24973d64131d0a2b57bafe33b55af13fdc08..710f64328fb3560a8888601b54ba1797
    };
    const fromMainRenderer = { sender: { id: 1 } };
 diff --git a/apps/desktop/src/ipc/methods/window.ts b/apps/desktop/src/ipc/methods/window.ts
-index fcd1744ef89fbf2244e3df4dae93bfcef081d2e3..beeb062b6576a3bfa728fe4f72f25cc7c10392c2 100644
+index 47c931738237f0f1232e250caee1c08b59369465..148a4df1b33883d49cdefc1a789a1d757206c2d5 100644
 --- a/apps/desktop/src/ipc/methods/window.ts
 +++ b/apps/desktop/src/ipc/methods/window.ts
-@@ -193,9 +193,9 @@ export const getPreferredSystemLanguages = DesktopIpc.makeSyncIpcMethod({
+@@ -179,9 +179,9 @@ export const getPreferredSystemLanguages = DesktopIpc.makeSyncIpcMethod({
  export const getWindowFullscreenState = DesktopIpc.makeSyncIpcMethod({
    channel: IpcChannels.GET_WINDOW_FULLSCREEN_STATE_CHANNEL,
    result: Schema.Boolean,
@@ -1079,7 +1081,7 @@ index fcd1744ef89fbf2244e3df4dae93bfcef081d2e3..beeb062b6576a3bfa728fe4f72f25cc7
      return Option.isSome(window) && window.value.isFullScreen();
    }),
  });
-@@ -470,15 +470,11 @@ export const readMedia = DesktopIpc.makeIpcMethod({
+@@ -434,15 +434,11 @@ export const readMedia = DesktopIpc.makeIpcMethod({
    payload: Schema.String,
    result: Schema.NullOr(DesktopMediaReadSchema),
    handler: Effect.fn("desktop.ipc.window.readMedia")(function* (url, event) {
@@ -1100,7 +1102,7 @@ index fcd1744ef89fbf2244e3df4dae93bfcef081d2e3..beeb062b6576a3bfa728fe4f72f25cc7
      const session = window.value.webContents.session;
      return yield* Effect.tryPromise({
        try: async () => {
-@@ -598,15 +594,9 @@ export const pasteAsText = DesktopIpc.makeIpcMethod({
+@@ -562,15 +558,9 @@ export const pasteAsText = DesktopIpc.makeIpcMethod({
    result: Schema.Void,
    handler: Effect.fn("desktop.ipc.window.pasteAsText")(function* (threadPopoutName, event) {
      const electronWindow = yield* ElectronWindow.ElectronWindow;
@@ -1119,7 +1121,7 @@ index fcd1744ef89fbf2244e3df4dae93bfcef081d2e3..beeb062b6576a3bfa728fe4f72f25cc7
      // The app prepared one window for this paste: the main window, or the pop-out it names. The
      // keyboard can move while the request is on its way, and another window is not prepared.
      const target =
-@@ -631,14 +621,9 @@ export const revealWindow = DesktopIpc.makeIpcMethod({
+@@ -595,14 +585,9 @@ export const revealWindow = DesktopIpc.makeIpcMethod({
    result: Schema.Void,
    handler: Effect.fn("desktop.ipc.window.revealWindow")(function* (_input, event) {
      const electronWindow = yield* ElectronWindow.ElectronWindow;
@@ -1137,7 +1139,7 @@ index fcd1744ef89fbf2244e3df4dae93bfcef081d2e3..beeb062b6576a3bfa728fe4f72f25cc7
      yield* electronWindow.reveal(window.value);
    }),
  });
-@@ -699,16 +684,10 @@ export const syncHtmlFullscreen = DesktopIpc.makeIpcMethod({
+@@ -663,16 +648,10 @@ export const syncHtmlFullscreen = DesktopIpc.makeIpcMethod({
    result: Schema.Void,
    handler: Effect.fn("desktop.ipc.window.syncHtmlFullscreen")(function* (fullscreen, event) {
      const electronWindow = yield* ElectronWindow.ElectronWindow;
@@ -1159,7 +1161,7 @@ index fcd1744ef89fbf2244e3df4dae93bfcef081d2e3..beeb062b6576a3bfa728fe4f72f25cc7
      if (fullscreen) {
        // macOS reports fullscreen until its exit animation ends, and Electron queues the re-entry.
 diff --git a/apps/desktop/src/preload.ts b/apps/desktop/src/preload.ts
-index 81262526b5dcb3397ad3df1406c441dc76df1c54..68a2fe198a13b2bbaa07aa0257d56562ae509cfb 100644
+index e70e31cd7d4bc634e899bcd030b4b6722ef176f7..6ad17af1825c1f9051c4477bf9c54f7886c8ce8c 100644
 --- a/apps/desktop/src/preload.ts
 +++ b/apps/desktop/src/preload.ts
 @@ -13,6 +13,7 @@ import { contextBridge, ipcRenderer, webFrame, webUtils } from "electron";
@@ -1425,10 +1427,10 @@ index a377889b690b49f0994ba1c0c3d2b4f5b5123cf7..e938c548e7d8352de205582797d35df9
  }
  
 diff --git a/apps/desktop/src/updates/updatesTestHarness.ts b/apps/desktop/src/updates/updatesTestHarness.ts
-index 04ad809b8731b50e1045ad4e59eaf5ec82d936b4..2acd4f65b34dbeea2a0504fedfca90501a45ae8d 100644
+index 9f6b490b456ad8ee53ae7886fc5ab46eefe553ce..8c662c11802ee1bdd62b5321cf18aae9113451fd 100644
 --- a/apps/desktop/src/updates/updatesTestHarness.ts
 +++ b/apps/desktop/src/updates/updatesTestHarness.ts
-@@ -153,6 +153,10 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
+@@ -158,6 +158,10 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
      main: Effect.succeedNone,
      currentMainOrFirst: Effect.succeedNone,
      focusedMainOrFirst: Effect.succeedNone,
@@ -1439,7 +1441,7 @@ index 04ad809b8731b50e1045ad4e59eaf5ec82d936b4..2acd4f65b34dbeea2a0504fedfca9050
      setMain: () => Effect.void,
      clearMain: () => Effect.void,
      prepareReveal: () => Effect.succeed(false),
-@@ -247,6 +251,7 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
+@@ -252,6 +256,7 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
            getPreferences: Effect.sync(() => testSettings),
            load: Effect.sync(() => testSettings),
            setRendererCacheVersion: () => Effect.die("unexpected renderer cache version update"),
@@ -1558,7 +1560,7 @@ index fbdbcc5cb44f6d2bab04d3a66914ec0c02f55932..f4b065273ba990e863a1508cf4d051de
            {
              label: m(msg("Use Custom Frontend…")),
 diff --git a/apps/desktop/src/window/DesktopWindow.test.ts b/apps/desktop/src/window/DesktopWindow.test.ts
-index 41651e0dbce63df899a8dfdc1e86e6d224f1f553..65cb5e158c5ff935962b652fd5caa51fa458297a 100644
+index 7ff2832fc328541c7125a09b9c4db29c4606cb03..dad5214c56c3594f6569c249f90320ea9e1c60c1 100644
 --- a/apps/desktop/src/window/DesktopWindow.test.ts
 +++ b/apps/desktop/src/window/DesktopWindow.test.ts
 @@ -29,9 +29,18 @@ vi.mock("electron", async (importOriginal) => ({
@@ -1581,20 +1583,21 @@ index 41651e0dbce63df899a8dfdc1e86e6d224f1f553..65cb5e158c5ff935962b652fd5caa51f
    },
  }));
  
-@@ -55,7 +64,11 @@ import * as ElectronPowerMonitor from "../electron/ElectronPowerMonitor.ts";
+@@ -55,7 +64,12 @@ import * as ElectronPowerMonitor from "../electron/ElectronPowerMonitor.ts";
  import * as ElectronShell from "../electron/ElectronShell.ts";
  import * as ElectronTheme from "../electron/ElectronTheme.ts";
  import * as ElectronWindow from "../electron/ElectronWindow.ts";
--import { QUIT_SHORTCUT_CHANNEL, SNAP_SHOT_EVENT_CHANNEL } from "../ipc/channels.ts";
+-import { QUIT_SHORTCUT_CHANNEL, SNAP_SHOT_EVENT_CHANNEL, MENU_ACTION_CHANNEL } from "../ipc/channels.ts";
 +import {
 +  QUIT_SHORTCUT_CHANNEL,
 +  SNAP_SHOT_EVENT_CHANNEL,
 +  SYSTEM_RESUME_CHANNEL,
++  MENU_ACTION_CHANNEL,
 +} from "../ipc/channels.ts";
  import * as DesktopServerExposure from "../backend/DesktopServerExposure.ts";
  import * as DesktopWindow from "./DesktopWindow.ts";
  import { QUIT_HOLD_DURATION_MS } from "./QuitHold.ts";
-@@ -255,6 +268,7 @@ const desktopWindowBoundsEquivalence = Schema.toEquivalence(
+@@ -249,6 +263,7 @@ const desktopWindowBoundsEquivalence = Schema.toEquivalence(
  
  function layerTest(input: {
    readonly window: Electron.BrowserWindow;
@@ -1602,7 +1605,7 @@ index 41651e0dbce63df899a8dfdc1e86e6d224f1f553..65cb5e158c5ff935962b652fd5caa51f
    readonly createCount: Ref.Ref<number>;
    readonly mainWindow: Ref.Ref<Option.Option<Electron.BrowserWindow>>;
    readonly createdWindowOptions?: Electron.BrowserWindowConstructorOptions[];
-@@ -262,6 +276,7 @@ function layerTest(input: {
+@@ -256,6 +271,7 @@ function layerTest(input: {
    readonly clientSettings?: DesktopClientSettings.DesktopClientSettings["Service"];
    readonly mainWindowBoundsUpdates?: DesktopAppSettings.DesktopWindowBounds[];
    readonly mainWindowMaximizedUpdates?: boolean[];
@@ -1610,7 +1613,7 @@ index 41651e0dbce63df899a8dfdc1e86e6d224f1f553..65cb5e158c5ff935962b652fd5caa51f
    readonly beforeMainWindowBoundsUpdate?: (
      bounds: DesktopAppSettings.DesktopWindowBounds,
    ) => Effect.Effect<void>;
-@@ -273,7 +288,9 @@ function layerTest(input: {
+@@ -267,7 +283,9 @@ function layerTest(input: {
    readonly onPopupTemplate?: (input: ElectronMenu.ElectronMenuTemplateInput) => Effect.Effect<void>;
    readonly previewZoomReapplies?: number[];
    readonly onReveal?: (window: Electron.BrowserWindow) => void;
@@ -1620,7 +1623,7 @@ index 41651e0dbce63df899a8dfdc1e86e6d224f1f553..65cb5e158c5ff935962b652fd5caa51f
    readonly fallbackWindow?: Electron.BrowserWindow;
    readonly platform?: NodeJS.Platform;
    readonly appearanceWindows?: ReadonlyArray<{
-@@ -289,6 +306,13 @@ function layerTest(input: {
+@@ -283,6 +301,13 @@ function layerTest(input: {
      getPreferences: Effect.sync(() => desktopSettings),
      load: Effect.sync(() => desktopSettings),
      setRendererCacheVersion: () => Effect.die("unexpected renderer cache version update"),
@@ -1634,7 +1637,7 @@ index 41651e0dbce63df899a8dfdc1e86e6d224f1f553..65cb5e158c5ff935962b652fd5caa51f
      setMainWindowBounds: (bounds, isMaximized) =>
        Effect.gen(function* () {
          if (input.beforeMainWindowBoundsUpdate) {
-@@ -324,13 +348,14 @@ function layerTest(input: {
+@@ -318,13 +343,14 @@ function layerTest(input: {
  
    const layerElectronWindow = Layer.succeed(ElectronWindow.ElectronWindow, {
      create: (options) =>
@@ -1655,7 +1658,7 @@ index 41651e0dbce63df899a8dfdc1e86e6d224f1f553..65cb5e158c5ff935962b652fd5caa51f
      main: Ref.get(input.mainWindow),
      currentMainOrFirst: Ref.get(input.mainWindow).pipe(
        Effect.map(Option.orElse(() => Option.fromNullishOr(input.fallbackWindow ?? null))),
-@@ -339,6 +364,13 @@ function layerTest(input: {
+@@ -333,6 +359,13 @@ function layerTest(input: {
        input.focusedWindow === undefined
          ? Ref.get(input.mainWindow)
          : Effect.succeedSome(input.focusedWindow),
@@ -1669,7 +1672,7 @@ index 41651e0dbce63df899a8dfdc1e86e6d224f1f553..65cb5e158c5ff935962b652fd5caa51f
      setMain: (window) => Ref.set(input.mainWindow, Option.some(window)),
      clearMain: () => Ref.set(input.mainWindow, Option.none()),
      prepareReveal: () => Effect.succeed(false),
-@@ -375,7 +407,9 @@ function layerTest(input: {
+@@ -369,7 +402,9 @@ function layerTest(input: {
          layerDesktopServerExposure,
          DesktopState.layer,
          layerElectronApp,
@@ -1680,7 +1683,7 @@ index 41651e0dbce63df899a8dfdc1e86e6d224f1f553..65cb5e158c5ff935962b652fd5caa51f
          Layer.succeed(ElectronMenu.ElectronMenu, {
            pasteAndMatchStyle: Effect.void,
            setApplicationMenu: () => Effect.void,
-@@ -630,10 +664,10 @@ describe("DesktopWindow", () => {
+@@ -623,10 +658,10 @@ describe("DesktopWindow", () => {
          const desktopWindow = yield* DesktopWindow.DesktopWindow;
          yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
  
@@ -1695,7 +1698,7 @@ index 41651e0dbce63df899a8dfdc1e86e6d224f1f553..65cb5e158c5ff935962b652fd5caa51f
  
          assert.deepEqual(
            fakeWindow.setZoomLevel.mock.calls.map(([level]) => level),
-@@ -645,36 +679,42 @@ describe("DesktopWindow", () => {
+@@ -638,36 +673,42 @@ describe("DesktopWindow", () => {
      }),
    );
  
@@ -1750,7 +1753,7 @@ index 41651e0dbce63df899a8dfdc1e86e6d224f1f553..65cb5e158c5ff935962b652fd5caa51f
  
          const openSettingsWhileLoading = Effect.gen(function* () {
            fakeWindow.window.webContents.isLoadingMainFrame = () => true;
-@@ -821,9 +861,9 @@ describe("DesktopWindow", () => {
+@@ -814,9 +855,9 @@ describe("DesktopWindow", () => {
        }),
    );
  
@@ -1763,7 +1766,7 @@ index 41651e0dbce63df899a8dfdc1e86e6d224f1f553..65cb5e158c5ff935962b652fd5caa51f
        Effect.gen(function* () {
          const workArea = { x: 0, y: 33, width: 1512, height: 949 };
          const display = { id: 1, bounds: { x: 0, y: 0, width: 1512, height: 982 }, workArea };
-@@ -833,27 +873,36 @@ describe("DesktopWindow", () => {
+@@ -826,27 +867,36 @@ describe("DesktopWindow", () => {
          const getDisplayMatching = vi.mocked(Electron.screen.getDisplayMatching);
          const initialDisplayMatching = getDisplayMatching.getMockImplementation()!;
          getAllDisplays.mockReturnValue([display, removedDisplay] as unknown as Electron.Display[]);
@@ -1803,7 +1806,7 @@ index 41651e0dbce63df899a8dfdc1e86e6d224f1f553..65cb5e158c5ff935962b652fd5caa51f
  
            fakeWindow.windowListeners.get("maximize")?.();
            getAllDisplays.mockReturnValue([display] as unknown as Electron.Display[]);
-@@ -868,7 +917,7 @@ describe("DesktopWindow", () => {
+@@ -861,7 +911,7 @@ describe("DesktopWindow", () => {
            yield* TestClock.adjust(500);
            yield* Effect.promise(() => Promise.resolve());
  
@@ -1812,7 +1815,7 @@ index 41651e0dbce63df899a8dfdc1e86e6d224f1f553..65cb5e158c5ff935962b652fd5caa51f
            assert.isDefined(persisted);
            for (const actual of [bounds, persisted]) {
              assert.isAtLeast(actual.x, workArea.x);
-@@ -1034,6 +1083,38 @@ describe("DesktopWindow", () => {
+@@ -1027,6 +1077,38 @@ describe("DesktopWindow", () => {
        }),
    );
  
@@ -1851,7 +1854,7 @@ index 41651e0dbce63df899a8dfdc1e86e6d224f1f553..65cb5e158c5ff935962b652fd5caa51f
    it.effect("opens safe off-origin renderer navigations in the system browser", () =>
      Effect.gen(function* () {
        const fakeWindow = makeFakeBrowserWindow();
-@@ -1515,4 +1596,70 @@ describe("DesktopWindow", () => {
+@@ -1506,4 +1588,70 @@ describe("DesktopWindow", () => {
        }).pipe(Effect.provide(layer));
      }),
    );
@@ -1923,7 +1926,7 @@ index 41651e0dbce63df899a8dfdc1e86e6d224f1f553..65cb5e158c5ff935962b652fd5caa51f
 +  );
  });
 diff --git a/apps/desktop/src/window/DesktopWindow.ts b/apps/desktop/src/window/DesktopWindow.ts
-index e9b4631b22e40f55666c827b7a8f2ccfd2774397..c169fd684c79d33ecd4b7318ca305192b794b57d 100644
+index 89fc59ba51ff7599ae2004f9353f77a6c4b32e7c..842cd7497b37ea936af86e4c4bf5382de60e91f1 100644
 --- a/apps/desktop/src/window/DesktopWindow.ts
 +++ b/apps/desktop/src/window/DesktopWindow.ts
 @@ -58,7 +58,15 @@ import { linuxTrayHostAvailable } from "./LinuxTrayHost.ts";
@@ -2541,7 +2544,7 @@ index e9b4631b22e40f55666c827b7a8f2ccfd2774397..c169fd684c79d33ecd4b7318ca305192
      const altMenuTap =
        environment.platform === "darwin"
          ? undefined
-@@ -1148,55 +991,14 @@ export const make = Effect.gen(function* () {
+@@ -1148,56 +991,14 @@ export const make = Effect.gen(function* () {
      // Ctrl+wheel bypasses menus; guest contents emit their own zoom-changed event.
      window.webContents.on("zoom-changed", (_event, direction) => {
        if (window.isDestroyed()) return;
@@ -2583,6 +2586,7 @@ index e9b4631b22e40f55666c827b7a8f2ccfd2774397..c169fd684c79d33ecd4b7318ca305192
 -      runFork(
 -        Effect.gen(function* () {
 -          const canHide = yield* linuxTrayHostAvailable;
+-          if (canHide) yield* yield* Ref.get(desktopState.restoreTrayIcon);
 -          if (window.isDestroyed()) return;
 -          if (canHide && (yield* shouldHideOnClose)) {
 -            trayHostCheck = "none";
@@ -2598,7 +2602,7 @@ index e9b4631b22e40f55666c827b7a8f2ccfd2774397..c169fd684c79d33ecd4b7318ca305192
      // While a pop-out holds throttling off, this page reads as visible even when minimized or hidden.
      const sendHiddenState = () => {
        if (window.isDestroyed()) return;
-@@ -1207,15 +1009,9 @@ export const make = Effect.gen(function* () {
+@@ -1208,15 +1009,9 @@ export const make = Effect.gen(function* () {
      };
      window.on("minimize", sendHiddenState);
      window.on("restore", sendHiddenState);
@@ -2614,7 +2618,7 @@ index e9b4631b22e40f55666c827b7a8f2ccfd2774397..c169fd684c79d33ecd4b7318ca305192
        // Mouse drivers can deliver Back/Forward as macOS swipe gestures instead of buttons.
        window.on("swipe", (_event, direction) => {
          if (direction !== "left" && direction !== "right") return;
-@@ -1323,7 +1119,8 @@ export const make = Effect.gen(function* () {
+@@ -1324,7 +1119,8 @@ export const make = Effect.gen(function* () {
              ? scheduleDevelopmentLoadRetry()
              : undefined;
          void runPromise(
@@ -2624,7 +2628,7 @@ index e9b4631b22e40f55666c827b7a8f2ccfd2774397..c169fd684c79d33ecd4b7318ca305192
              errorCode,
              errorDescription,
              url: validatedURL,
-@@ -1333,7 +1130,7 @@ export const make = Effect.gen(function* () {
+@@ -1334,7 +1130,7 @@ export const make = Effect.gen(function* () {
        },
      );
      window.webContents.on("render-process-gone", (_event, details) => {
@@ -2633,7 +2637,7 @@ index e9b4631b22e40f55666c827b7a8f2ccfd2774397..c169fd684c79d33ecd4b7318ca305192
        const recoverable =
          details.reason === "crashed" ||
          details.reason === "oom" ||
-@@ -1362,7 +1159,8 @@ export const make = Effect.gen(function* () {
+@@ -1363,7 +1159,8 @@ export const make = Effect.gen(function* () {
                    RENDERER_RECOVERY_RELOAD_DELAY_MS,
                    oldestAttempt + RENDERER_RECOVERY_WINDOW_MS - now,
                  );
@@ -2643,7 +2647,7 @@ index e9b4631b22e40f55666c827b7a8f2ccfd2774397..c169fd684c79d33ecd4b7318ca305192
              reason: details.reason,
              exitCode: details.exitCode,
              recovering: shouldRecover,
-@@ -1395,33 +1193,286 @@ export const make = Effect.gen(function* () {
+@@ -1396,33 +1193,287 @@ export const make = Effect.gen(function* () {
        )
          return;
        firstRevealComplete = true;
@@ -2918,6 +2922,7 @@ index e9b4631b22e40f55666c827b7a8f2ccfd2774397..c169fd684c79d33ecd4b7318ca305192
 +      runFork(
 +        Effect.gen(function* () {
 +          const canHide = yield* linuxTrayHostAvailable;
++          if (canHide) yield* yield* Ref.get(desktopState.restoreTrayIcon);
 +          if (window.isDestroyed()) return;
 +          if (canHide && (yield* shouldHideOnClose)) {
 +            trayHostCheck = "none";
@@ -2947,7 +2952,7 @@ index e9b4631b22e40f55666c827b7a8f2ccfd2774397..c169fd684c79d33ecd4b7318ca305192
      loadApplication();
      if (environment.isDevelopment) {
        window.webContents.openDevTools({ mode: "detach" });
-@@ -1430,18 +1481,101 @@ export const make = Effect.gen(function* () {
+@@ -1431,18 +1482,101 @@ export const make = Effect.gen(function* () {
      window.on("closed", () => {
        closeThreadPopouts();
        if (!backendHasStarted) mainClosedDuringStartup = true;
@@ -3055,7 +3060,7 @@ index e9b4631b22e40f55666c827b7a8f2ccfd2774397..c169fd684c79d33ecd4b7318ca305192
    const createMain = Effect.gen(function* () {
      const window = yield* createWindow();
      if (Option.isSome(window)) {
-@@ -1553,21 +1687,16 @@ export const make = Effect.gen(function* () {
+@@ -1554,21 +1688,16 @@ export const make = Effect.gen(function* () {
      Effect.withSpan("desktop.window.showConnectingSplash"),
    );
  
@@ -3083,7 +3088,7 @@ index e9b4631b22e40f55666c827b7a8f2ccfd2774397..c169fd684c79d33ecd4b7318ca305192
          // A new window starts listening only after this load, so its address carries the request.
          const url = `${getDesktopUrl(environment.isDevelopment)}#/settings`;
          void targetWindow.loadURL(url).catch(() => undefined);
-@@ -1586,12 +1715,51 @@ export const make = Effect.gen(function* () {
+@@ -1587,12 +1716,51 @@ export const make = Effect.gen(function* () {
      yield* dispatch;
    });
  
@@ -3136,7 +3141,7 @@ index e9b4631b22e40f55666c827b7a8f2ccfd2774397..c169fd684c79d33ecd4b7318ca305192
      createMain: createMain.pipe(Effect.flatMap(requireWindow)),
      ensureMain: ensureMain.pipe(Effect.flatMap(requireWindow)),
      revealOrCreateMain,
-@@ -1633,6 +1801,9 @@ export const make = Effect.gen(function* () {
+@@ -1634,6 +1802,9 @@ export const make = Effect.gen(function* () {
      handleBackendNotReady: Ref.set(backendReadyRef, false).pipe(
        Effect.withSpan("desktop.window.handleBackendNotReady"),
      ),
@@ -3146,7 +3151,7 @@ index e9b4631b22e40f55666c827b7a8f2ccfd2774397..c169fd684c79d33ecd4b7318ca305192
      flushMainWindowBounds: Effect.suspend(() => flushMainWindowBounds).pipe(
        Effect.withSpan("desktop.window.flushMainWindowBounds"),
      ),
-@@ -1649,14 +1820,29 @@ export const make = Effect.gen(function* () {
+@@ -1650,14 +1821,29 @@ export const make = Effect.gen(function* () {
          reveal: event.type === "started",
        });
      }),
@@ -3182,7 +3187,7 @@ index e9b4631b22e40f55666c827b7a8f2ccfd2774397..c169fd684c79d33ecd4b7318ca305192
      allowThreadPopout: Effect.fn("desktop.window.allowThreadPopout")(function* (name) {
        yield* Effect.sync(() => {
          allowedThreadPopoutNames.add(name);
-@@ -1670,16 +1856,6 @@ export const make = Effect.gen(function* () {
+@@ -1671,16 +1857,6 @@ export const make = Effect.gen(function* () {
        const popout = yield* Effect.sync(() => threadPopouts.get(name));
        return Option.filter(Option.fromNullishOr(popout), (open) => !open.isDestroyed());
      }),
@@ -3743,7 +3748,7 @@ index 0000000000000000000000000000000000000000..bf45ea5aed33002be1d53b3dde799b8b
 +  await vi.waitFor(() => expect(router.state.location.pathname).toBe(currentThreadPath));
 +});
 diff --git a/apps/web/src/appInit.tsx b/apps/web/src/appInit.tsx
-index 974704d8967b1d58471009be8c81b42c694efdb8..856f84a74dea01b8aa7fd430d39e25023cb4be0c 100644
+index 979f2ec593096ac7c900ed730fe91826647a679f..e446c2a5acf2cf136a67b4b556c14a516ad8351f 100644
 --- a/apps/web/src/appInit.tsx
 +++ b/apps/web/src/appInit.tsx
 @@ -1,4 +1,5 @@
@@ -3758,10 +3763,10 @@ index 974704d8967b1d58471009be8c81b42c694efdb8..856f84a74dea01b8aa7fd430d39e2502
  import { resolveServerBackedAppDisplayName, resolveWindowTitle } from "./branding.logic";
 -import { isElectron } from "./env";
 +import { isElectron, isSecondaryWindow } from "./env";
+ import { navigateHistory, skipEmbeddedPages } from "./navigationHistory";
+ import { registerMenuAction } from "./shortcuts/dispatcher";
  import {
-   subscribeComposerDraftModelReconciliation,
-   subscribeDraftThreadPromotion,
-@@ -145,22 +146,29 @@ function startClientAppearance(): void {
+@@ -147,22 +148,29 @@ function startClientAppearance(): void {
    apply();
  }
  
@@ -3801,7 +3806,7 @@ index 974704d8967b1d58471009be8c81b42c694efdb8..856f84a74dea01b8aa7fd430d39e2502
    let onGuestPage = readOnGuestPage();
    const write = async () => {
      if (!isClientSettingsHydrated() || getClientSettings().broadcastMode) {
-@@ -174,12 +182,13 @@ function startDocumentTitle(router: AppRouter): void {
+@@ -176,12 +184,13 @@ function startDocumentTitle(router: AppRouter): void {
        openThreadRef === null
          ? null
          : appAtomRegistry.get(environmentThreadShells.quietThreadShellAtom(openThreadRef));
@@ -3817,7 +3822,7 @@ index 974704d8967b1d58471009be8c81b42c694efdb8..856f84a74dea01b8aa7fd430d39e2502
              ),
            );
      const title = resolveWindowTitle({
-@@ -214,19 +223,25 @@ function startDocumentTitle(router: AppRouter): void {
+@@ -216,19 +225,25 @@ function startDocumentTitle(router: AppRouter): void {
              write,
            );
    };
@@ -3847,7 +3852,7 @@ index 974704d8967b1d58471009be8c81b42c694efdb8..856f84a74dea01b8aa7fd430d39e2502
      write();
    };
    watchOpenThread();
-@@ -313,8 +328,10 @@ export function startAppServices(): AppRouter {
+@@ -320,8 +335,10 @@ export function startAppServices(): AppRouter {
      void ensureClientSettingsHydrated().then(writeConnectionLabel, () => undefined);
    }
    void whenLocaleReady().then(() => startDocumentTitle(router));
@@ -3860,7 +3865,7 @@ index 974704d8967b1d58471009be8c81b42c694efdb8..856f84a74dea01b8aa7fd430d39e2502
    startHostEnvironmentLookup();
    appAtomRegistry.subscribe(primaryRelayTracingAllowedAtom, setServerRelayTelemetry, {
      immediate: true,
-@@ -328,10 +345,12 @@ export function startAppServices(): AppRouter {
+@@ -335,10 +352,12 @@ export function startAppServices(): AppRouter {
    startModelPreferencesMigration();
    startFollowingWorkspaceDefaults();
    startGitHubStarPromptSync();
@@ -3877,7 +3882,7 @@ index 974704d8967b1d58471009be8c81b42c694efdb8..856f84a74dea01b8aa7fd430d39e2502
    registerOpenFavoriteEditorCommand();
    startThreadOverlayRetention(router);
    // Drafts promote as their server threads arrive, wherever the user is.
-@@ -356,8 +375,10 @@ export function startAppServices(): AppRouter {
+@@ -363,8 +382,10 @@ export function startAppServices(): AppRouter {
    installIdleThreadPages();
    startMainAppLocationTracking(router);
    startWorkspaceFocus(router);
@@ -3980,7 +3985,7 @@ index c5dc4903794e90a2850ef10d99fe56898291d40a..973140ccf54695861feb2be1a12e923e
  
  export function rendersServerTabNatively(
 diff --git a/apps/web/src/components/ChatView.tsx b/apps/web/src/components/ChatView.tsx
-index 6f6122f157710b212501a97256b3f7a49b995a69..ae20810b1b45818fc246fc97520118eb01221d14 100644
+index 6cbc1e0c2ca1aa399247bdb4f54bf50ef5d7b021..098cbd3e49ee1756c03a613eb930d6cbe69cb94c 100644
 --- a/apps/web/src/components/ChatView.tsx
 +++ b/apps/web/src/components/ChatView.tsx
 @@ -213,7 +213,7 @@ import {
@@ -4083,7 +4088,7 @@ index 6f6122f157710b212501a97256b3f7a49b995a69..ae20810b1b45818fc246fc97520118eb
    const inlineRightPanelOwnsTitleBar = rightPanelOpen && !shouldUsePlanSidebarSheet;
    const [threadPanelPopoverHandle] = useState(PopoverCreateHandle);
    const [chatCanvasStore] = useState(createChatCanvasStore);
-@@ -2374,7 +2388,7 @@ export default function ChatView(props: ChatViewProps) {
+@@ -2365,7 +2379,7 @@ export default function ChatView(props: ChatViewProps) {
      activeThreadRef &&
      activePreviewMiniPlayer &&
      previewMiniPlayerVisible &&
@@ -4092,7 +4097,7 @@ index 6f6122f157710b212501a97256b3f7a49b995a69..ae20810b1b45818fc246fc97520118eb
        ? activePreviewMiniPlayer
        : null;
    const canvasPreview = useThreadPreviewCanvasSource(activeThreadRef, shownPreviewMiniPlayer);
-@@ -2525,11 +2539,11 @@ export default function ChatView(props: ChatViewProps) {
+@@ -2516,11 +2530,11 @@ export default function ChatView(props: ChatViewProps) {
    });
    // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- consumes a pending maximize request from the right panel store once the panel can maximize
    useEffect(() => {
@@ -4106,7 +4111,7 @@ index 6f6122f157710b212501a97256b3f7a49b995a69..ae20810b1b45818fc246fc97520118eb
    const {
      closeSurface: closeRightPanelSurface,
      closeSelectedSurfaces: closeSelectedRightPanelSurfaces,
-@@ -2539,6 +2553,7 @@ export default function ChatView(props: ChatViewProps) {
+@@ -2530,6 +2544,7 @@ export default function ChatView(props: ChatViewProps) {
    } = useRightPanelSurfaceClose({
      threadRef: activeThreadRef,
      terminalLabelsById: activeTerminalLabelsById,
@@ -4114,7 +4119,7 @@ index 6f6122f157710b212501a97256b3f7a49b995a69..ae20810b1b45818fc246fc97520118eb
    });
    const closeRightPanelSurfaceStable = closeRightPanelSurface;
    const persistThreadSettingsForNextTurn = async (input: {
-@@ -2942,6 +2957,7 @@ export default function ChatView(props: ChatViewProps) {
+@@ -2943,6 +2958,7 @@ export default function ChatView(props: ChatViewProps) {
      diffOpen,
      previewPanelOpen,
      rightPanelOpen,
@@ -4122,7 +4127,7 @@ index 6f6122f157710b212501a97256b3f7a49b995a69..ae20810b1b45818fc246fc97520118eb
      canMaximizeRightPanel,
      rightPanelMaximized,
      supportsPullRequests,
-@@ -4832,7 +4848,11 @@ export default function ChatView(props: ChatViewProps) {
+@@ -4844,7 +4860,11 @@ export default function ChatView(props: ChatViewProps) {
                </div>
              </div>
  
@@ -4473,10 +4478,10 @@ index af0a162a5f75e7db470eb49ca5122c4d08d606ba..b6a8aa17eba568340867892c89f06ed1
        if (eventDocument(event).querySelector(TYPE_TO_FOCUS_FLOATING_LAYER_SELECTOR) !== null)
          return false;
 diff --git a/apps/web/src/components/settings/KeybindingsSettings.logic.ts b/apps/web/src/components/settings/KeybindingsSettings.logic.ts
-index 7a0b427ed8e50360b63ae175c79051eb3e91bba2..e63a4f063720242ae6126bd62f5a20abfe12ad53 100644
+index fc5dcea7b440574a5bb31e2b14395a574c51d698..573a64c8b04116cf9d32de3c23680bdf5b0919fe 100644
 --- a/apps/web/src/components/settings/KeybindingsSettings.logic.ts
 +++ b/apps/web/src/components/settings/KeybindingsSettings.logic.ts
-@@ -635,6 +635,7 @@ const COMMAND_LABELS: Partial<Record<KeybindingCommand, string>> = {
+@@ -640,6 +640,7 @@ const COMMAND_LABELS: Partial<Record<KeybindingCommand, string>> = {
    "thread.settle": msg("Thread: Settle"),
    "thread.pin": msg("Thread: Pin"),
    "thread.popout": msg("Thread: Pop Out into Window"),
@@ -4574,10 +4579,10 @@ index 2d17fcaec828123f02e2206e920355748e3c40ab..f509431af97c75c04088c8e72bf219da
        ? [
            {
 diff --git a/apps/web/src/contextMenuFallback.ts b/apps/web/src/contextMenuFallback.ts
-index 7a47d9f288cf467a53f18b0128aac8c7b5a81d38..0c850112bf46ca08c025b49c1dc2678665f6ac36 100644
+index 69335f57b8d65920e08ff6e85b6b0c00d731ad71..5302b2943d05fd933785a143c058fcd632aeb8c2 100644
 --- a/apps/web/src/contextMenuFallback.ts
 +++ b/apps/web/src/contextMenuFallback.ts
-@@ -8,6 +8,10 @@ import { focusedThreadPopout } from "./threadPopoutStore";
+@@ -9,6 +9,10 @@ import { focusedThreadPopout } from "./threadPopoutStore";
  const SVG_NS = "http://www.w3.org/2000/svg";
  
  const ICON_PATHS: Record<string, ReadonlyArray<{ tag: string; attrs: Record<string, string> }>> = {
@@ -4588,7 +4593,7 @@ index 7a47d9f288cf467a53f18b0128aac8c7b5a81d38..0c850112bf46ca08c025b49c1dc26786
    archive: [
      { tag: "rect", attrs: { width: "20", height: "5", x: "2", y: "3", rx: "1" } },
      { tag: "path", attrs: { d: "M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8" } },
-@@ -224,6 +228,29 @@ function createIconElement(name: string, tone: "neutral" | "destructive"): SVGSV
+@@ -225,6 +229,29 @@ function createIconElement(name: string, tone: "neutral" | "destructive"): SVGSV
    return svg;
  }
  
@@ -4921,10 +4926,10 @@ index 510ab8befdf010b87e77cd5a25671ad4535479c6..a718f06aae900862e00bb782ff6d6d5f
            onFind?.(threadRef);
            return;
 diff --git a/apps/web/src/i18n/translations/de.json b/apps/web/src/i18n/translations/de.json
-index 946c2a5ea5cba1749583c6ff54758bc950ca6ac0..9d90d6e052488ed4c9e2d87f75bb84fa543bd1d9 100644
+index 05a335bb8603d78c87107ba741112e086a0162f8..06808fb91ebe59c02f76a5d9a2df0faf0bbb104e 100644
 --- a/apps/web/src/i18n/translations/de.json
 +++ b/apps/web/src/i18n/translations/de.json
-@@ -4166,6 +4166,7 @@
+@@ -4167,6 +4167,7 @@
    "c2b02023479020b1": "Off for all machines",
    "4a7f7185a84cdd16": "Off",
    "4764ea56fa675e1b": "Im Thread suchen",
@@ -4932,7 +4937,7 @@ index 946c2a5ea5cba1749583c6ff54758bc950ca6ac0..9d90d6e052488ed4c9e2d87f75bb84fa
    "b0ee53f27b5d15c8": ["Neuer Thread auf ", ["branch"]],
    "b57c98da94af259e": "Thread loslösen",
    "2d8ddf92810b7fc5": "Thread anheften",
-@@ -4275,6 +4276,8 @@
+@@ -4276,6 +4277,8 @@
    "9415847bb6dca558": [["error"], " Das Projekt liegt in ", ["path"], "."],
    "6d9a543832f6486a": [["error"], " Es erscheint in der Seitenleiste, sobald dieser Client aufgeholt hat."],
    "d2c9a067a5175e4c": "T3 Code konnte das Projekt nicht hinzufügen.",
@@ -4949,15 +4954,15 @@ index 946c2a5ea5cba1749583c6ff54758bc950ca6ac0..9d90d6e052488ed4c9e2d87f75bb84fa
    "e6724ed783ed298b": ["Im Browser-Panel öffnen. ", { "i": 1, "v": "v" }, " für deinen Browser."],
    "b24eb03e35d6ddef": ["An localhost:", { "i": 1, "v": "v" }, " auf diesem Rechner weitergeleitet. Klicke zum Beenden."],
    "92347683e33e9f02": "An diesen Rechner weiterleiten, für jede App hier",
-@@ -13199,6 +13203,7 @@
+@@ -13206,6 +13210,7 @@
    "9bcd5d376f71671d": "Dieser Browser-Tab befindet sich im Hauptfenster",
    "8d5cae422ef84b98": "Zurück zum Hauptfenster, um den Browser anzuzeigen",
    "33f48a29f21532b7": "Thread: In eigenem Fenster öffnen",
 +  "649c9db40a5890b6": "Thread: Open in New Window",
    "4d8fc9313e363b2d": "Öffne einen Thread in einem eigenen Fenster, über sein Titel- oder Rechtsklickmenü.",
    "d5955ff43dc976f4": "Thread-Pop-out-Fenster",
-   "0419a86dcbff1088": "beta popout ablösen schwebend eigenständig thread fenster",
-@@ -13288,6 +13293,7 @@
+   "8d657deca274c0d6": "Klappt kurze Updates von Subagenten und zu Pull Requests ein, sobald eine neuere Antwort sie ersetzt. Klappe die Arbeitszeit auf, um sie wieder zu sehen.",
+@@ -13300,6 +13305,7 @@
    "f9849d33b5718e2e": "Loslösen",
    "3929694003d683ca": "Löschen…",
    "fcdec2506ba52c87": "Organisieren",
@@ -4966,10 +4971,10 @@ index 946c2a5ea5cba1749583c6ff54758bc950ca6ac0..9d90d6e052488ed4c9e2d87f75bb84fa
    "1d0c0c1419decff5": "Anheften",
    "aefb74928bd5de6a": "Erledigen",
 diff --git a/apps/web/src/i18n/translations/en.json b/apps/web/src/i18n/translations/en.json
-index 9c8b546e8ee8e519b1654eb7c1bbd76ac50abe65..dc2158e36692e65b8c18d3f41ed5780cc63b4462 100644
+index db0078d14e07b74b088a6ba84a9aa9c5b37a3857..f1c49329ecc5b13775eea8755347ff3b059c9832 100644
 --- a/apps/web/src/i18n/translations/en.json
 +++ b/apps/web/src/i18n/translations/en.json
-@@ -3507,6 +3507,7 @@
+@@ -3508,6 +3508,7 @@
    "c2b02023479020b1": "Off for all machines",
    "4a7f7185a84cdd16": "Off",
    "4764ea56fa675e1b": "Find in thread",
@@ -4977,7 +4982,7 @@ index 9c8b546e8ee8e519b1654eb7c1bbd76ac50abe65..dc2158e36692e65b8c18d3f41ed5780c
    "b0ee53f27b5d15c8": ["New thread on ", ["branch"]],
    "b57c98da94af259e": "Unpin thread",
    "2d8ddf92810b7fc5": "Pin thread",
-@@ -3616,6 +3617,8 @@
+@@ -3617,6 +3618,8 @@
    "9415847bb6dca558": [["error"], " The project is in ", ["path"], "."],
    "6d9a543832f6486a": [["error"], " It will appear in the sidebar once this client catches up."],
    "d2c9a067a5175e4c": "T3 Code could not add the project.",
@@ -4994,15 +4999,15 @@ index 9c8b546e8ee8e519b1654eb7c1bbd76ac50abe65..dc2158e36692e65b8c18d3f41ed5780c
    "e6724ed783ed298b": ["Open in the browser panel. ", { "i": 1, "v": "v" }, " for your browser."],
    "b24eb03e35d6ddef": ["Forwarded to localhost:", { "i": 1, "v": "v" }, " on this machine. Click to stop."],
    "92347683e33e9f02": "Forward to this machine, for any app here",
-@@ -12415,6 +12419,7 @@
+@@ -12422,6 +12426,7 @@
    "9bcd5d376f71671d": "This browser tab is in the main window",
    "8d5cae422ef84b98": "Return to main window to view browser",
    "33f48a29f21532b7": "Thread: Pop Out into Window",
 +  "649c9db40a5890b6": "Thread: Open in New Window",
    "4d8fc9313e363b2d": "Open a thread in its own window, from its title or right-click menu.",
    "d5955ff43dc976f4": "Thread pop-out windows",
-   "0419a86dcbff1088": "beta popout pop out detach floating standalone thread window",
-@@ -12504,6 +12509,7 @@
+   "8d657deca274c0d6": "Fold short subagent and pull request updates once a newer reply replaces them. Expand the work duration to see them again.",
+@@ -12516,6 +12521,7 @@
    "f9849d33b5718e2e": "Unpin",
    "3929694003d683ca": "Delete…",
    "fcdec2506ba52c87": "Organize",
@@ -5011,10 +5016,10 @@ index 9c8b546e8ee8e519b1654eb7c1bbd76ac50abe65..dc2158e36692e65b8c18d3f41ed5780c
    "1d0c0c1419decff5": "Pin",
    "aefb74928bd5de6a": "Settle",
 diff --git a/apps/web/src/i18n/translations/es.json b/apps/web/src/i18n/translations/es.json
-index 11e2119f302dbd6069333596315bac204fe18321..487b3da0d7b060cc8cd1b419c2f246a60e4f40eb 100644
+index 5ebb1cdefec7e5373d53e9cbee8e3b6270d66d3a..7d9a0ab6adceeea09a3ac9d8e64125ff6faae6c9 100644
 --- a/apps/web/src/i18n/translations/es.json
 +++ b/apps/web/src/i18n/translations/es.json
-@@ -4001,6 +4001,7 @@
+@@ -4002,6 +4002,7 @@
    "c2b02023479020b1": "Off for all machines",
    "4a7f7185a84cdd16": "Off",
    "4764ea56fa675e1b": "Buscar en el hilo",
@@ -5022,7 +5027,7 @@ index 11e2119f302dbd6069333596315bac204fe18321..487b3da0d7b060cc8cd1b419c2f246a6
    "b0ee53f27b5d15c8": ["Nuevo hilo en ", ["branch"]],
    "b57c98da94af259e": "Desfijar hilo",
    "2d8ddf92810b7fc5": "Fijar hilo",
-@@ -4110,6 +4111,8 @@
+@@ -4111,6 +4112,8 @@
    "9415847bb6dca558": [["error"], " El proyecto está en ", ["path"], "."],
    "6d9a543832f6486a": [["error"], " Aparecerá en la barra lateral cuando este cliente se ponga al día."],
    "d2c9a067a5175e4c": "T3 Code no pudo añadir el proyecto.",
@@ -5039,15 +5044,15 @@ index 11e2119f302dbd6069333596315bac204fe18321..487b3da0d7b060cc8cd1b419c2f246a6
    "e6724ed783ed298b": ["Abrir en el panel del navegador. ", { "i": 1, "v": "v" }, " para tu navegador."],
    "b24eb03e35d6ddef": ["Reenviado a localhost:", { "i": 1, "v": "v" }, " en este equipo. Haz clic para detenerlo."],
    "92347683e33e9f02": "Reenviar a este equipo, para cualquier app aquí",
-@@ -12945,6 +12949,7 @@
+@@ -12952,6 +12956,7 @@
    "9bcd5d376f71671d": "Esta pestaña del navegador está en la ventana principal",
    "8d5cae422ef84b98": "Volver a la ventana principal para ver el navegador",
    "33f48a29f21532b7": "Hilo: abrir en ventana independiente",
 +  "649c9db40a5890b6": "Thread: Open in New Window",
    "4d8fc9313e363b2d": "Abre un hilo en su propia ventana desde el menú de su título o con clic derecho.",
    "d5955ff43dc976f4": "Ventanas emergentes de hilos",
-   "0419a86dcbff1088": "beta popout emergente separar flotante independiente hilo ventana",
-@@ -13034,6 +13039,7 @@
+   "8d657deca274c0d6": "Contrae las actualizaciones breves de subagentes y pull requests cuando una respuesta más reciente las reemplaza. Expande el tiempo de trabajo para volver a verlas.",
+@@ -13046,6 +13051,7 @@
    "f9849d33b5718e2e": "Desfijar",
    "3929694003d683ca": "Eliminar…",
    "fcdec2506ba52c87": "Organizar",
@@ -5056,10 +5061,10 @@ index 11e2119f302dbd6069333596315bac204fe18321..487b3da0d7b060cc8cd1b419c2f246a6
    "1d0c0c1419decff5": "Fijar",
    "aefb74928bd5de6a": "Resolver",
 diff --git a/apps/web/src/i18n/translations/fr.json b/apps/web/src/i18n/translations/fr.json
-index 1dfb203e34ddba2976c21714dde4f834e264b659..db8936c6553074dee8bfb55a3b0f1ce10b5808db 100644
+index 23de5254cb4f54fd3fa9afbdd118a074fe5db900..c32172d6221e5bd4f0ba347a60daa31564b0d76c 100644
 --- a/apps/web/src/i18n/translations/fr.json
 +++ b/apps/web/src/i18n/translations/fr.json
-@@ -4032,6 +4032,7 @@
+@@ -4033,6 +4033,7 @@
    "c2b02023479020b1": "Off for all machines",
    "4a7f7185a84cdd16": "Off",
    "4764ea56fa675e1b": "Rechercher dans le fil",
@@ -5067,7 +5072,7 @@ index 1dfb203e34ddba2976c21714dde4f834e264b659..db8936c6553074dee8bfb55a3b0f1ce1
    "b0ee53f27b5d15c8": ["Nouveau fil sur ", ["branch"]],
    "b57c98da94af259e": "Désépingler le fil",
    "2d8ddf92810b7fc5": "Épingler le fil",
-@@ -4141,6 +4142,8 @@
+@@ -4142,6 +4143,8 @@
    "9415847bb6dca558": [["error"], " Le projet se trouve dans ", ["path"], "."],
    "6d9a543832f6486a": [["error"], " Il apparaîtra dans la barre latérale une fois ce client synchronisé."],
    "d2c9a067a5175e4c": "T3 Code n’a pas pu ajouter le projet.",
@@ -5084,15 +5089,15 @@ index 1dfb203e34ddba2976c21714dde4f834e264b659..db8936c6553074dee8bfb55a3b0f1ce1
    "e6724ed783ed298b": ["Ouvrir dans le panneau du navigateur. ", { "i": 1, "v": "v" }, " pour votre navigateur."],
    "b24eb03e35d6ddef": ["Redirigé vers localhost:", { "i": 1, "v": "v" }, " sur cette machine. Clique pour arrêter."],
    "92347683e33e9f02": "Rediriger vers cette machine, pour toute app ici",
-@@ -13008,6 +13012,7 @@
+@@ -13015,6 +13019,7 @@
    "9bcd5d376f71671d": "Cet onglet de navigateur se trouve dans la fenêtre principale",
    "8d5cae422ef84b98": "Revenir à la fenêtre principale pour voir le navigateur",
    "33f48a29f21532b7": "Fil : détacher dans une fenêtre",
 +  "649c9db40a5890b6": "Thread: Open in New Window",
    "4d8fc9313e363b2d": "Ouvrez un fil dans sa propre fenêtre, depuis le menu de son titre ou par un clic droit.",
    "d5955ff43dc976f4": "Fenêtres de fil détachées",
-   "0419a86dcbff1088": "beta popout détacher flottante indépendante fil fenêtre",
-@@ -13097,6 +13102,7 @@
+   "8d657deca274c0d6": "Replie les courtes mises à jour des sous-agents et des pull requests dès qu’une réponse plus récente les remplace. Déplie la durée de travail pour les revoir.",
+@@ -13109,6 +13114,7 @@
    "f9849d33b5718e2e": "Désépingler",
    "3929694003d683ca": "Supprimer…",
    "fcdec2506ba52c87": "Organiser",
@@ -5101,10 +5106,10 @@ index 1dfb203e34ddba2976c21714dde4f834e264b659..db8936c6553074dee8bfb55a3b0f1ce1
    "1d0c0c1419decff5": "Épingler",
    "aefb74928bd5de6a": "Clore",
 diff --git a/apps/web/src/i18n/translations/ja.json b/apps/web/src/i18n/translations/ja.json
-index fe5824282c55ce8be0dcba8c2002751e523fc07f..027aae7cbaee3cb41de5bf14357936bfcf9d8036 100644
+index 74718b404cbc74eb409afeba842e7b1e9fd65a89..a3422b12b8517eeeb9a5903227b47780858a865d 100644
 --- a/apps/web/src/i18n/translations/ja.json
 +++ b/apps/web/src/i18n/translations/ja.json
-@@ -4075,6 +4075,7 @@
+@@ -4076,6 +4076,7 @@
    "c2b02023479020b1": "Off for all machines",
    "4a7f7185a84cdd16": "Off",
    "4764ea56fa675e1b": "スレッド内を検索",
@@ -5112,7 +5117,7 @@ index fe5824282c55ce8be0dcba8c2002751e523fc07f..027aae7cbaee3cb41de5bf14357936bf
    "b0ee53f27b5d15c8": [["branch"], " で新しいスレッド"],
    "b57c98da94af259e": "スレッドのピン留めを解除",
    "2d8ddf92810b7fc5": "スレッドをピン留め",
-@@ -4184,6 +4185,8 @@
+@@ -4185,6 +4186,8 @@
    "9415847bb6dca558": [["error"], " プロジェクトは ", ["path"], " にあります。"],
    "6d9a543832f6486a": [["error"], " このクライアントが同期されると、サイドバーに表示されます。"],
    "d2c9a067a5175e4c": "T3 Code はプロジェクトを追加できませんでした。",
@@ -5129,15 +5134,15 @@ index fe5824282c55ce8be0dcba8c2002751e523fc07f..027aae7cbaee3cb41de5bf14357936bf
    "e6724ed783ed298b": ["ブラウザーパネルで開きます。", { "i": 1, "v": "v" }, " で自分のブラウザーで開きます。"],
    "b24eb03e35d6ddef": ["このマシンの localhost:", { "i": 1, "v": "v" }, " に転送中です。クリックで停止します。"],
    "92347683e33e9f02": "このマシンに転送し、ここのどのアプリからも使えるようにする",
-@@ -13025,6 +13029,7 @@
+@@ -13032,6 +13036,7 @@
    "9bcd5d376f71671d": "このブラウザタブはメインウィンドウにあります",
    "8d5cae422ef84b98": "メインウィンドウに戻ってブラウザを表示",
    "33f48a29f21532b7": "スレッド: 別ウィンドウで開く",
 +  "649c9db40a5890b6": "Thread: Open in New Window",
    "4d8fc9313e363b2d": "タイトルのメニューまたは右クリックメニューから、スレッドを別ウィンドウで開けます。",
    "d5955ff43dc976f4": "スレッドのポップアウトウィンドウ",
-   "0419a86dcbff1088": "beta ポップアウト 分離 フローティング 独立 スレッド ウィンドウ",
-@@ -13114,6 +13119,7 @@
+   "8d657deca274c0d6": "サブエージェントやプルリクエストの短い更新を、新しい返信に置き換えられた時点で折りたたみます。作業時間を展開すると、もう一度表示できます。",
+@@ -13126,6 +13131,7 @@
    "f9849d33b5718e2e": "ピン留めを解除",
    "3929694003d683ca": "削除…",
    "fcdec2506ba52c87": "整理",
@@ -5146,10 +5151,10 @@ index fe5824282c55ce8be0dcba8c2002751e523fc07f..027aae7cbaee3cb41de5bf14357936bf
    "1d0c0c1419decff5": "ピン留め",
    "aefb74928bd5de6a": "対応済みにする",
 diff --git a/apps/web/src/i18n/translations/ko.json b/apps/web/src/i18n/translations/ko.json
-index ac17843d9ea024eda5a41e3870095fce3628601c..485db17d6759f21c07e76154da2aa38c67b6c94e 100644
+index 7bdf3e23b0ad384182df9e7e50a09bef33e79c27..83cf528da15ed9e8eea1c2bffc08ebc0c3c48f7c 100644
 --- a/apps/web/src/i18n/translations/ko.json
 +++ b/apps/web/src/i18n/translations/ko.json
-@@ -3313,6 +3313,7 @@
+@@ -3314,6 +3314,7 @@
    "c2b02023479020b1": "Off for all machines",
    "4a7f7185a84cdd16": "Off",
    "4764ea56fa675e1b": "스레드에서 찾기",
@@ -5157,7 +5162,7 @@ index ac17843d9ea024eda5a41e3870095fce3628601c..485db17d6759f21c07e76154da2aa38c
    "b0ee53f27b5d15c8": [["branch"], "에서 새 스레드"],
    "b57c98da94af259e": "스레드 고정 해제",
    "2d8ddf92810b7fc5": "스레드 고정",
-@@ -3422,6 +3423,8 @@
+@@ -3423,6 +3424,8 @@
    "9415847bb6dca558": [["error"], " 프로젝트는 ", ["path"], "에 있습니다."],
    "6d9a543832f6486a": [["error"], " 이 클라이언트가 동기화되면 사이드바에 표시됩니다."],
    "d2c9a067a5175e4c": "T3 Code에서 프로젝트를 추가할 수 없습니다.",
@@ -5174,15 +5179,15 @@ index ac17843d9ea024eda5a41e3870095fce3628601c..485db17d6759f21c07e76154da2aa38c
    "e6724ed783ed298b": ["브라우저 패널에서 엽니다. ", { "i": 1, "v": "v" }, "하면 내 브라우저에서 엽니다."],
    "b24eb03e35d6ddef": ["이 컴퓨터의 localhost:", { "i": 1, "v": "v" }, "(으)로 포워딩 중입니다. 클릭하면 중지합니다."],
    "92347683e33e9f02": "이 컴퓨터로 포워딩해 여기 있는 모든 앱에서 사용",
-@@ -12189,6 +12193,7 @@
+@@ -12196,6 +12200,7 @@
    "9bcd5d376f71671d": "이 브라우저 탭은 메인 창에 있습니다",
    "8d5cae422ef84b98": "메인 창으로 돌아가 브라우저 보기",
    "33f48a29f21532b7": "스레드: 별도 창으로 열기",
 +  "649c9db40a5890b6": "Thread: Open in New Window",
    "4d8fc9313e363b2d": "제목 메뉴나 마우스 오른쪽 버튼 메뉴에서 스레드를 별도 창으로 열 수 있습니다.",
    "d5955ff43dc976f4": "스레드 팝아웃 창",
-   "0419a86dcbff1088": "beta 팝아웃 분리 플로팅 독립 스레드 창",
-@@ -12278,6 +12283,7 @@
+   "8d657deca274c0d6": "서브에이전트와 풀 리퀘스트의 짧은 업데이트를 새 답변이 대체하면 접습니다. 작업 시간을 펼치면 다시 볼 수 있습니다.",
+@@ -12290,6 +12295,7 @@
    "f9849d33b5718e2e": "고정 해제",
    "3929694003d683ca": "삭제…",
    "fcdec2506ba52c87": "그룹 및 프로젝트",
@@ -5191,10 +5196,10 @@ index ac17843d9ea024eda5a41e3870095fce3628601c..485db17d6759f21c07e76154da2aa38c
    "1d0c0c1419decff5": "고정",
    "aefb74928bd5de6a": "정리",
 diff --git a/apps/web/src/i18n/translations/pl.json b/apps/web/src/i18n/translations/pl.json
-index e34f754c1a32860bcbd4e1037d06732d32500f5f..58241d566b9b6e45769cca122b3ccb2943bb7f26 100644
+index 728b5daced6ef04cd4aa0a241ebeabedbf8da063..bb9b1ab9fa59ce004a89c77eed2d4247ef6e7a49 100644
 --- a/apps/web/src/i18n/translations/pl.json
 +++ b/apps/web/src/i18n/translations/pl.json
-@@ -4516,6 +4516,7 @@
+@@ -4517,6 +4517,7 @@
    "c2b02023479020b1": "Off for all machines",
    "4a7f7185a84cdd16": "Off",
    "4764ea56fa675e1b": "Znajdź w wątku",
@@ -5202,7 +5207,7 @@ index e34f754c1a32860bcbd4e1037d06732d32500f5f..58241d566b9b6e45769cca122b3ccb29
    "b0ee53f27b5d15c8": ["Nowy wątek na ", ["branch"]],
    "b57c98da94af259e": "Odepnij wątek",
    "2d8ddf92810b7fc5": "Przypnij wątek",
-@@ -4625,6 +4626,8 @@
+@@ -4626,6 +4627,8 @@
    "9415847bb6dca558": [["error"], " Projekt znajduje się w ", ["path"], "."],
    "6d9a543832f6486a": [["error"], " Pojawi się na pasku bocznym, gdy ten klient nadrobi opóźnienie."],
    "d2c9a067a5175e4c": "T3 Code nie mógł dodać projektu.",
@@ -5219,15 +5224,15 @@ index e34f754c1a32860bcbd4e1037d06732d32500f5f..58241d566b9b6e45769cca122b3ccb29
    "e6724ed783ed298b": ["Otwórz w panelu przeglądarki. ", { "i": 1, "v": "v" }, " dla Twojej przeglądarki."],
    "b24eb03e35d6ddef": ["Przekierowano na localhost:", { "i": 1, "v": "v" }, " na tym komputerze. Kliknij, aby zatrzymać."],
    "92347683e33e9f02": "Przekieruj na ten komputer, dla dowolnej aplikacji tutaj",
-@@ -13724,6 +13728,7 @@
+@@ -13731,6 +13735,7 @@
    "9bcd5d376f71671d": "Ta karta przeglądarki jest w głównym oknie",
    "8d5cae422ef84b98": "Wróć do głównego okna, aby zobaczyć przeglądarkę",
    "33f48a29f21532b7": "Wątek: Otwórz w osobnym oknie",
 +  "649c9db40a5890b6": "Thread: Open in New Window",
    "4d8fc9313e363b2d": "Otwórz wątek w osobnym oknie z menu jego tytułu lub menu pod prawym przyciskiem myszy.",
    "d5955ff43dc976f4": "Osobne okna wątków",
-   "0419a86dcbff1088": "beta popout odłącz pływające osobne wątek okno",
-@@ -13813,6 +13818,7 @@
+   "8d657deca274c0d6": "Zwija krótkie aktualizacje subagentów i pull requestów, gdy zastąpi je nowsza odpowiedź. Rozwiń czas pracy, aby zobaczyć je ponownie.",
+@@ -13825,6 +13830,7 @@
    "f9849d33b5718e2e": "Odepnij",
    "3929694003d683ca": "Usuń…",
    "fcdec2506ba52c87": "Uporządkuj",
@@ -5236,10 +5241,10 @@ index e34f754c1a32860bcbd4e1037d06732d32500f5f..58241d566b9b6e45769cca122b3ccb29
    "1d0c0c1419decff5": "Przypnij",
    "aefb74928bd5de6a": "Dokończ",
 diff --git a/apps/web/src/i18n/translations/pt-BR.json b/apps/web/src/i18n/translations/pt-BR.json
-index f22c367f67cc5839fa8b6eb77ac3ba0607ac55c9..34329f465fc7a48f0c2ff53a3e016716af27c8b9 100644
+index 8ddc9f3a82fb72ce4f62efca7fc78ee367da0de0..f85ef2d7d9b5ff507b47218993c622a471ad6302 100644
 --- a/apps/web/src/i18n/translations/pt-BR.json
 +++ b/apps/web/src/i18n/translations/pt-BR.json
-@@ -3965,6 +3965,7 @@
+@@ -3966,6 +3966,7 @@
    "c2b02023479020b1": "Off for all machines",
    "4a7f7185a84cdd16": "Off",
    "4764ea56fa675e1b": "Localizar na thread",
@@ -5247,7 +5252,7 @@ index f22c367f67cc5839fa8b6eb77ac3ba0607ac55c9..34329f465fc7a48f0c2ff53a3e016716
    "b0ee53f27b5d15c8": ["Nova thread em ", ["branch"]],
    "b57c98da94af259e": "Desafixar thread",
    "2d8ddf92810b7fc5": "Fixar thread",
-@@ -4074,6 +4075,8 @@
+@@ -4075,6 +4076,8 @@
    "9415847bb6dca558": [["error"], " O projeto está em ", ["path"], "."],
    "6d9a543832f6486a": [["error"], " Ele vai aparecer na barra lateral quando este cliente se atualizar."],
    "d2c9a067a5175e4c": "O T3 Code não conseguiu adicionar o projeto.",
@@ -5264,15 +5269,15 @@ index f22c367f67cc5839fa8b6eb77ac3ba0607ac55c9..34329f465fc7a48f0c2ff53a3e016716
    "e6724ed783ed298b": ["Abrir no painel do navegador. ", { "i": 1, "v": "v" }, " para o seu navegador."],
    "b24eb03e35d6ddef": ["Encaminhada para localhost:", { "i": 1, "v": "v" }, " nesta máquina. Clique para parar."],
    "92347683e33e9f02": "Encaminhar para esta máquina, para qualquer app aqui",
-@@ -12907,6 +12911,7 @@
+@@ -12914,6 +12918,7 @@
    "9bcd5d376f71671d": "Esta aba do navegador está na janela principal",
    "8d5cae422ef84b98": "Voltar para a janela principal para ver o navegador",
    "33f48a29f21532b7": "Thread: abrir em janela separada",
 +  "649c9db40a5890b6": "Thread: Open in New Window",
    "4d8fc9313e363b2d": "Abra uma thread em sua própria janela pelo menu do título ou pelo menu do botão direito.",
    "d5955ff43dc976f4": "Janelas destacadas de thread",
-   "0419a86dcbff1088": "beta popout destacar flutuante independente thread janela",
-@@ -12996,6 +13001,7 @@
+   "8d657deca274c0d6": "Recolhe atualizações curtas de subagentes e pull requests quando uma resposta mais recente as substitui. Expanda o tempo de trabalho para vê-las de novo.",
+@@ -13008,6 +13013,7 @@
    "f9849d33b5718e2e": "Desafixar",
    "3929694003d683ca": "Excluir…",
    "fcdec2506ba52c87": "Organizar",
@@ -5281,10 +5286,10 @@ index f22c367f67cc5839fa8b6eb77ac3ba0607ac55c9..34329f465fc7a48f0c2ff53a3e016716
    "1d0c0c1419decff5": "Fixar",
    "aefb74928bd5de6a": "Concluir",
 diff --git a/apps/web/src/i18n/translations/ru.json b/apps/web/src/i18n/translations/ru.json
-index f81ad994966a5b94ac368b22061f1e63a3ff3240..68bdf7414770c2bdb62fdc331964fc719482626b 100644
+index 466a198d8a9ea3b5b7f85e5bc295e279e3e09b27..bf26fc1f6b01395a70638d3eec3eaa7e65447a20 100644
 --- a/apps/web/src/i18n/translations/ru.json
 +++ b/apps/web/src/i18n/translations/ru.json
-@@ -4377,6 +4377,7 @@
+@@ -4378,6 +4378,7 @@
    "c2b02023479020b1": "Off for all machines",
    "4a7f7185a84cdd16": "Off",
    "4764ea56fa675e1b": "Найти в треде",
@@ -5292,7 +5297,7 @@ index f81ad994966a5b94ac368b22061f1e63a3ff3240..68bdf7414770c2bdb62fdc331964fc71
    "b0ee53f27b5d15c8": ["Новый тред в ", ["branch"]],
    "b57c98da94af259e": "Открепить тред",
    "2d8ddf92810b7fc5": "Закрепить тред",
-@@ -4497,6 +4498,8 @@
+@@ -4498,6 +4499,8 @@
    "9415847bb6dca558": [["error"], " Проект находится в ", ["path"], "."],
    "6d9a543832f6486a": [["error"], " Он появится на боковой панели, когда клиент синхронизируется."],
    "d2c9a067a5175e4c": "T3 Code не удалось добавить проект.",
@@ -5309,15 +5314,15 @@ index f81ad994966a5b94ac368b22061f1e63a3ff3240..68bdf7414770c2bdb62fdc331964fc71
    "e6724ed783ed298b": ["Открыть в панели браузера. ", { "i": 1, "v": "v" }, " — в вашем браузере."],
    "b24eb03e35d6ddef": ["Перенаправлен на localhost:", { "i": 1, "v": "v" }, " на этом компьютере. Нажмите, чтобы остановить."],
    "92347683e33e9f02": "Перенаправить на этот компьютер для любых приложений",
-@@ -13685,6 +13689,7 @@
+@@ -13692,6 +13696,7 @@
    "9bcd5d376f71671d": "Эта вкладка браузера находится в главном окне",
    "8d5cae422ef84b98": "Вернуться в главное окно, чтобы увидеть браузер",
    "33f48a29f21532b7": "Тред: открыть в отдельном окне",
 +  "649c9db40a5890b6": "Thread: Open in New Window",
    "4d8fc9313e363b2d": "Откройте тред в отдельном окне из меню его названия или из контекстного меню.",
    "d5955ff43dc976f4": "Отдельные окна тредов",
-   "0419a86dcbff1088": "бета popout открепить плавающее отдельное тред окно",
-@@ -13774,6 +13779,7 @@
+   "8d657deca274c0d6": "Сворачивает короткие обновления субагентов и пул-реквестов, когда их заменяет более новый ответ. Разверните время работы, чтобы снова их увидеть.",
+@@ -13786,6 +13791,7 @@
    "f9849d33b5718e2e": "Открепить",
    "3929694003d683ca": "Удалить…",
    "fcdec2506ba52c87": "Упорядочить",
@@ -5326,10 +5331,10 @@ index f81ad994966a5b94ac368b22061f1e63a3ff3240..68bdf7414770c2bdb62fdc331964fc71
    "1d0c0c1419decff5": "Закрепить",
    "aefb74928bd5de6a": "Разобрать",
 diff --git a/apps/web/src/i18n/translations/sv.json b/apps/web/src/i18n/translations/sv.json
-index 085c32dc2ebdcd500e4775f4ddaeea0279cafc2f..d1fffd95f49d3c126ae1adb387c38792e59ac052 100644
+index 825a3d78b65b25e1a2380ed0b2b8b39224f7aab7..d4286b8b95bf391cdb341b52d1541eae6d31b4c0 100644
 --- a/apps/web/src/i18n/translations/sv.json
 +++ b/apps/web/src/i18n/translations/sv.json
-@@ -3759,6 +3759,7 @@
+@@ -3760,6 +3760,7 @@
    "c2b02023479020b1": "Off for all machines",
    "4a7f7185a84cdd16": "Off",
    "4764ea56fa675e1b": "Sök i tråden",
@@ -5337,7 +5342,7 @@ index 085c32dc2ebdcd500e4775f4ddaeea0279cafc2f..d1fffd95f49d3c126ae1adb387c38792
    "b0ee53f27b5d15c8": ["Ny tråd på ", ["branch"]],
    "b57c98da94af259e": "Lossa tråd",
    "2d8ddf92810b7fc5": "Fäst tråd",
-@@ -3868,6 +3869,8 @@
+@@ -3869,6 +3870,8 @@
    "9415847bb6dca558": [["error"], " Projektet finns i ", ["path"], "."],
    "6d9a543832f6486a": [["error"], " Det visas i sidofältet när den här klienten har kommit ikapp."],
    "d2c9a067a5175e4c": "T3 Code kunde inte lägga till projektet.",
@@ -5354,15 +5359,15 @@ index 085c32dc2ebdcd500e4775f4ddaeea0279cafc2f..d1fffd95f49d3c126ae1adb387c38792
    "e6724ed783ed298b": ["Öppna i webbläsarpanelen. ", { "i": 1, "v": "v" }, " för din webbläsare."],
    "b24eb03e35d6ddef": ["Vidarebefordrad till localhost:", { "i": 1, "v": "v" }, " på den här datorn. Klicka för att stoppa."],
    "92347683e33e9f02": "Vidarebefordra till den här datorn, för alla appar här",
-@@ -12689,6 +12693,7 @@
+@@ -12696,6 +12700,7 @@
    "9bcd5d376f71671d": "Den här webbläsarfliken finns i huvudfönstret",
    "8d5cae422ef84b98": "Återgå till huvudfönstret för att visa webbläsaren",
    "33f48a29f21532b7": "Tråd: öppna i eget fönster",
 +  "649c9db40a5890b6": "Thread: Open in New Window",
    "4d8fc9313e363b2d": "Öppna en tråd i ett eget fönster från titelmenyn eller högerklicksmenyn.",
    "d5955ff43dc976f4": "Fristående trådfönster",
-   "0419a86dcbff1088": "beta popout lossa flytande fristående tråd fönster",
-@@ -12778,6 +12783,7 @@
+   "8d657deca274c0d6": "Fäller ihop korta uppdateringar från subagenter och pull requests när ett nyare svar ersätter dem. Fäll ut arbetstiden för att se dem igen.",
+@@ -12790,6 +12795,7 @@
    "f9849d33b5718e2e": "Lossa",
    "3929694003d683ca": "Ta bort…",
    "fcdec2506ba52c87": "Organisera",
@@ -5371,10 +5376,10 @@ index 085c32dc2ebdcd500e4775f4ddaeea0279cafc2f..d1fffd95f49d3c126ae1adb387c38792
    "1d0c0c1419decff5": "Fäst",
    "aefb74928bd5de6a": "Markera som klar",
 diff --git a/apps/web/src/i18n/translations/zh.json b/apps/web/src/i18n/translations/zh.json
-index ca6aa4121b9a7d516fe09ac37d5856e881664812..a31d0a9a65882c0507a65ad3ba0dc83772e5ce49 100644
+index 0ef11bf62bbb675e39be8295f11cb880d75e1898..7c9f773197420bc53b7d84a595450843c53825d4 100644
 --- a/apps/web/src/i18n/translations/zh.json
 +++ b/apps/web/src/i18n/translations/zh.json
-@@ -3110,6 +3110,7 @@
+@@ -3111,6 +3111,7 @@
    "c2b02023479020b1": "Off for all machines",
    "4a7f7185a84cdd16": "Off",
    "4764ea56fa675e1b": "在会话中查找",
@@ -5382,7 +5387,7 @@ index ca6aa4121b9a7d516fe09ac37d5856e881664812..a31d0a9a65882c0507a65ad3ba0dc837
    "b0ee53f27b5d15c8": ["在 ", ["branch"], " 分支新建会话"],
    "b57c98da94af259e": "取消置顶会话",
    "2d8ddf92810b7fc5": "置顶会话",
-@@ -3219,6 +3220,8 @@
+@@ -3220,6 +3221,8 @@
    "9415847bb6dca558": [["error"], " 项目位于 ", ["path"], "。"],
    "6d9a543832f6486a": [["error"], " 此客户端同步后，它会出现在侧边栏中。"],
    "d2c9a067a5175e4c": "T3 Code 无法添加该项目。",
@@ -5399,15 +5404,15 @@ index ca6aa4121b9a7d516fe09ac37d5856e881664812..a31d0a9a65882c0507a65ad3ba0dc837
    "e6724ed783ed298b": ["在浏览器面板中打开。", { "i": 1, "v": "v" }, " 以在你的浏览器中打开。"],
    "b24eb03e35d6ddef": ["已转发到本机的 localhost:", { "i": 1, "v": "v" }, "。点击停止。"],
    "92347683e33e9f02": "转发到本机，供这里的任何应用使用",
-@@ -11976,6 +11980,7 @@
+@@ -11983,6 +11987,7 @@
    "9bcd5d376f71671d": "此浏览器标签页位于主窗口",
    "8d5cae422ef84b98": "返回主窗口以查看浏览器",
    "33f48a29f21532b7": "会话：弹出到独立窗口",
 +  "649c9db40a5890b6": "Thread: Open in New Window",
    "4d8fc9313e363b2d": "通过标题菜单或右键菜单，在独立窗口中打开会话。",
    "d5955ff43dc976f4": "独立会话窗口",
-   "0419a86dcbff1088": "beta 弹出 独立 浮动 窗口 会话",
-@@ -12065,6 +12070,7 @@
+   "8d657deca274c0d6": "当较新的回复取代子智能体和 pull request 的简短更新时，将其折叠。展开工作时长即可再次查看。",
+@@ -12077,6 +12082,7 @@
    "f9849d33b5718e2e": "取消置顶",
    "3929694003d683ca": "删除…",
    "fcdec2506ba52c87": "整理",
@@ -5416,7 +5421,7 @@ index ca6aa4121b9a7d516fe09ac37d5856e881664812..a31d0a9a65882c0507a65ad3ba0dc837
    "1d0c0c1419decff5": "置顶",
    "aefb74928bd5de6a": "搞定",
 diff --git a/apps/web/src/localApi.ts b/apps/web/src/localApi.ts
-index a717f1fa6b5cd310ae71f91d3d1b0cad8f7ef17d..24fe24568be4ad2a72be85060f0009789c38925a 100644
+index e08491800bc74ad81891421b37d078f08ad68250..874d10bb3737babd81c948c0b39125909164c823 100644
 --- a/apps/web/src/localApi.ts
 +++ b/apps/web/src/localApi.ts
 @@ -8,7 +8,11 @@ import { getMessages, msg } from "gt-react";
@@ -5432,27 +5437,28 @@ index a717f1fa6b5cd310ae71f91d3d1b0cad8f7ef17d..24fe24568be4ad2a72be85060f000978
  import { readBrowserClientSettings, writeBrowserClientSettings } from "./clientPersistenceStorage";
  
  let cachedApi: LocalApi | undefined;
-@@ -66,8 +70,18 @@ export function createLocalApi(): LocalApi {
+@@ -66,6 +70,21 @@ export function createLocalApi(): LocalApi {
          options?: { minWidth: number },
        ): Promise<T | null> => {
          const m = await getMessages();
--        if (window.desktopBridge && window.desktopBridge.getClientPlatform() !== "darwin") {
--          return window.desktopBridge.showContextMenu(items, position, source) as Promise<T | null>;
 +        const desktop = window.desktopBridge;
 +        if (desktop && desktop.getClientPlatform() !== "darwin") {
 +          const hasWindowIcon = (item: ContextMenuItem<T>) =>
 +            item.icon === "app-window" && !item.iconImage;
 +          const iconImage = items.some(hasWindowIcon) ? await getAppWindowMenuIcon() : null;
-+          return desktop.showContextMenu(
++          return showContextMenuFallback(
 +            iconImage
 +              ? items.map((item) => (hasWindowIcon(item) ? { ...item, iconImage } : item))
 +              : items,
 +            position,
 +            source,
-+          ) as Promise<T | null>;
-         }
++            m,
++            options?.minWidth,
++          );
++        }
          return showContextMenuFallback(items, position, source, m, options?.minWidth);
        },
+       close: async () => {
 diff --git a/apps/web/src/reopenClosedView.test.ts b/apps/web/src/reopenClosedView.test.ts
 index 7e6ef753c3462b9b5344bcfb30547da13c7705c5..a6362c95a84713cb3a82a024a81ec9af6cc13975 100644
 --- a/apps/web/src/reopenClosedView.test.ts
@@ -5714,7 +5720,7 @@ index 92896ff2b41888d864d909165ff6902da3cd7362..d55c5d4a7196ec8f40fad67d406bbad9
        ) : null}
        {isWelcome ? (
 diff --git a/docs/user/thread-sidebar.md b/docs/user/thread-sidebar.md
-index 9afdfe9ce2c3f4c1bbcaf3688ae87f6797021a69..c099c1aff2eef823a00c504e1aca0673540fd3cb 100644
+index c8a37f7272b519c118b1e7423b8a6b0c7bddfc74..696f286626598885492c27dd1696474eaaa11310 100644
 --- a/docs/user/thread-sidebar.md
 +++ b/docs/user/thread-sidebar.md
 @@ -147,6 +147,10 @@ On web and desktop, subagents, side chats, and [threads on linked machines](./re
@@ -5737,7 +5743,7 @@ index 9afdfe9ce2c3f4c1bbcaf3688ae87f6797021a69..c099c1aff2eef823a00c504e1aca0673
  ## Side chats
  
 diff --git a/packages/contracts/src/ipc.ts b/packages/contracts/src/ipc.ts
-index ec3ae049d7b458ebfa04b73242c2e4ff22f5693b..0aaefece10e07400da406267130c1c6ccc68a911 100644
+index add08efd3b54c6641df196c779b824e42baab14d..0a0141462f2444a4b0c054766caef63c46f65786 100644
 --- a/packages/contracts/src/ipc.ts
 +++ b/packages/contracts/src/ipc.ts
 @@ -3,7 +3,7 @@ import type { DatabaseMigrationProgress } from "./server.ts";
@@ -5749,7 +5755,7 @@ index ec3ae049d7b458ebfa04b73242c2e4ff22f5693b..0aaefece10e07400da406267130c1c6c
  import { BrowserProfileId } from "./browserProfile.ts";
  import type {
    BrowserImportResult,
-@@ -1149,6 +1149,11 @@ export const DesktopAppleSpeechTranscribeInputSchema = Schema.Struct({
+@@ -1115,6 +1115,11 @@ export const DesktopAppleSpeechTranscribeInputSchema = Schema.Struct({
  export const SystemSettingsPaneSchema = Schema.Literals(["full-disk-access"]);
  export type SystemSettingsPane = typeof SystemSettingsPaneSchema.Type;
  
@@ -5761,7 +5767,7 @@ index ec3ae049d7b458ebfa04b73242c2e4ff22f5693b..0aaefece10e07400da406267130c1c6c
  export interface DesktopBridge {
    isCustomFrontend?: () => boolean;
    restoreBundledFrontend?: () => Promise<void>;
-@@ -1177,6 +1182,8 @@ export interface DesktopBridge {
+@@ -1143,6 +1148,8 @@ export interface DesktopBridge {
     * only the main process can spend a notification click's activation token.
     */
    revealWindow: () => Promise<void>;

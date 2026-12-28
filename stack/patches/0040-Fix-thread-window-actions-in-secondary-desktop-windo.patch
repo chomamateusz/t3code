@@ -7,7 +7,7 @@ MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
 
-- Attach native context menus and folder, favicon, and theme file dialogs to the IPC sender, or to its focused, registered Labs pop-out while it is live.
+- Attach folder, favicon, and theme file dialogs to the IPC sender, or to its focused, registered Labs pop-out while it is live.
 - Exclude the sender from thread-window reuse while restoring and focusing another matching window.
 - Use the tracked route for loading and error pages, honor live app routes (including home and settings), and recognize thread-link redirects.
 - Center and cascade new windows on the sender's display, even without the main window, preserving saved dimensions up to the display's work area.
@@ -25,13 +25,15 @@ Tests:
 Port to 3419a689e7: the desktop window test keeps upstream's quit-shortcut channel import next to this commit's thread-window handler import; upstream no longer has the splash-window scenario helper, so its fake window service needs no change.
 
 Port to bd4434deca: upstream's DesktopWindow.ts declares runSync itself, so this commit no longer adds it.
+
+Port to a1ff8260047: upstream c736b8d356 (#66789) removed the native context menu bridge, and every platform draws the in-app menu in the calling window or its focused pop-out. This commit no longer changes the showContextMenu handler; its ownership cases now run against the favicon dialog, which uses the same owner resolver.
 ---
  apps/desktop/src/app/DesktopLifecycle.test.ts |   4 +
  .../src/electron/ElectronWindow.test.ts       |  22 ++
  apps/desktop/src/electron/ElectronWindow.ts   |  35 +++
  apps/desktop/src/ipc/methods/threadWindow.ts  |   4 +-
- apps/desktop/src/ipc/methods/window.test.ts   | 116 +++++++-
- apps/desktop/src/ipc/methods/window.ts        |  31 ++-
+ apps/desktop/src/ipc/methods/window.test.ts   | 114 +++++++-
+ apps/desktop/src/ipc/methods/window.ts        |  26 +-
  .../src/ssh/DesktopSshPasswordPrompts.test.ts |   2 +
  .../desktop/src/updates/updatesTestHarness.ts |   2 +
  apps/desktop/src/window/DesktopWindow.test.ts | 254 +++++++++++++++++-
@@ -39,7 +41,7 @@ Port to bd4434deca: upstream's DesktopWindow.ts declares runSync itself, so this
  apps/desktop/src/window/ThreadWindows.test.ts |  13 +
  apps/desktop/src/window/ThreadWindows.ts      |  28 +-
  docs/user/thread-sidebar.md                   |   2 +-
- 13 files changed, 503 insertions(+), 45 deletions(-)
+ 13 files changed, 499 insertions(+), 42 deletions(-)
 
 diff --git a/apps/desktop/src/app/DesktopLifecycle.test.ts b/apps/desktop/src/app/DesktopLifecycle.test.ts
 index d042934721f6a8d2f6905a81361ab5dde646cfdd..fe51ecb2d1d46b0bbfc4218b32e6d620357cfd0e 100644
@@ -172,7 +174,7 @@ index 2c868257f19a8ae2867e249cd351b8fe6d4ba105..90933af71aef5b93a39fdc6a1ed03397
    }),
  });
 diff --git a/apps/desktop/src/ipc/methods/window.test.ts b/apps/desktop/src/ipc/methods/window.test.ts
-index 710f64328fb3560a8888601b54ba1797ebeb144e..a485bb18169d5e62ae943760fa6a53e77e33981b 100644
+index 710f64328fb3560a8888601b54ba1797ebeb144e..02b54956506dbecc41f70240bb99ba0126b2b3a5 100644
 --- a/apps/desktop/src/ipc/methods/window.test.ts
 +++ b/apps/desktop/src/ipc/methods/window.test.ts
 @@ -11,14 +11,16 @@ import * as Option from "effect/Option";
@@ -194,15 +196,7 @@ index 710f64328fb3560a8888601b54ba1797ebeb144e..a485bb18169d5e62ae943760fa6a53e7
  }));
  
  import * as DesktopEnvironment from "../../app/DesktopEnvironment.ts";
-@@ -30,6 +32,7 @@ import * as DesktopShellEnvironment from "../../shell/DesktopShellEnvironment.ts
- import * as DesktopManagedPolicy from "../../app/DesktopManagedPolicy.ts";
- import * as DesktopWslEnvironment from "../../wsl/DesktopWslEnvironment.ts";
- import * as ElectronDialog from "../../electron/ElectronDialog.ts";
-+import * as ElectronMenu from "../../electron/ElectronMenu.ts";
- import * as ElectronWindow from "../../electron/ElectronWindow.ts";
- import * as IpcChannels from "../channels.ts";
- import * as DesktopIpc from "../DesktopIpc.ts";
-@@ -38,9 +41,12 @@ import {
+@@ -38,6 +40,8 @@ import {
    getWindowFullscreenState,
    installRelayTelemetryEnabled,
    pickFolder,
@@ -211,11 +205,7 @@ index 710f64328fb3560a8888601b54ba1797ebeb144e..a485bb18169d5e62ae943760fa6a53e7
    probeRemoteEditors,
    readMedia,
    revealWindow,
-+  showContextMenu,
-   syncHtmlFullscreen,
-   toLocalBackendPath,
- } from "./window.ts";
-@@ -251,7 +257,7 @@ describe("pickFolder", () => {
+@@ -251,7 +255,7 @@ describe("pickFolder", () => {
              pickFolder: () => Effect.succeedSome(selectedFolder),
            }),
            Layer.mock(ElectronWindow.ElectronWindow)({
@@ -224,7 +214,7 @@ index 710f64328fb3560a8888601b54ba1797ebeb144e..a485bb18169d5e62ae943760fa6a53e7
              isAppWebContentsSync: () => false,
            }),
            DesktopBackendPool.layerTest(instances),
-@@ -530,6 +536,110 @@ it.effect("reads fullscreen and reveals the sender's app window instead of main"
+@@ -530,6 +534,110 @@ it.effect("reads fullscreen and reveals the sender's app window instead of main"
    }).pipe(Effect.provide(layer));
  });
  
@@ -234,7 +224,7 @@ index 710f64328fb3560a8888601b54ba1797ebeb144e..a485bb18169d5e62ae943760fa6a53e7
 +  { sender: "main", focused: "popout", expected: "popout" },
 +  { sender: "secondary", focused: "popout", expected: "secondary" },
 +] as const)(
-+  "parents the native context menu to $expected (sender=$sender, focused=$focused)",
++  "parents the favicon dialog to $expected (sender=$sender, focused=$focused)",
 +  ({ sender, focused, expected }) => {
 +    const makeWindow = (id: number) =>
 +      Object.assign(new NodeEvents.EventEmitter(), {
@@ -246,38 +236,38 @@ index 710f64328fb3560a8888601b54ba1797ebeb144e..a485bb18169d5e62ae943760fa6a53e7
 +      secondary: makeWindow(2),
 +      popout: makeWindow(3),
 +    };
-+    const items = [{ id: "open-in-window", label: "Open in new window" }];
-+    const position = { x: 120, y: 180 };
-+    const showMenu = vi.fn((_input: ElectronMenu.ElectronMenuContextInput) =>
-+      Effect.succeedSome("open-in-window"),
-+    );
++    const owners: Option.Option<Electron.BrowserWindow>[] = [];
 +    return Effect.gen(function* () {
 +      const electronWindow = yield* ElectronWindow.ElectronWindow;
 +      yield* electronWindow.setMain(windows.main);
 +      yield* electronWindow.registerAppWindow(windows.secondary);
 +      yield* electronWindow.registerChildWindow(windows.main, windows.popout);
 +      focusedWindow.mockReturnValue(windows[focused]);
-+      const result = yield* showContextMenu.handler(
-+        { items, position, source: "mouse" },
-+        { sender: { id: windows[sender].webContents.id } },
-+      );
-+      assert.equal(result, "open-in-window");
-+      assert.deepEqual(showMenu.mock.calls, [
-+        [
-+          {
-+            window: windows[expected],
-+            items,
-+            position: Option.some(position),
-+            source: Option.some("mouse" as const),
-+          },
-+        ],
-+      ]);
++      const result = yield* pickProjectFavicon.handler(undefined, {
++        sender: { id: windows[sender].webContents.id },
++      });
++      assert.isNull(result);
++      assert.deepEqual(owners, [Option.some(windows[expected])]);
 +    }).pipe(
 +      Effect.ensuring(Effect.sync(() => focusedWindow.mockReset())),
 +      Effect.provide(
-+        Layer.merge(
-+          Layer.mock(ElectronMenu.ElectronMenu)({ showContextMenu: showMenu }),
++        Layer.mergeAll(
++          Layer.succeed(ElectronDialog.ElectronDialog, {
++            pickFolder: () => Effect.die("unexpected folder picker"),
++            pickFiles: ({ owner }) =>
++              Effect.sync(() => {
++                owners.push(owner);
++                return [];
++              }),
++            showMessageBox: () => Effect.die("unexpected message box"),
++            showMessageBoxSync: () => Effect.die("unexpected message box"),
++            showErrorBox: () => Effect.die("unexpected error box"),
++          }),
 +          ElectronWindow.layer.pipe(Layer.provide(Layer.succeed(HostProcess.Platform, "linux"))),
++          DesktopAppSettings.layerTest({
++            ...DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS,
++            localEnvironmentEnabled: true,
++          }),
 +        ),
 +      ),
 +    );
@@ -336,10 +326,10 @@ index 710f64328fb3560a8888601b54ba1797ebeb144e..a485bb18169d5e62ae943760fa6a53e7
    const fullscreenWindow = (fullscreen: boolean, { animatedExit = false } = {}) => {
      let current = fullscreen;
 diff --git a/apps/desktop/src/ipc/methods/window.ts b/apps/desktop/src/ipc/methods/window.ts
-index beeb062b6576a3bfa728fe4f72f25cc7c10392c2..a653121e3b30c235c305f5f7e6dfb823d68955b9 100644
+index 148a4df1b33883d49cdefc1a789a1d757206c2d5..e0f751310541fa8db9a602c8b1246bf732d8417f 100644
 --- a/apps/desktop/src/ipc/methods/window.ts
 +++ b/apps/desktop/src/ipc/methods/window.ts
-@@ -308,13 +308,23 @@ const targetRunningDistro = Effect.fn("desktop.ipc.window.targetRunningDistro")(
+@@ -294,13 +294,23 @@ const targetRunningDistro = Effect.fn("desktop.ipc.window.targetRunningDistro")(
    return config.value.runningDistro;
  });
  
@@ -365,7 +355,7 @@ index beeb062b6576a3bfa728fe4f72f25cc7c10392c2..a653121e3b30c235c305f5f7e6dfb823
      const environment = yield* DesktopEnvironment.DesktopEnvironment;
      const appSettings = yield* DesktopAppSettings.DesktopAppSettings;
      const wslEnvironment = yield* DesktopWslEnvironment.DesktopWslEnvironment;
-@@ -349,7 +359,7 @@ export const pickFolder = DesktopIpc.makeIpcMethod({
+@@ -335,7 +345,7 @@ export const pickFolder = DesktopIpc.makeIpcMethod({
          )
        : environment.resolvePickFolderDefaultPath(options);
      const selectedPath = yield* dialog.pickFolder({
@@ -374,7 +364,7 @@ index beeb062b6576a3bfa728fe4f72f25cc7c10392c2..a653121e3b30c235c305f5f7e6dfb823
        defaultPath,
      });
      if (Option.isNone(selectedPath)) {
-@@ -392,15 +402,14 @@ export const pickProjectFavicon = DesktopIpc.makeIpcMethod({
+@@ -378,15 +388,14 @@ export const pickProjectFavicon = DesktopIpc.makeIpcMethod({
    channel: IpcChannels.PICK_PROJECT_FAVICON_CHANNEL,
    payload: Schema.UndefinedOr(Schema.String),
    result: Schema.NullOr(Schema.String),
@@ -392,20 +382,7 @@ index beeb062b6576a3bfa728fe4f72f25cc7c10392c2..a653121e3b30c235c305f5f7e6dfb823
        defaultPath: Option.fromNullishOr(initialPath),
        multiple: false,
        filters: [
-@@ -428,10 +437,9 @@ export const showContextMenu = DesktopIpc.makeIpcMethod({
-   channel: IpcChannels.CONTEXT_MENU_CHANNEL,
-   payload: ContextMenuInput,
-   result: Schema.NullOr(Schema.String),
--  handler: Effect.fn("desktop.ipc.window.showContextMenu")(function* (input) {
-+  handler: Effect.fn("desktop.ipc.window.showContextMenu")(function* (input, event) {
-     const electronMenu = yield* ElectronMenu.ElectronMenu;
--    const electronWindow = yield* ElectronWindow.ElectronWindow;
--    const window = yield* electronWindow.focusedMainOrFirst;
-+    const window = yield* resolveIpcOwnerWindow(event);
-     if (Option.isNone(window)) {
-       return null;
-     }
-@@ -708,9 +716,8 @@ export const pickThemeFiles = DesktopIpc.makeIpcMethod({
+@@ -672,9 +681,8 @@ export const pickThemeFiles = DesktopIpc.makeIpcMethod({
    channel: IpcChannels.PICK_THEME_FILES_CHANNEL,
    payload: Schema.Undefined,
    result: Schema.NullOr(Schema.Array(PickedThemeFileSchema)),
@@ -416,7 +393,7 @@ index beeb062b6576a3bfa728fe4f72f25cc7c10392c2..a653121e3b30c235c305f5f7e6dfb823
      const fileSystem = yield* FileSystem.FileSystem;
      const path = yield* Path.Path;
      const extensionsDir = path.join(yield* HostProcess.HomeDirectory, ".vscode", "extensions");
-@@ -718,7 +725,7 @@ export const pickThemeFiles = DesktopIpc.makeIpcMethod({
+@@ -682,7 +690,7 @@ export const pickThemeFiles = DesktopIpc.makeIpcMethod({
        .exists(extensionsDir)
        .pipe(Effect.orElseSucceed(() => false));
      const paths = yield* dialog.pickFiles({
@@ -439,10 +416,10 @@ index d9565c902cb4e56ce9bda1408dca746225cc6573..14da9d3a279c5a7e14266023f9c07419
        appWindowForSender: () => Effect.succeedNone,
        focusedAppWindowOrMain: Effect.succeedNone,
 diff --git a/apps/desktop/src/updates/updatesTestHarness.ts b/apps/desktop/src/updates/updatesTestHarness.ts
-index 9dc9bc2186e9508433ad6945816c9065e9d1a498..795d5bbeb2206b4765bd61213fedfba78049f304 100644
+index c7598793f600f4c4fe47e2294077472098c9ca60..f69783567faafea0f4ca82c7ff166587ef0a267f 100644
 --- a/apps/desktop/src/updates/updatesTestHarness.ts
 +++ b/apps/desktop/src/updates/updatesTestHarness.ts
-@@ -154,6 +154,8 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
+@@ -159,6 +159,8 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
      currentMainOrFirst: Effect.succeedNone,
      focusedMainOrFirst: Effect.succeedNone,
      registerAppWindow: () => Effect.void,
@@ -452,18 +429,18 @@ index 9dc9bc2186e9508433ad6945816c9065e9d1a498..795d5bbeb2206b4765bd61213fedfba7
      appWindowForSender: () => Effect.succeedNone,
      focusedAppWindowOrMain: Effect.succeedNone,
 diff --git a/apps/desktop/src/window/DesktopWindow.test.ts b/apps/desktop/src/window/DesktopWindow.test.ts
-index 22e89a6359920b18655d783320f018068e55e877..2da7f639bd77a2671352bb05c27987e99e72ffe9 100644
+index f7e458b1b76abd1f13a1f075e015cb10dbf64ab3..cb65f350cc68897a30e9d1812a21505fd7d09668 100644
 --- a/apps/desktop/src/window/DesktopWindow.test.ts
 +++ b/apps/desktop/src/window/DesktopWindow.test.ts
-@@ -74,6 +74,7 @@ import {
-   SNAP_SHOT_EVENT_CHANNEL,
+@@ -75,6 +75,7 @@ import {
    SYSTEM_RESUME_CHANNEL,
+   MENU_ACTION_CHANNEL,
  } from "../ipc/channels.ts";
 +import { openThreadWindow } from "../ipc/methods/threadWindow.ts";
  import * as DesktopServerExposure from "../backend/DesktopServerExposure.ts";
  import * as DesktopWindow from "./DesktopWindow.ts";
  import { QUIT_HOLD_DURATION_MS } from "./QuitHold.ts";
-@@ -96,7 +97,7 @@ const environmentInput = {
+@@ -97,7 +98,7 @@ const environmentInput = {
    runningUnderArm64Translation: false,
  } satisfies DesktopEnvironment.MakeDesktopEnvironmentInput;
  
@@ -472,7 +449,7 @@ index 22e89a6359920b18655d783320f018068e55e877..2da7f639bd77a2671352bb05c27987e9
    const windowListenerLists = new Map<string, Array<(...args: readonly unknown[]) => unknown>>();
    const windowListeners = {
      get(eventName: string) {
-@@ -125,7 +126,7 @@ function makeFakeBrowserWindow() {
+@@ -126,7 +127,7 @@ function makeFakeBrowserWindow() {
    };
    let zoomLevel = 0;
    const webContents = {
@@ -481,7 +458,7 @@ index 22e89a6359920b18655d783320f018068e55e877..2da7f639bd77a2671352bb05c27987e9
      session: {
        setPermissionRequestHandler: vi.fn(),
        availableSpellCheckerLanguages: ["en-GB", "en-US"],
-@@ -138,7 +139,7 @@ function makeFakeBrowserWindow() {
+@@ -139,7 +140,7 @@ function makeFakeBrowserWindow() {
      copyImageAt: vi.fn(),
      focus: vi.fn(),
      isDestroyed: vi.fn(() => false),
@@ -490,7 +467,7 @@ index 22e89a6359920b18655d783320f018068e55e877..2da7f639bd77a2671352bb05c27987e9
      getZoomLevel: vi.fn(() => zoomLevel),
      getZoomFactor: vi.fn(() => 1.2 ** zoomLevel),
      setZoomLevel: vi.fn((level: number) => {
-@@ -439,6 +440,13 @@ function layerTest(input: {
+@@ -434,6 +435,13 @@ function layerTest(input: {
      }),
    );
  
@@ -504,7 +481,7 @@ index 22e89a6359920b18655d783320f018068e55e877..2da7f639bd77a2671352bb05c27987e9
    const layerElectronWindow = Layer.succeed(ElectronWindow.ElectronWindow, {
      create: (options) =>
        Effect.gen(function* () {
-@@ -457,14 +465,24 @@ function layerTest(input: {
+@@ -452,14 +460,24 @@ function layerTest(input: {
        input.focusedWindow === undefined
          ? Ref.get(input.mainWindow)
          : Effect.succeedSome(input.focusedWindow),
@@ -532,7 +509,7 @@ index 22e89a6359920b18655d783320f018068e55e877..2da7f639bd77a2671352bb05c27987e9
      clearMain: () => Ref.set(input.mainWindow, Option.none()),
      prepareReveal: () => Effect.succeed(false),
      reveal: (window) => Effect.sync(() => input.onReveal?.(window)),
-@@ -1695,6 +1713,230 @@ describe("DesktopWindow", () => {
+@@ -1687,6 +1705,230 @@ describe("DesktopWindow", () => {
      }),
    );
  
@@ -764,7 +741,7 @@ index 22e89a6359920b18655d783320f018068e55e877..2da7f639bd77a2671352bb05c27987e9
      Effect.gen(function* () {
        const main = makeFakeBrowserWindow();
 diff --git a/apps/desktop/src/window/DesktopWindow.ts b/apps/desktop/src/window/DesktopWindow.ts
-index c67e4d259294215b54597ae6639ec5873b107599..dc81a1b04603b68ed4de720eba60a8e029518b3d 100644
+index 8b6895a1a4c2f7b287c2d076f20e69d11b663630..814f9edcc660d52a6d2b791454d4e807649bea32 100644
 --- a/apps/desktop/src/window/DesktopWindow.ts
 +++ b/apps/desktop/src/window/DesktopWindow.ts
 @@ -186,7 +186,10 @@ export type MainWindowContentsCommand = "reload" | "forceReload" | "toggleDevToo
@@ -813,7 +790,7 @@ index c67e4d259294215b54597ae6639ec5873b107599..dc81a1b04603b68ed4de720eba60a8e0
        // The app runs in this window's page. A covered or minimized page stops its frames,
        // timers and resize observers, which would freeze every pop-out it draws.
        holdBackgroundThrottlingOff(window.webContents, "thread-popouts", true);
-@@ -1700,6 +1704,7 @@ export const make = Effect.gen(function* () {
+@@ -1701,6 +1705,7 @@ export const make = Effect.gen(function* () {
        if (window.isDestroyed()) continue;
        const liveRoute = extractRestorableWindowRoute(window.webContents.getURL(), baseUrl, {
          allowRoot: true,
@@ -821,7 +798,7 @@ index c67e4d259294215b54597ae6639ec5873b107599..dc81a1b04603b68ed4de720eba60a8e0
        });
        if (liveRoute !== null) entry.route = liveRoute;
        if (entry.revealed && entry.boundsPersistenceEnabled) {
-@@ -1926,7 +1931,10 @@ export const make = Effect.gen(function* () {
+@@ -1927,7 +1932,10 @@ export const make = Effect.gen(function* () {
        yield* electronWindow.registerAppWindow(window);
  
        const updateSecondaryRoute = (rawUrl: string) => {
@@ -833,7 +810,7 @@ index c67e4d259294215b54597ae6639ec5873b107599..dc81a1b04603b68ed4de720eba60a8e0
          if (nextRoute === null || nextRoute === entry.route) return;
          entry.route = nextRoute;
          if (!restoringThreadWindows) runFork(threadWindowsPersistence.flush);
-@@ -2085,6 +2093,7 @@ export const make = Effect.gen(function* () {
+@@ -2086,6 +2094,7 @@ export const make = Effect.gen(function* () {
  
    const openThreadWindow = Effect.fn("DesktopWindow.openThreadWindow")(function* (
      ref: ThreadWindowRef,
@@ -841,7 +818,7 @@ index c67e4d259294215b54597ae6639ec5873b107599..dc81a1b04603b68ed4de720eba60a8e0
    ) {
      if (yield* Ref.get(desktopState.quitting)) return;
      const baseUrl = getDesktopUrl(environment.isDevelopment);
-@@ -2094,9 +2103,9 @@ export const make = Effect.gen(function* () {
+@@ -2095,9 +2104,9 @@ export const make = Effect.gen(function* () {
        window.focus();
      };
      const existing = [...secondaryWindows].find(([window, entry]) => {
@@ -853,7 +830,7 @@ index c67e4d259294215b54597ae6639ec5873b107599..dc81a1b04603b68ed4de720eba60a8e0
          ? liveUrl
          : buildAppWindowUrl(baseUrl, entry.route);
        return windowShowsThread(effectiveUrl, ref);
-@@ -2106,11 +2115,18 @@ export const make = Effect.gen(function* () {
+@@ -2107,11 +2116,18 @@ export const make = Effect.gen(function* () {
        return;
      }
      const main = yield* electronWindow.main;
@@ -873,7 +850,7 @@ index c67e4d259294215b54597ae6639ec5873b107599..dc81a1b04603b68ed4de720eba60a8e0
        displays: displays.map((display) => ({ workArea: display.workArea ?? display.bounds })),
        anchorWorkArea,
        occupiedOrigins: liveSecondaryWindows().map((window) => window.getNormalBounds()),
-@@ -2425,6 +2441,7 @@ export const make = Effect.gen(function* () {
+@@ -2426,6 +2442,7 @@ export const make = Effect.gen(function* () {
              if (win.isDestroyed()) continue;
              const liveRoute = extractRestorableWindowRoute(win.webContents.getURL(), baseUrl, {
                allowRoot: true,
@@ -977,7 +954,7 @@ index 8cddd1b9054dddbda43cf016f3305ea3e7af83a0..2806ea6f7233ad0acbdf2039b6065620
        rest.length === 0 &&
        environmentId !== undefined &&
 diff --git a/docs/user/thread-sidebar.md b/docs/user/thread-sidebar.md
-index 7e92f058b10969857ab2849e2abc3a454bc3e9c4..d0026ebe937ee3259293f108c38854382e7caa4b 100644
+index f8a1d3744a9f550f3e686f06aaf0964eca19054d..4e92d40889df2807ebe29f234f61affcd20fc359 100644
 --- a/docs/user/thread-sidebar.md
 +++ b/docs/user/thread-sidebar.md
 @@ -160,7 +160,7 @@ On web and desktop, subagents, side chats, and [threads on linked machines](./re
