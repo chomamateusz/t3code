@@ -17,8 +17,10 @@ another machine and both can take a terminal, Thread otherwise.
   drawer, the active one first, as project scripts do. It shows and focuses that
   tab and writes the command there, in the folder the shell is in. Busy, exited
   and unreported terminals are left alone. The server reports a started program
-  up to about a second late, so a terminal that just got a command is not reused
-  for three seconds.
+  up to about a second late, so a terminal is held from the moment a command picks
+  it until three seconds after that command ends or its thread closes.
+- After a reconnect the client still has the last connection's terminal list. Local
+  takes no terminal from it until the new connection has sent its own.
 - Without an idle one, Local opens a new terminal on this device, focuses it and
   writes the command once the terminal is open. A failed open or write shows
   the thread error and runs nothing anywhere. Closing the tab, or archiving or
@@ -59,7 +61,10 @@ Tests:
 - terminal/deviceCommandRunner.test.ts: one start per pending command, write only
   after the open and only on the device, nothing written after an unknown folder,
   a failed open, a closed tab or a closed thread, and no second command into a
-  terminal whose first one may not be reported yet.
+  terminal whose first one may not be reported yet, even when both start at once.
+  A terminal whose open never answers is freed once its thread closes.
+- state/terminalSessions.test.ts: no terminals are known after a reconnect until the
+  new connection lists them.
 - terminal/remoteTerminalClose.test.ts: closing a thread's terminals stops what it
   was still starting.
 - ChatView browser tests: a command stays with its thread when another opens before
@@ -82,11 +87,11 @@ Tests:
  .../src/components/chat/MessagesTimeline.tsx  |   3 +
  .../components/chat/TimelineAssistantRows.tsx |   2 +
  .../src/components/chat/timelineRowContext.ts |   1 +
- .../components/chat/useChatTerminalActions.ts |  94 ++++++-
+ .../components/chat/useChatTerminalActions.ts | 101 ++++++--
  .../components/terminal/commandFolder.test.ts |  82 ++++++
  .../src/components/terminal/commandFolder.ts  |  52 ++++
- .../terminal/deviceCommandRunner.test.ts      | 161 ++++++++++++
- .../terminal/deviceCommandRunner.ts           |  97 +++++++
+ .../terminal/deviceCommandRunner.test.ts      | 191 ++++++++++++++
+ .../terminal/deviceCommandRunner.ts           |  98 +++++++
  .../terminal/remoteTerminalClose.test.ts      |  36 ++-
  .../terminal/remoteTerminalClose.ts           |  38 +--
  .../terminal/remoteTerminalCloser.ts          |  24 +-
@@ -104,11 +109,12 @@ Tests:
  apps/web/src/i18n/translations/sv.json        |   4 +-
  apps/web/src/i18n/translations/zh.json        |   4 +-
  apps/web/src/lib/sideChatPane.ts              |   1 +
- apps/web/src/state/terminalSessions.ts        |  34 ++-
+ apps/web/src/state/terminalSessions.test.ts   |  48 +++-
+ apps/web/src/state/terminalSessions.ts        |  72 +++++-
  apps/web/src/state/thisDeviceTerminal.ts      |  44 ++++
  apps/web/test/fakeEnvironment.ts              |  37 ++-
  docs/user/terminal.md                         |   3 +-
- 36 files changed, 1219 insertions(+), 134 deletions(-)
+ 37 files changed, 1340 insertions(+), 137 deletions(-)
  create mode 100644 apps/web/src/components/terminal/commandFolder.test.ts
  create mode 100644 apps/web/src/components/terminal/commandFolder.ts
  create mode 100644 apps/web/src/components/terminal/deviceCommandRunner.test.ts
@@ -883,13 +889,18 @@ index ce6ec3602c3c029c084964dc784891aacef1d7d5..75287cf488a7113962badee12411d3bd
    onImageExpand: (preview: ExpandedImagePreview) => void;
    displayThreadKey?: string;
 diff --git a/apps/web/src/components/chat/useChatTerminalActions.ts b/apps/web/src/components/chat/useChatTerminalActions.ts
-index c6cf277781d123321a6381d2554a4cde9b25c7ab..9997415507949ff838d2c3a9ee16c51d0800ac22 100644
+index c6cf277781d123321a6381d2554a4cde9b25c7ab..28ad7494b2e6bd56c3638b1c72188fa7b5f012e9 100644
 --- a/apps/web/src/components/chat/useChatTerminalActions.ts
 +++ b/apps/web/src/components/chat/useChatTerminalActions.ts
-@@ -52,6 +52,10 @@ import {
+@@ -51,7 +51,14 @@ import {
+ } from "../ChatView.logic";
  import { useLocalStorage } from "~/hooks/useLocalStorage";
  import { previewEnvironment } from "../../state/preview";
- import { readThisDeviceEnvironmentId } from "../../state/clientHostEnvironment";
+-import { readThisDeviceEnvironmentId } from "../../state/clientHostEnvironment";
++import {
++  readThisDeviceEnvironmentId,
++  useThisDeviceEnvironmentId,
++} from "../../state/clientHostEnvironment";
 +import { useIdleTerminalIds } from "../../state/terminalSessions";
 +import { useLocalRunEnvironmentId } from "../../state/thisDeviceTerminal";
 +import { runDeviceCommand } from "../terminal/deviceCommandRunner";
@@ -897,19 +908,21 @@ index c6cf277781d123321a6381d2554a4cde9b25c7ab..9997415507949ff838d2c3a9ee16c51d
  import { resolveTerminalMachineToggle } from "../terminal/terminalMachine";
  import { readEnvironmentScope } from "../../state/session";
  import { useAtomCommand } from "../../state/use-atom-command";
-@@ -125,6 +129,11 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
+@@ -125,6 +132,13 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
    const storeNewTerminal = useTerminalUiStateStore((s) => s.newTerminal);
    const storeCloseTerminal = useTerminalUiStateStore((s) => s.closeTerminal);
    const terminalActions = useThreadTerminalActions(activeThreadRef);
 +  const localRunEnvironmentId = useLocalRunEnvironmentId(environmentId);
++  // `localRunEnvironmentId` is null while the device is disconnected, which this has to notice.
++  const thisDeviceEnvironmentId = useThisDeviceEnvironmentId();
 +  const idleLocalTerminalIds = useIdleTerminalIds({
-+    environmentId: localRunEnvironmentId,
++    environmentId: thisDeviceEnvironmentId === environmentId ? null : thisDeviceEnvironmentId,
 +    threadId: activeThreadId,
 +  });
  
    const activeTerminalGroup =
      terminalUiState.terminalGroups.find(
-@@ -308,8 +317,7 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
+@@ -308,8 +322,7 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
        return;
      }
  
@@ -919,7 +932,7 @@ index c6cf277781d123321a6381d2554a4cde9b25c7ab..9997415507949ff838d2c3a9ee16c51d
        options?.shellHistory === "preserve"
          ? `${script.command}\r`
          : projectScriptTerminalInput(script.command),
-@@ -359,6 +367,73 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
+@@ -359,6 +372,73 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
      );
    };
    const runShellCommandStable = useStableCallback(runShellCommand);
@@ -975,9 +988,9 @@ index c6cf277781d123321a6381d2554a4cde9b25c7ab..9997415507949ff838d2c3a9ee16c51d
 +        environmentId: localRunEnvironmentId,
 +        command,
 +        signal,
-+        launch: async (target, heldTerminalIds) =>
-+          reuseDrawerTerminalOn(activeThreadRef, target, heldTerminalIds) ??
-+          launchDrawerTerminalOn(activeThreadRef, target, signal),
++        reuse: (target, heldTerminalIds) =>
++          reuseDrawerTerminalOn(activeThreadRef, target, heldTerminalIds),
++        launch: (target) => launchDrawerTerminalOn(activeThreadRef, target, signal),
 +        isTabOpen: (terminalId) =>
 +          terminalActions.remoteTerminalFor(terminalId, activeThreadRef) !== null,
 +        reportFailure: (error) =>
@@ -993,7 +1006,7 @@ index c6cf277781d123321a6381d2554a4cde9b25c7ab..9997415507949ff838d2c3a9ee16c51d
    const addTerminalSurface = () => {
      if (!activeThreadRef) return;
      const launched = terminalActions.launchTerminal({
-@@ -474,18 +549,7 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
+@@ -474,18 +554,7 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
        const pending = pendingMachineLaunchesRef.current;
        if (pending.has(launchKey)) return true;
        pending.add(launchKey);
@@ -1013,7 +1026,7 @@ index c6cf277781d123321a6381d2554a4cde9b25c7ab..9997415507949ff838d2c3a9ee16c51d
      }
      return true;
    };
-@@ -561,6 +625,8 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
+@@ -561,6 +630,8 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
      requestCloseTerminalStable,
      runProjectScriptStable,
      runShellCommandStable,
@@ -1170,10 +1183,10 @@ index 0000000000000000000000000000000000000000..29fb1af1d96c1c5874860b1ddc729121
 +});
 diff --git a/apps/web/src/components/terminal/deviceCommandRunner.test.ts b/apps/web/src/components/terminal/deviceCommandRunner.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..306566090ff0b467b9b8793b5ca29d2a609c3abe
+index 0000000000000000000000000000000000000000..605235788451fff868e014a69d21805da040bd13
 --- /dev/null
 +++ b/apps/web/src/components/terminal/deviceCommandRunner.test.ts
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,191 @@
 +import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 +import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 +import * as Cause from "effect/Cause";
@@ -1205,20 +1218,32 @@ index 0000000000000000000000000000000000000000..306566090ff0b467b9b8793b5ca29d2a
 +  const awaitingOpen = Promise.withResolvers<void>();
 +  const launches: string[] = [];
 +  const writes: Array<{ readonly environmentId: string; readonly data: string }> = [];
++  /** The terminal of each write. */
++  const written: string[] = [];
 +  const failures: unknown[] = [];
 +  const tabs = new Set<string>();
 +  const closing = new AbortController();
++  const writeTo = (environmentId: string, terminalId: string) => async (data: string) => {
++    writes.push({ environmentId, data });
++    written.push(terminalId);
++    return results.write ?? succeeded;
++  };
 +  const run = (command: string, signal = closing.signal) =>
 +    runCommand({
 +      threadRef,
 +      environmentId: laptop,
 +      command,
 +      signal,
-+      launch: async (environmentId, heldTerminalIds) => {
++      reuse: (environmentId, heldTerminalIds) => {
++        const terminalId = [...tabs].find((id) => results.reuse && !heldTerminalIds.has(id));
++        return terminalId === undefined
++          ? null
++          : { terminalId, result: null, write: writeTo(environmentId, terminalId) };
++      },
++      launch: async (environmentId) => {
 +        if (results.folder) await results.folder;
 +        if (signal.aborted) return null;
-+        const idle = [...tabs].find((id) => results.reuse && !heldTerminalIds.has(id));
-+        const terminalId = idle ?? `term-${launches.push(environmentId)}`;
++        const terminalId = `term-${launches.push(environmentId)}`;
 +        tabs.add(terminalId);
 +        return {
 +          terminalId,
@@ -1226,16 +1251,13 @@ index 0000000000000000000000000000000000000000..306566090ff0b467b9b8793b5ca29d2a
 +            awaitingOpen.resolve();
 +            return opening.promise;
 +          },
-+          write: async (data) => {
-+            writes.push({ environmentId, data });
-+            return results.write ?? succeeded;
-+          },
++          write: writeTo(environmentId, terminalId),
 +        };
 +      },
 +      isTabOpen: (terminalId) => tabs.has(terminalId),
 +      reportFailure: (error) => failures.push(error),
 +    });
-+  return { run, opening, awaitingOpen, launches, writes, failures, tabs, closing };
++  return { run, opening, awaitingOpen, launches, writes, written, failures, tabs, closing };
 +}
 +
 +describe("createDeviceCommandRunner", () => {
@@ -1258,17 +1280,38 @@ index 0000000000000000000000000000000000000000..306566090ff0b467b9b8793b5ca29d2a
 +  it("keeps a second command out of a terminal until the server can report the first", async () => {
 +    vi.useFakeTimers();
 +    using _timers = { [Symbol.dispose]: () => vi.useRealTimers() };
-+    const { run, opening, launches, writes } = setup({ reuse: true });
++    const { run, opening, written, tabs } = setup({ reuse: true });
 +    opening.resolve(succeeded);
-+    await run("npm login");
++    tabs.add("idle");
++    await Promise.all([run("npm login"), run("echo hi")]);
++    expect(written).toEqual(["idle", "term-1"]);
 +    vi.advanceTimersByTime(2_000);
 +    await run("echo hi");
-+    expect(launches).toHaveLength(2);
++    expect(written.at(-1)).toBe("term-2");
 +
 +    vi.advanceTimersByTime(1_500);
 +    await run("echo again");
-+    expect(launches).toHaveLength(2);
-+    expect(writes).toHaveLength(3);
++    expect(written.at(-1)).toBe("idle");
++  });
++
++  it("frees a terminal whose open never answered once its thread closed", async () => {
++    vi.useFakeTimers();
++    using _timers = { [Symbol.dispose]: () => vi.useRealTimers() };
++    const { run, opening, awaitingOpen, written, closing } = setup({ reuse: true });
++    const running = run("echo hi");
++    await awaitingOpen.promise;
++    closing.abort();
++    await running;
++    vi.advanceTimersByTime(3_000);
++    const { signal } = new AbortController();
++    await run("echo again", signal);
++    expect(written).toEqual(["term-1"]);
++
++    vi.advanceTimersByTime(3_000);
++    opening.resolve(succeeded);
++    await opening.promise;
++    await run("echo late", signal);
++    expect(written).toEqual(["term-1", "term-1"]);
 +  });
 +
 +  it("reports a failed open and writes nothing", async () => {
@@ -1337,10 +1380,10 @@ index 0000000000000000000000000000000000000000..306566090ff0b467b9b8793b5ca29d2a
 +});
 diff --git a/apps/web/src/components/terminal/deviceCommandRunner.ts b/apps/web/src/components/terminal/deviceCommandRunner.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..2d5a6d308dc2598f11be36b48ade8cb906b62f1a
+index 0000000000000000000000000000000000000000..7b50c6971fb76500579cd03a2892fd60a850bf01
 --- /dev/null
 +++ b/apps/web/src/components/terminal/deviceCommandRunner.ts
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,98 @@
 +import {
 +  type AtomCommandResult,
 +  isAtomCommandInterrupted,
@@ -1372,14 +1415,13 @@ index 0000000000000000000000000000000000000000..2d5a6d308dc2598f11be36b48ade8cb9
 +  readonly command: string;
 +  /** Aborts when the thread's terminals close, as archiving or deleting it does. */
 +  readonly signal: AbortSignal;
-+  /**
-+   * Picks an idle terminal that is not held, or opens one. Rejects when a new one cannot start
-+   * where the command should run.
-+   */
-+  readonly launch: (
++  /** Shows an idle terminal that is not held. Synchronous, so no other command can pick it too. */
++  readonly reuse: (
 +    environmentId: EnvironmentId,
 +    heldTerminalIds: ReadonlySet<string>,
-+  ) => Promise<LaunchedTerminal | null>;
++  ) => LaunchedTerminal | null;
++  /** Rejects when the terminal cannot start where the command should run. */
++  readonly launch: (environmentId: EnvironmentId) => Promise<LaunchedTerminal | null>;
 +  readonly isTabOpen: (terminalId: string) => boolean;
 +  readonly reportFailure: (error?: unknown) => void;
 +}
@@ -1390,34 +1432,29 @@ index 0000000000000000000000000000000000000000..2d5a6d308dc2598f11be36b48ade8cb9
 +  // Terminals given a command whose program the server may not have reported yet.
 +  const held = new Set<string>();
 +
-+  const start = async ({
-+    environmentId,
-+    command,
-+    signal,
-+    launch,
-+    isTabOpen,
-+    reportFailure,
-+  }: DeviceCommand) => {
++  const start = async (
++    { environmentId, command, signal, reuse, launch, isTabOpen, reportFailure }: DeviceCommand,
++    hold: (terminalId: string) => void,
++  ) => {
 +    const reportResult = (result: AtomCommandResult<unknown, unknown> | null) => {
 +      if (result?._tag === "Failure" && !isAtomCommandInterrupted(result))
 +        reportFailure(squashAtomCommandFailure(result));
 +    };
-+    const launching = await settlePromise(() => launch(environmentId, held));
-+    if (signal.aborted) return;
-+    if (launching._tag === "Failure") return reportResult(launching);
-+    const launched = launching.value;
-+    if (!launched) return reportFailure();
-+    held.add(launched.terminalId);
-+    try {
-+      const opened = await launched.result;
++    let terminal = reuse(environmentId, held);
++    if (!terminal) {
++      const launching = await settlePromise(() => launch(environmentId));
 +      if (signal.aborted) return;
-+      if (opened?._tag === "Failure") return reportResult(opened);
-+      // Closing the tab while its terminal was opening cancels the command.
-+      if (!isTabOpen(launched.terminalId)) return;
-+      reportResult(await launched.write(`${command}\r`, reportFailure));
-+    } finally {
-+      setTimeout(() => held.delete(launched.terminalId), BUSY_REPORT_DELAY_MS);
++      if (launching._tag === "Failure") return reportResult(launching);
++      terminal = launching.value;
++      if (!terminal) return reportFailure();
 +    }
++    hold(terminal.terminalId);
++    const opened = await terminal.result;
++    if (signal.aborted) return;
++    if (opened?._tag === "Failure") return reportResult(opened);
++    // Closing the tab while its terminal was opening cancels the command.
++    if (!isTabOpen(terminal.terminalId)) return;
++    reportResult(await terminal.write(`${command}\r`, reportFailure));
 +  };
 +
 +  return async (run: DeviceCommand): Promise<void> => {
@@ -1429,10 +1466,17 @@ index 0000000000000000000000000000000000000000..2d5a6d308dc2598f11be36b48ade8cb9
 +    const aborted = new Promise<void>((resolve) =>
 +      run.signal.addEventListener("abort", () => resolve(), { once: true }),
 +    );
++    let heldTerminalId: string | null = null;
++    const hold = (terminalId: string) => {
++      heldTerminalId = terminalId;
++      held.add(terminalId);
++    };
 +    try {
-+      await Promise.race([start(run), aborted]);
++      await Promise.race([start(run, hold), aborted]);
 +    } finally {
 +      starting.delete(key);
++      const terminalId = heldTerminalId;
++      if (terminalId !== null) setTimeout(() => held.delete(terminalId), BUSY_REPORT_DELAY_MS);
 +    }
 +  };
 +}
@@ -2094,19 +2138,136 @@ index 9700044fcaf0e645b4de208b0f29c49f1f1e32b3..2c778fba96c1d92d5e96e0f3be5056c0
  }
  
  /**
+diff --git a/apps/web/src/state/terminalSessions.test.ts b/apps/web/src/state/terminalSessions.test.ts
+index c4802f2498bf56632e3732e21108204daeb48f84..96e056203691d4b250ba1973da524274a6dd17b0 100644
+--- a/apps/web/src/state/terminalSessions.test.ts
++++ b/apps/web/src/state/terminalSessions.test.ts
+@@ -6,9 +6,14 @@ import {
+   selectRunningSubprocessTerminalIds,
+ } from "@t3tools/client-runtime/state/terminal";
+ import * as AsyncResult from "effect/reactivity/AsyncResult";
++import * as Option from "effect/Option";
+ import * as AtomRegistry from "effect/reactivity/AtomRegistry";
+ 
+-import { attachedTerminalSessionAtom, selectKnownTerminalSessions } from "./terminalSessions";
++import {
++  attachedTerminalSessionAtom,
++  connectionTerminalsAtom,
++  selectKnownTerminalSessions,
++} from "./terminalSessions";
+ 
+ const attachCalls = vi.hoisted(() => [] as unknown[]);
+ const metadataAtom = await vi.hoisted(async () => {
+@@ -29,11 +34,21 @@ vi.mock("./terminal", async () => {
+     },
+   };
+ });
++const transportSessionAtom = await vi.hoisted(async () => {
++  const { AsyncResult, Atom } = await import("effect/reactivity");
++  const Option = await import("effect/Option");
++  return Atom.make<AsyncResult.AsyncResult<Option.Option<string>>>(
++    AsyncResult.success(Option.none()),
++  );
++});
+ vi.mock("./session", async () => {
+   const { AsyncResult, Atom } = await import("effect/reactivity");
+   const granted = Atom.make(AsyncResult.success({}));
+   return {
+-    environmentSession: { sessionStateAtom: () => granted },
++    environmentSession: {
++      sessionStateAtom: () => granted,
++      transportSessionAtom: () => transportSessionAtom,
++    },
+     sessionHasScope: () => true,
+     useEnvironmentScope: () => true,
+   };
+@@ -64,6 +79,35 @@ function summary(
+   };
+ }
+ 
++describe("connectionTerminalsAtom", () => {
++  it("knows no terminals after a reconnect until the new connection lists them", () => {
++    const registry = AtomRegistry.make();
++    const connect = (session: string | null) =>
++      registry.set(transportSessionAtom, AsyncResult.success(Option.fromNullOr(session)));
++    const list = (terminals: ReadonlyArray<TerminalSummary>) =>
++      registry.set(metadataAtom, AsyncResult.success(terminals));
++    const idle = [summary(threadA, "terminal-1", { hasRunningSubprocess: false })];
++    const busy = [summary(threadA, "terminal-1")];
++    connect("first");
++    list(idle);
++    const atom = connectionTerminalsAtom(environmentA);
++    registry.mount(atom);
++    expect(registry.get(atom)).toBe(idle);
++
++    connect(null);
++    expect(registry.get(atom)).toBeNull();
++    connect("second");
++    expect(registry.get(atom)).toBeNull();
++    list(busy);
++    expect(registry.get(atom)).toBe(busy);
++
++    // A better route replaces the connection without a gap.
++    connect("third");
++    expect(registry.get(atom)).toBeNull();
++    registry.dispose();
++  });
++});
++
+ describe("selectKnownTerminalSessions", () => {
+   it("changes only the affected group and preserves earlier snapshots", () => {
+     const first = summary(threadA, "terminal-1");
 diff --git a/apps/web/src/state/terminalSessions.ts b/apps/web/src/state/terminalSessions.ts
-index 4ea31a369725022f6cbe1b3323e8e1b1833ecd8b..98cd4d313f029f0b327507c63fd1ff252aa5f9c8 100644
+index 4ea31a369725022f6cbe1b3323e8e1b1833ecd8b..04ec54e543b15b60850c118100a0efa1198f37e8 100644
 --- a/apps/web/src/state/terminalSessions.ts
 +++ b/apps/web/src/state/terminalSessions.ts
-@@ -271,7 +271,35 @@ export function useTerminalDrawerSessions(environmentId: EnvironmentId, threadId
+@@ -271,7 +271,73 @@ export function useTerminalDrawerSessions(environmentId: EnvironmentId, threadId
    );
  }
  
 -const EMPTY_RUNNING_TERMINAL_IDS: ReadonlyArray<string> = [];
 +const EMPTY_TERMINAL_IDS: ReadonlyArray<string> = [];
-+const NO_TERMINAL_METADATA_ATOM = Atom.make(
-+  AsyncResult.initial<ReadonlyArray<TerminalSummary>, never>(),
-+);
++const NO_CONNECTION_TERMINALS_ATOM = Atom.make<ReadonlyArray<TerminalSummary> | null>(null);
++
++interface ConnectionTerminals {
++  readonly session: unknown;
++  readonly terminals: ReadonlyArray<TerminalSummary> | null;
++  /** The list an earlier connection left behind. */
++  readonly outdated: ReadonlyArray<TerminalSummary> | null;
++}
++
++const connectionTerminalsFamily = Atom.family((environmentId: EnvironmentId) => {
++  const stateAtom = Atom.make((get): ConnectionTerminals => {
++    const previous = Option.getOrNull(get.self<ConnectionTerminals>());
++    const session = Option.getOrNull(
++      AsyncResult.getOrElse(get(environmentSession.transportSessionAtom(environmentId)), () =>
++        Option.none(),
++      ),
++    );
++    const metadata = get(terminalEnvironment.metadata({ environmentId, input: null }));
++    const terminals = metadata._tag === "Success" ? metadata.value : null;
++    // Marked as a connection ends: once the next one is up, its own list may already be here.
++    const ended =
++      previous === null
++        ? session === null
++        : previous.session !== null && previous.session !== session;
++    return { session, terminals, outdated: ended ? terminals : (previous?.outdated ?? null) };
++  });
++  return Atom.make((get) => {
++    const { session, terminals, outdated } = get(stateAtom);
++    return session === null || terminals === outdated ? null : terminals;
++  }).pipe(Atom.withLabel(`web-connection-terminals:${environmentId}`));
++});
++
++/**
++ * The environment's terminals as its current connection listed them, or null until it has.
++ * `terminalEnvironment.metadata` keeps the last connection's list meanwhile.
++ */
++export function connectionTerminalsAtom(
++  environmentId: EnvironmentId,
++): Atom.Atom<ReadonlyArray<TerminalSummary> | null> {
++  return connectionTerminalsFamily(environmentId);
++}
 +
 +/**
 + * The thread's shells at their prompt on this environment. Unlike `useKnownTerminalSessions` it
@@ -2120,11 +2281,11 @@ index 4ea31a369725022f6cbe1b3323e8e1b1833ecd8b..98cd4d313f029f0b327507c63fd1ff25
 +  const canRead = useEnvironmentScope(environmentId, AuthTerminalReadScope);
 +  const encoded = useAtomValue(
 +    environmentId === null || !canRead
-+      ? NO_TERMINAL_METADATA_ATOM
-+      : terminalEnvironment.metadata({ environmentId, input: null }),
-+    (metadata) => {
-+      if (metadata._tag !== "Success" || threadId === null) return "";
-+      const ids = (terminalMetadataIndex(metadata.value).byThreadId.get(threadId) ?? [])
++      ? NO_CONNECTION_TERMINALS_ATOM
++      : connectionTerminalsAtom(environmentId),
++    (terminals) => {
++      if (terminals === null || threadId === null) return "";
++      const ids = (terminalMetadataIndex(terminals).byThreadId.get(threadId) ?? [])
 +        .filter((summary) => summary.status === "running" && !summary.hasRunningSubprocess)
 +        .map((summary) => summary.terminalId);
 +      return ids.length === 0 ? "" : JSON.stringify(ids);
@@ -2135,7 +2296,7 @@ index 4ea31a369725022f6cbe1b3323e8e1b1833ecd8b..98cd4d313f029f0b327507c63fd1ff25
  
  export function useThreadRunningTerminalIds(input: {
    readonly environmentId: EnvironmentId | null;
-@@ -287,9 +315,7 @@ export function useThreadRunningTerminalIds(input: {
+@@ -287,9 +353,7 @@ export function useThreadRunningTerminalIds(input: {
        return ids.length === 0 ? "" : JSON.stringify(ids);
      },
    );
