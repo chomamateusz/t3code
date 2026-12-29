@@ -13,12 +13,18 @@ terminal tabs' machine badges, each with a tooltip that says where the command
 runs: Local when the thread runs on this device, Local and Thread when it runs on
 another machine and both can take a terminal, Thread otherwise.
 
-- Local: opens a new terminal on this device in the thread's drawer, focuses it
-  and writes the command once the terminal is open. A failed open or write shows
+- Local: takes an idle terminal of this device that is already in the thread's
+  drawer, the active one first, as project scripts do. It shows and focuses that
+  tab and writes the command there, in the folder the shell is in. Busy, exited
+  and unreported terminals are left alone. The server reports a started program
+  up to about a second late, so a terminal that just got a command is not reused
+  for three seconds.
+- Without an idle one, Local opens a new terminal on this device, focuses it and
+  writes the command once the terminal is open. A failed open or write shows
   the thread error and runs nothing anywhere. Closing the tab, or archiving or
   deleting the thread, before the terminal is open cancels the command, which can
   then run again at once.
-- Local folder: the thread's folder, or the server's own once the thread's is
+- Folder of a new Local terminal: the thread's folder, or the server's own once the thread's is
   known to be missing. Each command asks the device again, so a folder that an
   earlier command created is found. A lookup that fails, takes over 5 seconds or loses the
   device shows an error and runs nothing. Terminals opened by hand keep their
@@ -43,7 +49,7 @@ Files:
   ChatView, PersistentThreadTerminals, terminal/{commandFolder,
   deviceCommandRunner,remoteTerminalClose,remoteTerminalCloser,
   useThreadTerminalActions}, hooks/useFileMetadata, lib/sideChatPane,
-  state/thisDeviceTerminal, test/fakeEnvironment,
+  state/{thisDeviceTerminal,terminalSessions}, test/fakeEnvironment,
   src/i18n/translations/*.json (translated).
 - docs/user: terminal.md.
 
@@ -52,37 +58,40 @@ Tests:
   disconnected folder lookups.
 - terminal/deviceCommandRunner.test.ts: one start per pending command, write only
   after the open and only on the device, nothing written after an unknown folder,
-  a failed open, a closed tab or a closed thread.
+  a failed open, a closed tab or a closed thread, and no second command into a
+  terminal whose first one may not be reported yet.
 - terminal/remoteTerminalClose.test.ts: closing a thread's terminals stops what it
   was still starting.
 - ChatView browser tests: a command stays with its thread when another opens before
   its terminal starts, and a Local command starts in a folder the one before it
   created. A thread on this device offers only Local, a remote one only Thread
   while this device refuses terminals.
+- ChatView browser test: Local writes to the idle Local tab and skips the busy and
+  exited ones, and Thread never takes a Local tab.
 - MarkdownCodeBlock browser test: the three button sets and what each runs.
 - ChatMarkdown browser test: two run targets, each calling its own handler once per
   double click, inside a 180 px column.
 ---
- .../components/ChatMarkdown.browser.test.tsx  |  45 +++++-
+ .../components/ChatMarkdown.browser.test.tsx  |  45 +++-
  apps/web/src/components/ChatMarkdown.tsx      |  14 +-
- .../src/components/ChatView.browser.test.tsx  | 146 ++++++++++++++++++
+ .../src/components/ChatView.browser.test.tsx  | 243 ++++++++++++++++++
  apps/web/src/components/ChatView.tsx          |  14 +-
- .../components/PersistentThreadTerminals.tsx  |  19 +--
- .../chat/MarkdownCodeBlock.browser.test.tsx   |  44 ++++++
- .../src/components/chat/MarkdownCodeBlock.tsx |  89 +++++++++--
+ .../components/PersistentThreadTerminals.tsx  |  19 +-
+ .../chat/MarkdownCodeBlock.browser.test.tsx   |  44 ++++
+ .../src/components/chat/MarkdownCodeBlock.tsx |  89 ++++++-
  .../src/components/chat/MessagesTimeline.tsx  |   3 +
  .../components/chat/TimelineAssistantRows.tsx |   2 +
  .../src/components/chat/timelineRowContext.ts |   1 +
- .../components/chat/useChatTerminalActions.ts |  59 +++++--
- .../components/terminal/commandFolder.test.ts |  82 ++++++++++
- .../src/components/terminal/commandFolder.ts  |  52 +++++++
- .../terminal/deviceCommandRunner.test.ts      | 139 +++++++++++++++++
- .../terminal/deviceCommandRunner.ts           |  77 +++++++++
- .../terminal/remoteTerminalClose.test.ts      |  36 +++--
- .../terminal/remoteTerminalClose.ts           |  38 +++--
- .../terminal/remoteTerminalCloser.ts          |  24 ++-
- .../terminal/useThreadTerminalActions.ts      |  81 ++++++++--
- apps/web/src/hooks/useFileMetadata.ts         |  50 +++---
+ .../components/chat/useChatTerminalActions.ts |  94 ++++++-
+ .../components/terminal/commandFolder.test.ts |  82 ++++++
+ .../src/components/terminal/commandFolder.ts  |  52 ++++
+ .../terminal/deviceCommandRunner.test.ts      | 161 ++++++++++++
+ .../terminal/deviceCommandRunner.ts           |  97 +++++++
+ .../terminal/remoteTerminalClose.test.ts      |  36 ++-
+ .../terminal/remoteTerminalClose.ts           |  38 +--
+ .../terminal/remoteTerminalCloser.ts          |  24 +-
+ .../terminal/useThreadTerminalActions.ts      |  82 ++++--
+ apps/web/src/hooks/useFileMetadata.ts         |  50 ++--
  apps/web/src/i18n/translations/de.json        |   4 +-
  apps/web/src/i18n/translations/en.json        |   4 +-
  apps/web/src/i18n/translations/es.json        |   4 +-
@@ -95,10 +104,11 @@ Tests:
  apps/web/src/i18n/translations/sv.json        |   4 +-
  apps/web/src/i18n/translations/zh.json        |   4 +-
  apps/web/src/lib/sideChatPane.ts              |   1 +
- apps/web/src/state/thisDeviceTerminal.ts      |  44 ++++++
- apps/web/test/fakeEnvironment.ts              |   4 +-
+ apps/web/src/state/terminalSessions.ts        |  34 ++-
+ apps/web/src/state/thisDeviceTerminal.ts      |  44 ++++
+ apps/web/test/fakeEnvironment.ts              |  37 ++-
  docs/user/terminal.md                         |   3 +-
- 35 files changed, 990 insertions(+), 121 deletions(-)
+ 36 files changed, 1219 insertions(+), 134 deletions(-)
  create mode 100644 apps/web/src/components/terminal/commandFolder.test.ts
  create mode 100644 apps/web/src/components/terminal/commandFolder.ts
  create mode 100644 apps/web/src/components/terminal/deviceCommandRunner.test.ts
@@ -231,28 +241,49 @@ index 951ab4107e54b822db320fda8b799acffc2db0a5..1adc4ada2bc50cf6b281ce563f394e7c
        >
          {highlightedCode}
 diff --git a/apps/web/src/components/ChatView.browser.test.tsx b/apps/web/src/components/ChatView.browser.test.tsx
-index 12f9faf2a1c69819a7591c6a15d5ea9a7cf87581..bb379f5597ac36ad0b367b32d0a1d7a12c5b0fa5 100644
+index 12f9faf2a1c69819a7591c6a15d5ea9a7cf87581..9a8ed4be6a77759a9bbaccb721e28291585c6d24 100644
 --- a/apps/web/src/components/ChatView.browser.test.tsx
 +++ b/apps/web/src/components/ChatView.browser.test.tsx
-@@ -29,6 +29,9 @@ import {
+@@ -29,6 +29,13 @@ import {
  import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
  import { WS_METHODS } from "@t3tools/contracts/rpc";
  import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 +import { AuthTerminalOperateScope } from "@t3tools/contracts/auth";
 +import type { FilesystemGetMetadataInput } from "@t3tools/contracts/filesystem";
-+import type { TerminalOpenInput, TerminalWriteInput } from "@t3tools/contracts/terminal";
++import type {
++  TerminalOpenInput,
++  TerminalSummary,
++  TerminalWriteInput,
++} from "@t3tools/contracts/terminal";
  import {
    COMPOSER_CONTEXT_CLIPBOARD_MIME,
    decodeComposerContextFragment,
-@@ -54,6 +57,7 @@ import { deriveTimelineWorking } from "~/components/ChatView.logic";
+@@ -54,6 +61,8 @@ import { deriveTimelineWorking } from "~/components/ChatView.logic";
  import { environmentCatalog } from "~/connection/catalog";
  import { __setClientSettingsForTests } from "~/hooks/useSettings";
  import { appAtomRegistry } from "~/rpc/atomRegistry";
-+import { readEnvironmentScope } from "~/state/session";
++import { environmentSession, readEnvironmentScope } from "~/state/session";
++import { terminalEnvironment } from "~/state/terminal";
  import { environmentThreadDetails } from "~/state/threads";
  import {
    composerFileNeedsReattach,
-@@ -1429,6 +1433,148 @@ it("recovers a saved voice recording from IndexedDB when reloaded mid-upload", a
+@@ -68,6 +77,7 @@ import {
+   saveVoiceRecording,
+ } from "~/lib/voiceRecordingStore";
+ import { useRightPanelStore } from "~/rightPanelStore";
++import { selectThreadTerminalUiState, useTerminalUiStateStore } from "~/terminalUiStateStore";
+ import {
+   addPreparingComposerImages,
+   removePreparingComposerImages,
+@@ -83,6 +93,7 @@ import {
+   answerRpc,
+   dispatchedCommands,
+   installFakeEnvironment,
++  publishTerminals,
+   pushThreadEvent,
+   rejectPendingCommand,
+   threadWithHistory,
+@@ -1429,6 +1440,238 @@ it("recovers a saved voice recording from IndexedDB when reloaded mid-upload", a
    await expect.element(page.getByText("Attach again")).not.toBeInTheDocument();
  });
  
@@ -336,6 +367,18 @@ index 12f9faf2a1c69819a7591c6a15d5ea9a7cf87581..bb379f5597ac36ad0b367b32d0a1d7a1
 +  using _environment = installFakeEnvironment([
 +    { ...thread, items: [question!, { ...answer, text: "```bash\nnpm install\n```" }] },
 +  ]);
++  const open = vi.fn((_input: TerminalOpenInput, _environmentId: EnvironmentId) => Effect.void);
++  using _open = answerRpc(WS_METHODS.terminalOpen, open);
++  const canUseTerminals = (environmentId: EnvironmentId) =>
++    readEnvironmentScope(environmentId, AuthTerminalOperateScope);
++  // Other tests may have left this device's grant in the session cache, and need it back.
++  const askThisDeviceAgain = () =>
++    appAtomRegistry.refresh(environmentSession.sessionStateAtom(ENVIRONMENT_ID));
++  await using cleanup = new AsyncDisposableStack();
++  cleanup.defer(async () => {
++    askThisDeviceAgain();
++    await vi.waitFor(() => expect(canUseTerminals(ENVIRONMENT_ID)).toBe(true));
++  });
 +  const serve = globalThis.fetch;
 +  using _session = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
 +    const response = await serve(input, init);
@@ -351,12 +394,17 @@ index 12f9faf2a1c69819a7591c6a15d5ea9a7cf87581..bb379f5597ac36ad0b367b32d0a1d7a1
 +  });
 +  await using _app = await openOnOtherMachine(thread.id);
 +
-+  await vi.waitFor(() =>
-+    expect(readEnvironmentScope(OTHER_ENVIRONMENT_ID, AuthTerminalOperateScope)).toBe(true),
-+  );
-+  await expect
-+    .element(page.getByRole("button", { name: /^Run in terminal/ }))
-+    .toHaveAccessibleName("Run in terminal on this thread's machine");
++  const run = page.getByRole("button", { name: /^Run in terminal/ });
++  await expect.element(run.first()).toBeVisible();
++  askThisDeviceAgain();
++  await vi.waitFor(() => {
++    expect(canUseTerminals(OTHER_ENVIRONMENT_ID)).toBe(true);
++    expect(canUseTerminals(ENVIRONMENT_ID)).toBe(false);
++  });
++  await expect.element(run).toHaveAccessibleName("Run in terminal on this thread's machine");
++  await userEvent.click(run);
++  await vi.waitFor(() => expect(open).toHaveBeenCalledOnce());
++  expect(open.mock.calls[0]![1]).toBe(OTHER_ENVIRONMENT_ID);
 +});
 +
 +it("a Local command starts in the thread's folder once an earlier one created it", async () => {
@@ -396,6 +444,79 @@ index 12f9faf2a1c69819a7591c6a15d5ea9a7cf87581..bb379f5597ac36ad0b367b32d0a1d7a1
 +    [ENVIRONMENT_ID, "/workspace/render"],
 +    [ENVIRONMENT_ID, folder],
 +  ]);
++});
++
++it("a command goes to an idle terminal of the machine its button names", async () => {
++  await page.viewport(1400, 900);
++  const thread = threadWithHistory("reuse-terminal", 1);
++  const [question, answer] = thread.items;
++  if (answer?.type !== "assistant_message") throw new Error("Expected an answer");
++  using _environment = installFakeEnvironment([
++    { ...thread, items: [question!, { ...answer, text: "```bash\nnpm install\n```" }] },
++  ]);
++  const open = vi.fn((_input: TerminalOpenInput, _environmentId: EnvironmentId) => Effect.void);
++  const write = vi.fn((_input: TerminalWriteInput, _environmentId: EnvironmentId) => Effect.void);
++  using _open = answerRpc(WS_METHODS.terminalOpen, open);
++  using _write = answerRpc(WS_METHODS.terminalWrite, write);
++
++  const threadRef = scopeThreadRef(OTHER_ENVIRONMENT_ID, thread.id);
++  const localTerminal = (terminalId: string, state: Partial<TerminalSummary>): TerminalSummary => ({
++    threadId: thread.id,
++    terminalId,
++    cwd: "/workspace/render",
++    worktreePath: null,
++    status: "running",
++    pid: 1,
++    exitCode: null,
++    exitSignal: null,
++    hasRunningSubprocess: false,
++    label: terminalId,
++    updatedAt: "2026-01-01T00:00:00.000Z",
++    originEnvironmentId: OTHER_ENVIRONMENT_ID,
++    ...state,
++  });
++  const exited = localTerminal("term-1", { status: "exited", pid: null });
++  const idle = localTerminal("term-2", {});
++  const busy = localTerminal("term-3", { hasRunningSubprocess: true });
++  using _tabs = {
++    [Symbol.dispose]: () => useTerminalUiStateStore.getState().removeTerminalUiState(threadRef),
++  };
++  for (const { terminalId, cwd } of [exited, idle, busy]) {
++    useTerminalUiStateStore
++      .getState()
++      .newTerminal(threadRef, terminalId, { environmentId: ENVIRONMENT_ID, cwd });
++  }
++  publishTerminals([exited, idle, busy]);
++  await using _app = await openOnOtherMachine(thread.id);
++  const local = page.getByRole("button", { name: "Run in terminal on this device" });
++  await expect.element(local).toBeVisible();
++  const metadata = terminalEnvironment.metadata({ environmentId: ENVIRONMENT_ID, input: null });
++  await vi.waitFor(() =>
++    expect(appAtomRegistry.get(metadata)).toMatchObject({ value: { length: 3 } }),
++  );
++
++  await userEvent.click(local);
++  await vi.waitFor(() => expect(write).toHaveBeenCalledOnce());
++  expect(write.mock.calls[0]).toMatchObject([
++    { threadId: thread.id, terminalId: idle.terminalId, data: "npm install\r" },
++    ENVIRONMENT_ID,
++  ]);
++  expect(open).not.toHaveBeenCalled();
++  expect(
++    selectThreadTerminalUiState(
++      useTerminalUiStateStore.getState().terminalUiStateByThreadKey,
++      threadRef,
++    ),
++  ).toMatchObject({ terminalOpen: true, activeTerminalId: idle.terminalId });
++
++  await userEvent.click(
++    page.getByRole("button", { name: "Run in terminal on this thread's machine" }),
++  );
++  await vi.waitFor(() => expect(write).toHaveBeenCalledTimes(2));
++  expect(open.mock.calls.map(([, environmentId]) => environmentId)).toEqual([OTHER_ENVIRONMENT_ID]);
++  const { terminalId } = open.mock.calls[0]![0];
++  expect([exited, idle, busy].map((terminal) => terminal.terminalId)).not.toContain(terminalId);
++  expect(write.mock.calls[1]).toMatchObject([{ terminalId }, OTHER_ENVIRONMENT_ID]);
 +});
 +
  // regression: #57058 clicking the open thread's sidebar row again left focus on the row
@@ -762,28 +883,33 @@ index ce6ec3602c3c029c084964dc784891aacef1d7d5..75287cf488a7113962badee12411d3bd
    onImageExpand: (preview: ExpandedImagePreview) => void;
    displayThreadKey?: string;
 diff --git a/apps/web/src/components/chat/useChatTerminalActions.ts b/apps/web/src/components/chat/useChatTerminalActions.ts
-index c6cf277781d123321a6381d2554a4cde9b25c7ab..8b60481f00e70763aeaa8b96db023f3d12b2aae5 100644
+index c6cf277781d123321a6381d2554a4cde9b25c7ab..9997415507949ff838d2c3a9ee16c51d0800ac22 100644
 --- a/apps/web/src/components/chat/useChatTerminalActions.ts
 +++ b/apps/web/src/components/chat/useChatTerminalActions.ts
-@@ -52,6 +52,9 @@ import {
+@@ -52,6 +52,10 @@ import {
  import { useLocalStorage } from "~/hooks/useLocalStorage";
  import { previewEnvironment } from "../../state/preview";
  import { readThisDeviceEnvironmentId } from "../../state/clientHostEnvironment";
++import { useIdleTerminalIds } from "../../state/terminalSessions";
 +import { useLocalRunEnvironmentId } from "../../state/thisDeviceTerminal";
 +import { runDeviceCommand } from "../terminal/deviceCommandRunner";
 +import { runUntilThreadTerminalsClose } from "../terminal/remoteTerminalClose";
  import { resolveTerminalMachineToggle } from "../terminal/terminalMachine";
  import { readEnvironmentScope } from "../../state/session";
  import { useAtomCommand } from "../../state/use-atom-command";
-@@ -125,6 +128,7 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
+@@ -125,6 +129,11 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
    const storeNewTerminal = useTerminalUiStateStore((s) => s.newTerminal);
    const storeCloseTerminal = useTerminalUiStateStore((s) => s.closeTerminal);
    const terminalActions = useThreadTerminalActions(activeThreadRef);
 +  const localRunEnvironmentId = useLocalRunEnvironmentId(environmentId);
++  const idleLocalTerminalIds = useIdleTerminalIds({
++    environmentId: localRunEnvironmentId,
++    threadId: activeThreadId,
++  });
  
    const activeTerminalGroup =
      terminalUiState.terminalGroups.find(
-@@ -308,8 +312,7 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
+@@ -308,8 +317,7 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
        return;
      }
  
@@ -793,7 +919,7 @@ index c6cf277781d123321a6381d2554a4cde9b25c7ab..8b60481f00e70763aeaa8b96db023f3d
        options?.shellHistory === "preserve"
          ? `${script.command}\r`
          : projectScriptTerminalInput(script.command),
-@@ -359,6 +362,43 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
+@@ -359,6 +367,73 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
      );
    };
    const runShellCommandStable = useStableCallback(runShellCommand);
@@ -813,6 +939,34 @@ index c6cf277781d123321a6381d2554a4cde9b25c7ab..8b60481f00e70763aeaa8b96db023f3d
 +    if (launched) focusTerminal(threadRef, launched.terminalId);
 +    return launched;
 +  };
++  /** This thread's idle drawer terminal on that machine, shown and focused, if it has one. */
++  const reuseDrawerTerminalOn = (
++    threadRef: ScopedThreadRef,
++    target: EnvironmentId,
++    heldTerminalIds: ReadonlySet<string>,
++  ) => {
++    const drawerTerminalIds = terminalUiState.terminalIds.filter(
++      (id) => terminalActions.remoteTerminalFor(id, threadRef)?.environmentId === target,
++    );
++    const terminalId = findReusableProjectScriptTerminal({
++      drawerTerminalIds,
++      activeTerminalId: terminalUiState.activeTerminalId,
++      panelTerminalIds,
++      // An exited shell, or one that machine has not reported, must not get the command either.
++      runningTerminalIds: drawerTerminalIds.filter(
++        (id) => heldTerminalIds.has(id) || !idleLocalTerminalIds.includes(id),
++      ),
++      closingTerminalIds: [],
++    });
++    if (terminalId === null) return null;
++    storeEnsureTerminal(threadRef, terminalId, { open: true });
++    focusTerminal(threadRef, terminalId);
++    return {
++      terminalId,
++      result: null,
++      write: terminalActions.remoteTerminalWriter(threadRef, target, terminalId),
++    };
++  };
 +  const runShellCommandOnThisDevice = (command: string) => {
 +    if (!activeThreadRef || localRunEnvironmentId === null) return;
 +    void runUntilThreadTerminalsClose(activeThreadRef, (signal) =>
@@ -821,7 +975,9 @@ index c6cf277781d123321a6381d2554a4cde9b25c7ab..8b60481f00e70763aeaa8b96db023f3d
 +        environmentId: localRunEnvironmentId,
 +        command,
 +        signal,
-+        launch: (target) => launchDrawerTerminalOn(activeThreadRef, target, signal),
++        launch: async (target, heldTerminalIds) =>
++          reuseDrawerTerminalOn(activeThreadRef, target, heldTerminalIds) ??
++          launchDrawerTerminalOn(activeThreadRef, target, signal),
 +        isTabOpen: (terminalId) =>
 +          terminalActions.remoteTerminalFor(terminalId, activeThreadRef) !== null,
 +        reportFailure: (error) =>
@@ -837,7 +993,7 @@ index c6cf277781d123321a6381d2554a4cde9b25c7ab..8b60481f00e70763aeaa8b96db023f3d
    const addTerminalSurface = () => {
      if (!activeThreadRef) return;
      const launched = terminalActions.launchTerminal({
-@@ -474,18 +514,7 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
+@@ -474,18 +549,7 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
        const pending = pendingMachineLaunchesRef.current;
        if (pending.has(launchKey)) return true;
        pending.add(launchKey);
@@ -857,7 +1013,7 @@ index c6cf277781d123321a6381d2554a4cde9b25c7ab..8b60481f00e70763aeaa8b96db023f3d
      }
      return true;
    };
-@@ -561,6 +590,8 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
+@@ -561,6 +625,8 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
      requestCloseTerminalStable,
      runProjectScriptStable,
      runShellCommandStable,
@@ -1014,15 +1170,15 @@ index 0000000000000000000000000000000000000000..29fb1af1d96c1c5874860b1ddc729121
 +});
 diff --git a/apps/web/src/components/terminal/deviceCommandRunner.test.ts b/apps/web/src/components/terminal/deviceCommandRunner.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..ed906c3f01baad929affce339b859af697d48077
+index 0000000000000000000000000000000000000000..306566090ff0b467b9b8793b5ca29d2a609c3abe
 --- /dev/null
 +++ b/apps/web/src/components/terminal/deviceCommandRunner.test.ts
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,161 @@
 +import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 +import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 +import * as Cause from "effect/Cause";
 +import * as AsyncResult from "effect/reactivity/AsyncResult";
-+import { describe, expect, it } from "vite-plus/test";
++import { describe, expect, it, vi } from "vite-plus/test";
 +
 +import { createDeviceCommandRunner } from "./deviceCommandRunner";
 +
@@ -1037,7 +1193,12 @@ index 0000000000000000000000000000000000000000..ed906c3f01baad929affce339b859af6
 +  AsyncResult.failure(Cause.fail(new Error(message)));
 +
 +function setup(
-+  results: { readonly write?: CommandResult; readonly folder?: Promise<unknown> } = {},
++  results: {
++    readonly write?: CommandResult;
++    readonly folder?: Promise<unknown>;
++    /** Takes an earlier tab, as if the server reported each one idle. */
++    readonly reuse?: boolean;
++  } = {},
 +) {
 +  const runCommand = createDeviceCommandRunner();
 +  const opening = Promise.withResolvers<CommandResult>();
@@ -1053,10 +1214,11 @@ index 0000000000000000000000000000000000000000..ed906c3f01baad929affce339b859af6
 +      environmentId: laptop,
 +      command,
 +      signal,
-+      launch: async (environmentId) => {
++      launch: async (environmentId, heldTerminalIds) => {
 +        if (results.folder) await results.folder;
 +        if (signal.aborted) return null;
-+        const terminalId = `term-${launches.push(environmentId)}`;
++        const idle = [...tabs].find((id) => results.reuse && !heldTerminalIds.has(id));
++        const terminalId = idle ?? `term-${launches.push(environmentId)}`;
 +        tabs.add(terminalId);
 +        return {
 +          terminalId,
@@ -1091,6 +1253,22 @@ index 0000000000000000000000000000000000000000..ed906c3f01baad929affce339b859af6
 +
 +    await run("echo hi");
 +    expect(writes).toHaveLength(2);
++  });
++
++  it("keeps a second command out of a terminal until the server can report the first", async () => {
++    vi.useFakeTimers();
++    using _timers = { [Symbol.dispose]: () => vi.useRealTimers() };
++    const { run, opening, launches, writes } = setup({ reuse: true });
++    opening.resolve(succeeded);
++    await run("npm login");
++    vi.advanceTimersByTime(2_000);
++    await run("echo hi");
++    expect(launches).toHaveLength(2);
++
++    vi.advanceTimersByTime(1_500);
++    await run("echo again");
++    expect(launches).toHaveLength(2);
++    expect(writes).toHaveLength(3);
 +  });
 +
 +  it("reports a failed open and writes nothing", async () => {
@@ -1159,10 +1337,10 @@ index 0000000000000000000000000000000000000000..ed906c3f01baad929affce339b859af6
 +});
 diff --git a/apps/web/src/components/terminal/deviceCommandRunner.ts b/apps/web/src/components/terminal/deviceCommandRunner.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..62cf94cdb1ba7b340dd245e3c82b2ed669a7f20a
+index 0000000000000000000000000000000000000000..2d5a6d308dc2598f11be36b48ade8cb906b62f1a
 --- /dev/null
 +++ b/apps/web/src/components/terminal/deviceCommandRunner.ts
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,97 @@
 +import {
 +  type AtomCommandResult,
 +  isAtomCommandInterrupted,
@@ -1172,9 +1350,16 @@ index 0000000000000000000000000000000000000000..62cf94cdb1ba7b340dd245e3c82b2ed6
 +import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 +import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 +
++/**
++ * Outlasts the server's report that a terminal is busy: it polls every second, and waits longer
++ * after a slow process query.
++ */
++const BUSY_REPORT_DELAY_MS = 3_000;
++
 +interface LaunchedTerminal {
 +  readonly terminalId: string;
-+  readonly result: Promise<AtomCommandResult<unknown, unknown>>;
++  /** Null when the terminal was already open. */
++  readonly result: Promise<AtomCommandResult<unknown, unknown>> | null;
 +  readonly write: (
 +    data: string,
 +    onBlocked: () => void,
@@ -1187,15 +1372,23 @@ index 0000000000000000000000000000000000000000..62cf94cdb1ba7b340dd245e3c82b2ed6
 +  readonly command: string;
 +  /** Aborts when the thread's terminals close, as archiving or deleting it does. */
 +  readonly signal: AbortSignal;
-+  /** Rejects when the terminal cannot start where the command should run. */
-+  readonly launch: (environmentId: EnvironmentId) => Promise<LaunchedTerminal | null>;
++  /**
++   * Picks an idle terminal that is not held, or opens one. Rejects when a new one cannot start
++   * where the command should run.
++   */
++  readonly launch: (
++    environmentId: EnvironmentId,
++    heldTerminalIds: ReadonlySet<string>,
++  ) => Promise<LaunchedTerminal | null>;
 +  readonly isTabOpen: (terminalId: string) => boolean;
 +  readonly reportFailure: (error?: unknown) => void;
 +}
 +
-+/** Runs each command in a new terminal on the given machine; a failure never moves it to another. */
++/** Runs each command in a terminal on the given machine; a failure never moves it to another. */
 +export function createDeviceCommandRunner() {
 +  const starting = new Set<string>();
++  // Terminals given a command whose program the server may not have reported yet.
++  const held = new Set<string>();
 +
 +  const start = async ({
 +    environmentId,
@@ -1209,17 +1402,22 @@ index 0000000000000000000000000000000000000000..62cf94cdb1ba7b340dd245e3c82b2ed6
 +      if (result?._tag === "Failure" && !isAtomCommandInterrupted(result))
 +        reportFailure(squashAtomCommandFailure(result));
 +    };
-+    const launching = await settlePromise(() => launch(environmentId));
++    const launching = await settlePromise(() => launch(environmentId, held));
 +    if (signal.aborted) return;
 +    if (launching._tag === "Failure") return reportResult(launching);
 +    const launched = launching.value;
 +    if (!launched) return reportFailure();
-+    const opened = await launched.result;
-+    if (signal.aborted) return;
-+    if (opened._tag === "Failure") return reportResult(opened);
-+    // Closing the tab while its terminal was opening cancels the command.
-+    if (!isTabOpen(launched.terminalId)) return;
-+    reportResult(await launched.write(`${command}\r`, reportFailure));
++    held.add(launched.terminalId);
++    try {
++      const opened = await launched.result;
++      if (signal.aborted) return;
++      if (opened?._tag === "Failure") return reportResult(opened);
++      // Closing the tab while its terminal was opening cancels the command.
++      if (!isTabOpen(launched.terminalId)) return;
++      reportResult(await launched.write(`${command}\r`, reportFailure));
++    } finally {
++      setTimeout(() => held.delete(launched.terminalId), BUSY_REPORT_DELAY_MS);
++    }
 +  };
 +
 +  return async (run: DeviceCommand): Promise<void> => {
@@ -1393,7 +1591,7 @@ index 59da52847a93d08cc9797e31877fe53e6e7f4dfa..7b21aadc34777c1c6a9e9a538ac372e9
 +  };
  }
 diff --git a/apps/web/src/components/terminal/useThreadTerminalActions.ts b/apps/web/src/components/terminal/useThreadTerminalActions.ts
-index 75e8fe465ecbbcff267c3775332f44111e28f1e6..c7af684ac0bc6e7f401442969e3712607eb3cf9d 100644
+index 75e8fe465ecbbcff267c3775332f44111e28f1e6..75259e9e3c2c980451b6682c0e9b646995fcc827 100644
 --- a/apps/web/src/components/terminal/useThreadTerminalActions.ts
 +++ b/apps/web/src/components/terminal/useThreadTerminalActions.ts
 @@ -3,16 +3,19 @@ import {
@@ -1501,7 +1699,7 @@ index 75e8fe465ecbbcff267c3775332f44111e28f1e6..c7af684ac0bc6e7f401442969e371260
        return null;
      }
      // The suffix keeps the id unique against other browsers and sessions left on the target.
-@@ -200,7 +236,17 @@ export function useThreadTerminalActions(threadRef: ScopedThreadRef | null) {
+@@ -200,9 +236,19 @@ export function useThreadTerminalActions(threadRef: ScopedThreadRef | null) {
          closeRemoteTerminalTab(placedIn, input.environmentId, terminalId);
        }
      });
@@ -1509,17 +1707,19 @@ index 75e8fe465ecbbcff267c3775332f44111e28f1e6..c7af684ac0bc6e7f401442969e371260
 +    return {
 +      terminalId,
 +      result,
-+      /** Writes to this terminal only, even after its tab closes or the view moves to another thread. */
-+      write: (data: string, onBlocked: () => void) =>
-+        writeInput(
-+          { environmentId: input.environmentId, threadId: placedIn.threadId, terminalId },
-+          data,
-+          onBlocked,
-+        ),
++      write: remoteTerminalWriter(placedIn, input.environmentId, terminalId),
 +    };
    };
  
++  /** Writes to this terminal only, even after its tab closes or the view moves to another thread. */
++  const remoteTerminalWriter =
++    ({ threadId }: ScopedThreadRef, environmentId: EnvironmentId, terminalId: string) =>
++    (data: string, onBlocked: () => void) =>
++      writeInput({ environmentId, threadId, terminalId }, data, onBlocked);
++
    /** Ends a session and deletes its history. A failed close falls back to typing `exit`. */
+   const closeTerminalSession = (terminalId: string, target = threadRef) => {
+     const remote = remoteTerminalFor(terminalId, target);
 @@ -233,10 +279,16 @@ export function useThreadTerminalActions(threadRef: ScopedThreadRef | null) {
    };
  
@@ -1541,9 +1741,11 @@ index 75e8fe465ecbbcff267c3775332f44111e28f1e6..c7af684ac0bc6e7f401442969e371260
      const results: Array<Awaited<ReturnType<typeof writeTerminal>>> = [];
      await terminalInputWriter(JSON.stringify([environmentId, threadId, terminalId]))(
        data,
-@@ -268,6 +320,5 @@ export function useThreadTerminalActions(threadRef: ScopedThreadRef | null) {
+@@ -267,7 +319,7 @@ export function useThreadTerminalActions(threadRef: ScopedThreadRef | null) {
+     allocateTerminalId: useStableCallback(allocateTerminalId),
      launchTerminal: useStableCallback(launchTerminal),
      launchRemoteTerminal: useStableCallback(launchRemoteTerminal),
++    remoteTerminalWriter: useStableCallback(remoteTerminalWriter),
      closeTerminalSession: useStableCallback(closeTerminalSession),
 -    writeToTerminal: useStableCallback(writeToTerminal),
    };
@@ -1892,6 +2094,58 @@ index 9700044fcaf0e645b4de208b0f29c49f1f1e32b3..2c778fba96c1d92d5e96e0f3be5056c0
  }
  
  /**
+diff --git a/apps/web/src/state/terminalSessions.ts b/apps/web/src/state/terminalSessions.ts
+index 4ea31a369725022f6cbe1b3323e8e1b1833ecd8b..98cd4d313f029f0b327507c63fd1ff252aa5f9c8 100644
+--- a/apps/web/src/state/terminalSessions.ts
++++ b/apps/web/src/state/terminalSessions.ts
+@@ -271,7 +271,35 @@ export function useTerminalDrawerSessions(environmentId: EnvironmentId, threadId
+   );
+ }
+ 
+-const EMPTY_RUNNING_TERMINAL_IDS: ReadonlyArray<string> = [];
++const EMPTY_TERMINAL_IDS: ReadonlyArray<string> = [];
++const NO_TERMINAL_METADATA_ATOM = Atom.make(
++  AsyncResult.initial<ReadonlyArray<TerminalSummary>, never>(),
++);
++
++/**
++ * The thread's shells at their prompt on this environment. Unlike `useKnownTerminalSessions` it
++ * includes those a thread on another machine opened here.
++ */
++export function useIdleTerminalIds(input: {
++  readonly environmentId: EnvironmentId | null;
++  readonly threadId: ThreadId | null;
++}): ReadonlyArray<string> {
++  const { environmentId, threadId } = input;
++  const canRead = useEnvironmentScope(environmentId, AuthTerminalReadScope);
++  const encoded = useAtomValue(
++    environmentId === null || !canRead
++      ? NO_TERMINAL_METADATA_ATOM
++      : terminalEnvironment.metadata({ environmentId, input: null }),
++    (metadata) => {
++      if (metadata._tag !== "Success" || threadId === null) return "";
++      const ids = (terminalMetadataIndex(metadata.value).byThreadId.get(threadId) ?? [])
++        .filter((summary) => summary.status === "running" && !summary.hasRunningSubprocess)
++        .map((summary) => summary.terminalId);
++      return ids.length === 0 ? "" : JSON.stringify(ids);
++    },
++  );
++  return encoded === "" ? EMPTY_TERMINAL_IDS : (JSON.parse(encoded) as ReadonlyArray<string>);
++}
+ 
+ export function useThreadRunningTerminalIds(input: {
+   readonly environmentId: EnvironmentId | null;
+@@ -287,9 +315,7 @@ export function useThreadRunningTerminalIds(input: {
+       return ids.length === 0 ? "" : JSON.stringify(ids);
+     },
+   );
+-  return encoded === ""
+-    ? EMPTY_RUNNING_TERMINAL_IDS
+-    : (JSON.parse(encoded) as ReadonlyArray<string>);
++  return encoded === "" ? EMPTY_TERMINAL_IDS : (JSON.parse(encoded) as ReadonlyArray<string>);
+ }
+ 
+ // A string so status updates that keep every label notify no one.
 diff --git a/apps/web/src/state/thisDeviceTerminal.ts b/apps/web/src/state/thisDeviceTerminal.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..b42c7ceac300c0fe7bba799ceb4e86950bdf61b6
@@ -1943,9 +2197,18 @@ index 0000000000000000000000000000000000000000..b42c7ceac300c0fe7bba799ceb4e8695
 +  return canOpenOnThread ? environmentId : null;
 +}
 diff --git a/apps/web/test/fakeEnvironment.ts b/apps/web/test/fakeEnvironment.ts
-index 2a6f0161308b009083eb2da780a639bb84a1024d..53ad65665dc03ec4f10236ba75caa83dcf9ccda7 100644
+index 2a6f0161308b009083eb2da780a639bb84a1024d..eb0e57611fc6d86901e60b15d1ce20d3dc6b4bf0 100644
 --- a/apps/web/test/fakeEnvironment.ts
 +++ b/apps/web/test/fakeEnvironment.ts
+@@ -35,7 +35,7 @@ import {
+ import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+ import { WS_METHODS, WsRpcGroup } from "@t3tools/contracts/rpc";
+ import { ServerConfig } from "@t3tools/contracts/server";
+-import type { TerminalMetadataStreamEvent } from "@t3tools/contracts/terminal";
++import type { TerminalMetadataStreamEvent, TerminalSummary } from "@t3tools/contracts/terminal";
+ import type {
+   ConnectionAttemptError,
+   ConnectionCatalogEntry,
 @@ -249,6 +249,8 @@ export interface FakeThread {
    readonly deleted?: true;
    readonly id: ThreadId;
@@ -1964,8 +2227,68 @@ index 2a6f0161308b009083eb2da780a639bb84a1024d..53ad65665dc03ec4f10236ba75caa83d
      activeProviderThreadId: thread.providerThreads?.[0]?.id ?? null,
      ...(thread.issues === undefined ? {} : { issues: thread.issues }),
      ...(thread.pullRequests === undefined ? {} : { pullRequests: thread.pullRequests }),
+@@ -402,7 +404,15 @@ const json = (body: unknown, status = 200) =>
+ 
+ // Keyed by thread id: a live thread subscription's queue, for pushing events to it.
+ const threadSubscribers = new Map<string, Queue.Queue<OrchestrationV2ThreadStreamItem>>();
++let terminals: ReadonlyArray<TerminalSummary> = [];
+ let terminalMetadataSubscriber: Queue.Queue<TerminalMetadataStreamEvent> | null = null;
++/** Lists these as the first machine's terminals, until the environment is disposed. */
++export function publishTerminals(next: ReadonlyArray<TerminalSummary>): void {
++  terminals = next;
++  if (terminalMetadataSubscriber !== null) {
++    Effect.runSync(Queue.offer(terminalMetadataSubscriber, { type: "snapshot", terminals }));
++  }
++}
+ let shellSubscriber: Queue.Queue<OrchestrationV2ShellStreamItem> | null = null;
+ let threads: ReadonlyArray<FakeThread> = [];
+ let dispatched: OrchestrationV2Command[] = [];
+@@ -492,13 +502,16 @@ const handlers: Record<string, RpcHandler> = {
+       return Deferred.await(reply);
+     }),
+   [WS_METHODS.subscribeTerminalMetadata]: (_input, environmentId) =>
+-    subscribe<TerminalMetadataStreamEvent>([{ type: "snapshot", terminals: [] }], (queue) => {
+-      if (environmentId !== ENVIRONMENT_ID) return () => {};
+-      terminalMetadataSubscriber = queue;
+-      return () => {
+-        if (terminalMetadataSubscriber === queue) terminalMetadataSubscriber = null;
+-      };
+-    }),
++    subscribe<TerminalMetadataStreamEvent>(
++      [{ type: "snapshot", terminals: environmentId === ENVIRONMENT_ID ? terminals : [] }],
++      (queue) => {
++        if (environmentId !== ENVIRONMENT_ID) return () => {};
++        terminalMetadataSubscriber = queue;
++        return () => {
++          if (terminalMetadataSubscriber === queue) terminalMetadataSubscriber = null;
++        };
++      },
++    ),
+   [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: (_input, environmentId) =>
+     subscribe<OrchestrationV2ShellStreamItem>(
+       [shellSnapshot(), { kind: "synchronized" }],
+@@ -586,7 +599,10 @@ export const fakeDriver = {
+           label: entry.target.label,
+           httpBaseUrl: window.location.origin,
+           socketUrl: window.location.origin.replace(/^http/, "ws"),
+-          httpAuthorization: null,
++          httpAuthorization:
++            entry.target._tag === "BearerConnectionTarget"
++              ? { _tag: "Bearer", token: "token" }
++              : null,
+           target: entry.target,
+         },
+         session: { ...session, client: clientOf(entry.target.environmentId) },
+@@ -681,6 +697,7 @@ export function installFakeEnvironment(
+       projects = [project];
+       holdCommand = () => false;
+       pendingDispatches = [];
++      publishTerminals([]);
+       publishSnapshots();
+     },
+   };
 diff --git a/docs/user/terminal.md b/docs/user/terminal.md
-index b1783d7c7fb6cde3803eb9ba4c5bf249ee51756a..a1cbe2a5415684933b74f893f4ae15a4ae4787aa 100644
+index b1783d7c7fb6cde3803eb9ba4c5bf249ee51756a..41754e6bd1e7d86c93ee4f6879e40f93b6687f48 100644
 --- a/docs/user/terminal.md
 +++ b/docs/user/terminal.md
 @@ -46,7 +46,8 @@ A thread's terminal drawer can also open terminals on your other connected envir
@@ -1973,7 +2296,7 @@ index b1783d7c7fb6cde3803eb9ba4c5bf249ee51756a..a1cbe2a5415684933b74f893f4ae15a4
  - **Tabs**: Each tab is marked **Local** (this device), **Thread** (the thread's machine), both, or with the machine's name. A split opens on the same machine.
  - **Shortcuts**: Bind `terminal.toggleThisDevice` and `terminal.toggleThreadMachine` in [keybindings](keybindings.md). Each shows that machine's newest terminal, opens one if there is none, and hides the drawer when that machine's terminal is already in front.
 -- **Folder**: The terminal starts in the thread's folder when that path exists on the other machine, and in that server's own folder otherwise.
-+- **Commands in chat**: The run buttons on a shell code block in chat say where the command runs: **Local** on the device you are using, **Thread** on the thread's machine. You see both when the thread runs on another machine and both machines can open a terminal, and only the one that applies otherwise.
++- **Commands in chat**: The run buttons on a shell code block in chat say where the command runs: **Local** on the device you are using, **Thread** on the thread's machine. You see both when the thread runs on another machine and both machines can open a terminal, and only the one that applies otherwise. The command goes to an idle terminal that is already in the drawer for that machine, in the folder that terminal is in, or to a new one when there is none.
 +- **Folder**: The terminal starts in the thread's folder when that path exists on the other machine, and in that server's own folder otherwise. If T3 Code can't check the path, a **Local** command doesn't run and the thread shows an error.
  - **Lifetime**: The tab stays until you close it or its shell exits, even while that machine is offline. Closing the tab, or archiving or deleting the thread from this client, ends the terminal on the other machine, as soon as that machine is reachable again if it is offline.
  
